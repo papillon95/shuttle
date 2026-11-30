@@ -1489,7 +1489,8 @@ const IMAGE_TOOL = {
       type: 'object',
       properties: {
         prompt: { type: 'string', description: '图片描述，中文或英文，300 字以内' },
-        size: { type: 'string', enum: ['1K', '2K'], description: '分辨率档位，默认 2K；画面比例写在 prompt 里' },
+        size: { type: 'string', enum: ['1K', '2K'], description: '分辨率档位，默认 2K' },
+        aspect: { type: 'string', enum: ['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9'], description: '画面比例，默认 1:1；横版、竖版、手机壁纸（9:16）、封面（16:9）等一定要填' },
         path: { type: 'string', description: '保存路径（相对工作目录），如 images/logo.png；不填则自动命名' },
         use_attached_images: { type: 'boolean', description: '用户在对话里发了图片、要在那张图的基础上修改（加东西、去掉东西、换背景、换风格、改文字、多图合成）时设为 true，会把用户最近发的图片作为参考图' },
         reference_images: { type: 'array', items: { type: 'string' }, description: '作为参考图的工作目录里的图片路径（png / jpg / webp），比如要在已有图片上修改时' },
@@ -2839,7 +2840,7 @@ async function generateImage(args, root, callId) {
   const r = await api('/aidesk/image/generations', {
     method: 'POST', token: token(), timeout: 180000,
     // watermark：设置里「图片上标注 AI 生成」，默认打开
-    body: { model: `${m.provider}:${m.id}`, prompt: args.prompt, size: args.size === '1K' ? '1K' : '2K', watermark: loadSettings().imageWatermark !== false, ...(refs.length ? { images: refs } : {}) },
+    body: { model: `${m.provider}:${m.id}`, prompt: args.prompt, size: imageSizeOf(args), watermark: loadSettings().imageWatermark !== false, ...(refs.length ? { images: refs } : {}) },
   });
   if (!r.ok) {
     if (r.error === 'unauthorized') send({ type: 'auth-expired' });
@@ -2866,7 +2867,8 @@ async function generateImage(args, root, callId) {
   fs.writeFileSync(abs, Buffer.from(img.b64, 'base64'));
   send({ type: 'image', callId, path: abs });
   send({ type: 'quota', quota: { billed: r.data.billed, remaining: r.data.remaining } });
-  return T('imageSaved', { path: rel, size: img.size || '', billed: Number(r.data.billed || 0).toLocaleString() });
+  // 给完整路径：没关联文件夹时图片存在客户端的「对话文件」目录里，只给相对路径模型会自己猜错路径
+  return T('imageSaved', { path: abs, size: img.size || imageSizeOf(args), billed: Number(r.data.billed || 0).toLocaleString() });
 }
 
 /**
@@ -2987,6 +2989,11 @@ const IMAGE_SIZES = {
   hd: { '1:1': '2048x2048', '2:3': '1664x2496', '3:2': '2496x1664', '3:4': '1728x2304', '4:3': '2304x1728', '9:16': '1440x2560', '16:9': '2560x1440' },
 };
 const IMAGE_HD_FACTOR = 1.5;
+// 单张生图的尺寸：给了比例就换成具体像素（第三方线路不认 prompt 里写的比例），否则按档位
+function imageSizeOf(args) {
+  const tier = args.size === '1K' ? 'standard' : 'hd';
+  return IMAGE_SIZES[tier][args.aspect] || (tier === 'standard' ? '1K' : '2K');
+}
 function imageMime(abs) {
   const ext = path.extname(abs).toLowerCase();
   return ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : /\.jpe?g$/.test(ext) ? 'image/jpeg' : '';
@@ -3442,22 +3449,24 @@ async function executeTool(name, args, root, signal, callId) {
   if (name === 'request_secret') return requestSecretTool(args);
   if (name === 'explore' && root) return exploreTool(args, root, signal);
   if (!root) {
-    // 纯聊天对话：生成的图片存到默认的「文稿/Shuttle」；读写文件、执行命令不可用（附件除外）
+    // 纯聊天对话（没关联文件夹）
+    // 生成的图片、视频、配音：开了对话工具就存进这个对话的工作文件夹（和执行命令同一个目录，模型后续能直接处理），否则存默认的「文稿/Shuttle」
+    const mediaDir = chatToolsOn() ? chatWorkDir(runCtx.getStore()?.conv) : defaultWorkspace();
     if (name === 'text_to_speech') {
-      fs.mkdirSync(defaultWorkspace(), { recursive: true });
-      return textToSpeech(args, defaultWorkspace(), callId, signal);
+      fs.mkdirSync(mediaDir, { recursive: true });
+      return textToSpeech(args, mediaDir, callId, signal);
     }
     if (name === 'ai_visibility' || name === 'geo_content') {
       fs.mkdirSync(defaultWorkspace(), { recursive: true });
       return name === 'geo_content' ? geoContentTool(args, defaultWorkspace(), signal) : aiVisibility(args, defaultWorkspace(), signal);
     }
     if (name === 'generate_video') {
-      fs.mkdirSync(defaultWorkspace(), { recursive: true });
-      return generateVideo(args, defaultWorkspace(), callId, signal);
+      fs.mkdirSync(mediaDir, { recursive: true });
+      return generateVideo(args, mediaDir, callId, signal);
     }
     if (name === 'generate_image' || name === 'generate_images') {
-      fs.mkdirSync(defaultWorkspace(), { recursive: true });
-      return name === 'generate_images' ? generateImages(args, defaultWorkspace(), callId, signal) : generateImage(args, defaultWorkspace(), callId);
+      fs.mkdirSync(mediaDir, { recursive: true });
+      return name === 'generate_images' ? generateImages(args, mediaDir, callId, signal) : generateImage(args, mediaDir, callId);
     }
     if (name === 'read_file' && attachedPath(args.path)) {
       // 附件：下面按完整路径读
