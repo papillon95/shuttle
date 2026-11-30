@@ -405,7 +405,20 @@ function showToolVideo(callId, absPath) {
   const tag = document.createElement('span');
   tag.className = 'ai-tag';
   tag.textContent = T('aiGenerated');
-  box.append(v, tag);
+  // 播放器自带的「下载」在桌面端不生效：自己放「另存为」和「在文件夹中显示」
+  const bar = document.createElement('div');
+  bar.className = 'gen-video-bar';
+  const save = document.createElement('button');
+  save.textContent = T('videoSaveAs');
+  save.onclick = async () => {
+    const r = await window.api.videoSave(absPath);
+    if (r) showToast(T('videoSavedTo', { path: r }), 'ok');
+  };
+  const reveal = document.createElement('button');
+  reveal.textContent = T(navigator.platform.startsWith('Mac') ? 'imgReveal' : 'imgRevealWin');
+  reveal.onclick = () => window.api.videoReveal(absPath);
+  bar.append(save, reveal);
+  box.append(v, tag, bar);
   el.insertBefore(box, el.querySelector('pre'));
   el.open = true;
   scrollToEnd();
@@ -903,7 +916,9 @@ function renderMessages(messages, compact, toolDiffs) {
       const saved = call.name === 'generate_image' && /(?:已保存图片|Saved image) (.+?)(?:（| \()/.exec(m.content || '');
       if (saved && settings.workspace) showToolImage(m.tool_call_id, settings.workspace.replace(/[\\/]+$/, '') + '/' + saved[1]);
       const video = call.name === 'generate_video' && /(?:已生成视频并保存到|Video saved to) (.+?\.mp4)/.exec(m.content || '');
-      if (video && settings.workspace) showToolVideo(m.tool_call_id, settings.workspace.replace(/[\\/]+$/, '') + '/' + video[1]);
+      // 新版本工具结果里是完整路径（没关联文件夹时也能找到），老记录是相对工作区的路径
+      if (video && /^(\/|[A-Za-z]:[\\/])/.test(video[1])) showToolVideo(m.tool_call_id, video[1]);
+      else if (video && settings.workspace) showToolVideo(m.tool_call_id, settings.workspace.replace(/[\\/]+$/, '') + '/' + video[1]);
       if (call.name === 'browser_capture') {
         const shots = [...String(m.content || '').matchAll(/^(?:已保存截图|Saved screenshot) (.+\.png)$/gm)].map((x) => x[1]);
         for (const f of shots) shots.length > 1 ? showToolImageGrid(m.tool_call_id, f) : showToolImage(m.tool_call_id, f);

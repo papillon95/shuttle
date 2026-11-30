@@ -2831,13 +2831,14 @@ async function generateVideo(args, root, callId, signal) {
   const out = await Promise.race([job, stopped]);
   if (out.aborted) {
     // 停止等待：任务在服务器上照样生成、照样扣额度；生成完自动保存，并提示一下
-    job.then((o) => send({ type: 'toast', kind: o.error ? 'error' : 'ok', text: o.error || T('videoSavedLater', { path: rel }) })).catch(() => {});
-    return T('videoStillRunning', { path: rel });
+    job.then((o) => send({ type: 'toast', kind: o.error ? 'error' : 'ok', text: o.error || T('videoSavedLater', { path: abs }) })).catch(() => {});
+    return T('videoStillRunning', { path: abs });
   }
   if (out.error) return T('errorPrefix') + out.error;
   send({ type: 'video', callId, path: abs });
   send({ type: 'quota', quota: { billed: out.billed, remaining: out.remaining } });
-  return T('videoSaved', { path: rel, res: resolution, sec: duration, mb: out.mb, billed: Number(out.billed || 0).toLocaleString() });
+  // 给完整路径：没关联文件夹时视频存在客户端的「对话文件」目录里，只给相对路径用户找不到
+  return T('videoSaved', { path: abs, res: resolution, sec: duration, mb: out.mb, billed: Number(out.billed || 0).toLocaleString() });
 }
 
 // 画面比例 → 像素尺寸。standard 都在 Seedream 的低价档（≤ 261 万像素），hd 在高价档（≤ 463 万像素）
@@ -4555,6 +4556,24 @@ ipcMain.handle('image:saveUrl', async (_e, url) => {
   if (r.canceled || !r.filePath) return false;
   fs.writeFileSync(r.filePath, buf);
   return true;
+});
+// AI 生成的视频：另存为 / 在文件夹中显示（播放器自带的「下载」在桌面端不生效）
+function videoFile(p) {
+  const f = String(p || '');
+  return /\.mp4$/i.test(f) && path.isAbsolute(f) && fs.existsSync(f) ? f : null;
+}
+ipcMain.handle('video:save', async (_e, p) => {
+  const f = videoFile(p);
+  if (!f) return false;
+  const r = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('downloads'), path.basename(f)), filters: [{ name: 'Video', extensions: ['mp4'] }] });
+  if (r.canceled || !r.filePath) return false;
+  fs.copyFileSync(f, r.filePath);
+  return r.filePath;
+});
+ipcMain.handle('video:reveal', (_e, p) => {
+  const f = videoFile(p);
+  if (f) shell.showItemInFolder(f);
+  return !!f;
 });
 ipcMain.handle('image:menu', (e, src) => {
   const it = imageSource(src);

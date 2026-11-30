@@ -33,6 +33,8 @@ contextBridge.exposeInMainWorld('api', {
   imageSave: (src) => ipcRenderer.invoke('image:save', src),
   imageSaveUrl: (url) => ipcRenderer.invoke('image:saveUrl', url),
   imageMenu: (src) => ipcRenderer.invoke('image:menu', src),
+  videoSave: (p) => ipcRenderer.invoke('video:save', p),
+  videoReveal: (p) => ipcRenderer.invoke('video:reveal', p),
   filePath: (file) => {
     try {
       return webUtils.getPathForFile(file) || '';
