@@ -1,7 +1,7 @@
 // 「以后都允许」命令白名单测试：node scripts/test-allow.mjs
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { allowKey, commandAllowed } = require('../src/allow.js');
+const { allowKey, commandAllowed, readOnlyCommand, alwaysConfirm } = require('../src/allow.js');
 
 let failed = 0;
 function eq(name, got, want) {
@@ -61,6 +61,36 @@ eq('旧规则「env rm」不放行', allow('env rm -rf x', ['env rm']), false);
 eq('旧规则「/bin/rm」不放行', allow('/bin/rm -rf x', ['/bin/rm']), false);
 eq('手写的多余空格也能匹配', allow('npm  test', ['npm   test']), true);
 eq('空列表', allow('ls', []), false);
+
+// 只读命令：不用确认
+for (const cmd of [
+  'git status', 'git status --short && git log --oneline -10', 'git diff', 'git show --stat HEAD',
+  'git log --oneline --graph --all -10; echo ---; git log --oneline main..feature/x', 'git branch', 'git branch -a -vv',
+  'git branch --show-current', 'git remote -v', 'git stash list', 'git config --get user.name', 'git rev-parse --abbrev-ref HEAD',
+  'cat .gitignore; echo ---; cat notes.txt', 'ls -la', 'head -3 README.md', 'grep -n "x" a.js | head', 'wc -l *.js',
+  'git rev-parse --abbrev-ref main@{upstream} 2>&1', 'git branch -r 2>/dev/null', 'sed -n 1,20p a.js', 'find . -name "*.js"', 'node --version',
+]) eq('只读 ' + cmd, readOnlyCommand(cmd), true);
+// 不是只读：照原来的规则问
+for (const cmd of [
+  'git commit -m x', 'git add -A', 'git checkout -b feature/x', 'git branch feature/x', 'git branch -D x', 'git merge x',
+  'git status > out.txt', 'cat a > b', 'echo $(rm -rf x)', 'echo `whoami`', 'git status & rm x', 'sed -i "" s/a/b/ f', 'find . -delete',
+  'find . -name x -exec rm {} ;', 'node -e "1"', 'git -C /tmp status', 'git config user.name x', 'git tag v1', 'npm test', 'rm a',
+  'git remote add origin x', 'git stash', 'git reflog expire --all', 'git status && npm install',
+]) eq('非只读 ' + cmd, readOnlyCommand(cmd), false);
+// 永远要确认
+for (const [cmd, kind] of [
+  ['git push', 'push'], ['git push origin main', 'push'], ['git add . && git commit -m x && git push -u origin main', 'push'],
+  ['git reset --hard a2fa17e', 'discard'], ['git reset --hard', 'discard'], ['git clean -fd', 'discard'], ['git clean -xdf', 'discard'],
+  ['git checkout -- .', 'discard'], ['git checkout .', 'discard'], ['git checkout -f main', 'discard'], ['git restore README.md', 'discard'],
+  ['git stash drop', 'discard'], ['git stash clear', 'discard'], ['git branch -D feature/x', 'discard'],
+  ['git rebase main', 'history'], ['git rebase -i HEAD~3', 'history'], ['git commit --amend -m x', 'history'],
+  ['rm -rf build', 'discard'], ['rm -f a.txt', 'discard'], ['/bin/rm -r dist', 'discard'], ['npm publish', 'publish'], ['docker push x', 'publish'],
+]) eq('永远确认 ' + cmd, alwaysConfirm(cmd), kind);
+for (const cmd of [
+  'git status', 'git commit -m "x"', 'git checkout main', 'git checkout -b feature/y', 'git switch main', 'git restore --staged a.js',
+  'git reset HEAD a.js', 'git reset --soft HEAD~1', 'git merge feature/x', 'git branch -d merged', 'git stash', 'git stash pop', 'npm test',
+  'echo "push it"', 'git log --grep=push', 'rm a.txt', 'git pull',
+]) eq('不用强制确认 ' + cmd, alwaysConfirm(cmd), '');
 
 if (failed) {
   console.error(`\n${failed} 项失败`);

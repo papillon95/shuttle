@@ -21,7 +21,8 @@ const scheduler = require('./scheduler');
 const memory = require('./memory');
 const quickask = require('./quickask');
 const screenshot = require('./screenshot');
-const { allowKey, commandAllowed } = require('./allow');
+const allowRules = require('./allow');
+const { allowKey, commandAllowed } = allowRules;
 const { t } = require('./i18n');
 
 // 当前界面语言；主进程发给界面的文字、工具结果、系统提示都跟着它走
@@ -1480,7 +1481,8 @@ const VIDEO_TOOL = {
       '根据文字描述生成一段短视频（AI 生成，带声音）并保存到工作目录，生成后直接在对话里播放。只在用户明确要视频时调用；视频比图片贵很多，会扣不少会员额度（调用时会弹窗让用户确认）。' +
       '生成要 2～4 分钟，期间会显示进度。prompt 要具体：主体、动作、场景、镜头运动（推近、环绕、跟拍等）、光线、风格、声音。' +
       '清晰度默认 720p；用户说要高清、1080p 时用 1080p；用户说先试试、随便看看时用 480p 更省额度。时长默认 5 秒，最长 15 秒，越长越贵。' +
-      '免费用户、首月优惠期内的会员不能生成视频，工具会返回原因，照实告诉用户即可。',
+      '免费用户、首月优惠期内的会员不能生成视频，工具会返回原因，照实告诉用户即可。' +
+      '用户给了图片、想让图里的人物 / 产品 / 场景动起来或据此做视频时，带上参考图（use_attached_images 或 reference_images，最多 7 张）：生成的视频会保持图里的样子，通常从第一张图的画面开始；画面比例按图片的横竖选。',
     parameters: {
       type: 'object',
       properties: {
@@ -1489,6 +1491,8 @@ const VIDEO_TOOL = {
         resolution: { type: 'string', enum: ['480p', '720p', '1080p'], description: '清晰度，默认 720p' },
         aspect_ratio: { type: 'string', enum: ['16:9', '9:16', '1:1'], description: '画面比例：16:9 横屏（默认）、9:16 竖屏（抖音、视频号）、1:1 方形' },
         path: { type: 'string', description: '保存路径（相对工作目录），如 videos/cat.mp4；不填则自动命名' },
+        use_attached_images: { type: 'boolean', description: '用用户在对话里最近发的图片做参考图' },
+        reference_images: { type: 'array', items: { type: 'string' }, description: '作为参考图的工作目录里的图片路径（png / jpg / webp）' },
       },
       required: ['prompt'],
     },
@@ -2802,27 +2806,9 @@ async function generateImage(args, root, callId) {
     if (!ok) return T('rejectedImage');
   }
   // 参考图：用户最近发的图片（对话里的 dataURL）+ 工作目录里的图片文件，最多 4 张
-  const refs = [];
-  if (args.use_attached_images) {
-    const c = runCtx.getStore()?.conv || conv;
-    const msgs = c?.messages || [];
-    for (let i = msgs.length - 1; i >= 0 && !refs.length; i--) {
-      const m2 = msgs[i];
-      if (m2.role === 'user' && Array.isArray(m2.content)) for (const part of m2.content) if (part.type === 'image_url' && part.image_url?.url) refs.push(part.image_url.url);
-    }
-    if (!refs.length) return T('imageNoAttached');
-  }
-  for (const p of args.reference_images || []) {
-    const abs = tools.safePath(root, p);
-    if (!fs.existsSync(abs)) return T('errorPrefix') + T('imageRefMissing', { path: p });
-    const ext = path.extname(abs).toLowerCase();
-    const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : /\.jpe?g$/.test(ext) ? 'image/jpeg' : '';
-    if (!mime) return T('errorPrefix') + T('imageRefType', { path: p });
-    const buf = fs.readFileSync(abs);
-    if (buf.length > 10 * 1024 * 1024) return T('errorPrefix') + T('imageRefTooBig', { path: p });
-    refs.push(`data:${mime};base64,${buf.toString('base64')}`);
-  }
-  if (refs.length > 4) refs.splice(4);
+  const got = collectRefImages(args, root, 4, 2048);
+  if (got.error) return got.error;
+  const refs = got.refs;
   send({ type: 'status', text: T(refs.length ? 'imageEditing' : 'imageGenerating') });
   const r = await api('/aidesk/image/generations', {
     method: 'POST', token: token(), timeout: 180000,
@@ -2857,6 +2843,49 @@ async function generateImage(args, root, callId) {
   return T('imageSaved', { path: rel, size: img.size || '', billed: Number(r.data.billed || 0).toLocaleString() });
 }
 
+/**
+ * 收集参考图：用户最近一条消息里的图片（use_attached_images）+ 工作目录里的图片文件。
+ * 返回 { refs: dataURL[] } 或 { error }。每张缩到最长边 maxSide 的 JPEG：服务器单次请求最多 20MB，几张原图很容易超
+ */
+function collectRefImages(args, root, max, maxSide) {
+  const refs = [];
+  if (args.use_attached_images) {
+    const c = runCtx.getStore()?.conv || conv;
+    const msgs = c?.messages || [];
+    for (let i = msgs.length - 1; i >= 0 && !refs.length; i--) {
+      const m2 = msgs[i];
+      if (m2.role === 'user' && Array.isArray(m2.content)) for (const part of m2.content) if (part.type === 'image_url' && part.image_url?.url) refs.push(part.image_url.url);
+    }
+    if (!refs.length) return { error: T('imageNoAttached') };
+  }
+  for (const p of args.reference_images || []) {
+    const abs = tools.safePath(root, p);
+    if (!fs.existsSync(abs)) return { error: T('errorPrefix') + T('imageRefMissing', { path: p }) };
+    const ext = path.extname(abs).toLowerCase();
+    const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : /\.jpe?g$/.test(ext) ? 'image/jpeg' : '';
+    if (!mime) return { error: T('errorPrefix') + T('imageRefType', { path: p }) };
+    const buf = fs.readFileSync(abs);
+    if (buf.length > 10 * 1024 * 1024) return { error: T('errorPrefix') + T('imageRefTooBig', { path: p }) };
+    refs.push(`data:${mime};base64,${buf.toString('base64')}`);
+  }
+  return { refs: refs.slice(0, max).map((u) => shrinkDataUrl(u, maxSide)) };
+}
+/** 图片缩到最长边 maxSide、转 JPEG（读不了的格式原样返回） */
+function shrinkDataUrl(dataUrl, maxSide) {
+  try {
+    let img = nativeImage.createFromDataURL(dataUrl);
+    if (img.isEmpty()) return dataUrl;
+    const { width, height } = img.getSize();
+    if (Math.max(width, height) > maxSide) img = width >= height ? img.resize({ width: maxSide, quality: 'best' }) : img.resize({ height: maxSide, quality: 'best' });
+    let q = 88;
+    let jpg = img.toJPEG(q);
+    while (jpg.length > 2.2 * 1024 * 1024 && q > 50) jpg = img.toJPEG((q -= 12));
+    return jpg.length < dataUrl.length * 0.75 || Math.max(width, height) > maxSide ? `data:image/jpeg;base64,${jpg.toString('base64')}` : dataUrl;
+  } catch {
+    return dataUrl;
+  }
+}
+
 /** 生成视频：确认 → 提交 → 每 8 秒查进度 → 下载保存 → 对话里播放。用户点停止时不再等，但视频照样生成、完成后自动保存 */
 async function generateVideo(args, root, callId, signal) {
   if (!currentUser) return T('imageNeedsPlatform');
@@ -2867,10 +2896,13 @@ async function generateVideo(args, root, callId, signal) {
   const aspect = ['16:9', '9:16', '1:1'].includes(args.aspect_ratio) ? args.aspect_ratio : '16:9';
   const credits = Number((m.credits || {})[resolution] || 0) * duration;
   // 视频很贵：不管用户怎么设置自动执行，都要确认
-  const ok = await askConfirm({ tool: 'generate_video', title: T('confirmVideo', { res: resolution, sec: duration, n: credits.toLocaleString() }), command: args.prompt });
+  const got = collectRefImages(args, root, 7, 1536);
+  if (got.error) return got.error;
+  const refs = got.refs;
+  const ok = await askConfirm({ tool: 'generate_video', title: T('confirmVideo', { res: resolution, sec: duration, n: credits.toLocaleString() }) + (refs.length ? T('videoWithRefs', { n: refs.length }) : ''), command: args.prompt });
   if (!ok) return T('rejectedVideo');
   send({ type: 'status', text: T('videoSubmitting') });
-  const r = await api('/aidesk/video/generations', { method: 'POST', token: token(), timeout: 70000, body: { prompt: String(args.prompt || ''), duration, resolution, aspect_ratio: aspect } });
+  const r = await api('/aidesk/video/generations', { method: 'POST', token: token(), timeout: 120000, body: { prompt: String(args.prompt || ''), duration, resolution, aspect_ratio: aspect, ...(refs.length ? { images: refs } : {}) } });
   if (!r.ok) {
     if (r.error === 'unauthorized') send({ type: 'auth-expired' });
     const extra = r.error === 'upstream_error' && r.data?.detail ? `（${String(r.data.detail).slice(0, 200)}）` : '';
@@ -3466,11 +3498,15 @@ async function executeTool(name, args, root, signal, callId) {
     case 'run_command': {
       const blocked = (st.blockedCommands || []).find((b) => b.trim() && args.command.includes(b.trim()));
       if (blocked) return T('blockedCmd', { rule: blocked.trim() });
-      // 「以后都允许」过的命令不再询问（手机远程发起的任务照旧每次确认）
+      // 「以后都允许」过的命令、只读的命令（git status、cat…）不再询问（手机远程发起的任务照旧每次确认）；
+      // 推送、发布、丢弃改动、改写历史这类不管设置成什么都要确认，也不给「以后都允许」
       const remoteRun = !!runCtx.getStore()?.conv?.remote;
-      if (needsConfirm(name) && !(!remoteRun && commandAllowed(args.command, st.allowedCommands))) {
-        const key = remoteRun ? '' : allowKey(args.command);
-        const r = await askConfirm({ tool: name, title: T(args.background ? 'confirmCmdBg' : 'confirmCmd'), command: args.command, ...(key ? { allowKey: key } : {}) }, true);
+      const danger = allowRules.alwaysConfirm(args.command);
+      const skip = !remoteRun && (commandAllowed(args.command, st.allowedCommands) || allowRules.readOnlyCommand(args.command));
+      if (danger || (needsConfirm(name) && !skip)) {
+        const key = remoteRun || danger ? '' : allowKey(args.command);
+        const title = danger ? T('confirmCmdDanger', { what: T('danger_' + danger) }) : T(args.background ? 'confirmCmdBg' : 'confirmCmd');
+        const r = await askConfirm({ tool: name, title, command: args.command, ...(key ? { allowKey: key } : {}) }, true);
         if (!r.ok) return T('rejectedCmd');
         if (r.values?.always === true && key) {
           const s2 = loadSettings();

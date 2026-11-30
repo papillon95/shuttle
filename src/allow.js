@@ -90,4 +90,87 @@ function commandAllowed(command, list) {
   });
 }
 
-module.exports = { SHELL_OPS, RISKY_CMDS, allowKey, commandAllowed };
+// ---------- 只读命令：每一段都只是查看，不改任何东西，就不用用户确认 ----------
+// 「每次询问」模式下 git status、cat 这类命令也要点确认，一个小任务要点好几次；只读的直接放行。
+// 只认很保守的一组：有写重定向、命令替换、后台执行，或者任何一段不在清单里，都按原来的规则询问。
+const READONLY_CMDS = new Set([
+  'ls', 'pwd', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'file', 'stat', 'du', 'df',
+  'echo', 'printf', 'which', 'whoami', 'date', 'tree', 'diff', 'sort', 'uniq', 'cut', 'basename', 'dirname',
+  'realpath', 'true', 'column', 'nl', 'cmp', 'md5', 'md5sum', 'shasum', 'sha256sum', 'type',
+]);
+const GIT_READONLY = /^(status|log|diff|show|rev-parse|describe|ls-files|blame|shortlog|cherry|merge-base|count-objects|show-ref|ls-tree|cat-file)$/;
+const GIT_BRANCH_FLAGS = /^(-a|-r|-v|-vv|--all|--remotes|--verbose|--list|-l|--show-current|--no-color|--color|--sort=\S+|--contains|--merged|--no-merged|--format=\S+)$/;
+// 先去掉无害的写法（2>&1、扔进 /dev/null），再按 && || ; | 换行切开
+function segments(command) {
+  return String(command || '')
+    .replace(/\s*[12]?>\s*\/dev\/null/g, ' ')
+    .replace(/\s*2>&1/g, ' ')
+    .split(/&&|\|\||;|\||\n/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+function readOnlySegment(seg) {
+  const t = seg.split(/\s+/);
+  const name = baseName(t[0]);
+  if (name === 'git') {
+    if (!t[1] || t[1].startsWith('-')) return false; // git -C x …、git -c k=v …：不认
+    const sub = t[1].toLowerCase();
+    const rest = t.slice(2);
+    if (GIT_READONLY.test(sub)) return !rest.some((x) => /^--(output|ext-diff)/.test(x));
+    if (sub === 'branch') {
+      // 只认列出分支：带 -d/-D/-m/-c 或分支名（会新建分支）的都不算
+      for (let i = 0; i < rest.length; i++) {
+        if (GIT_BRANCH_FLAGS.test(rest[i])) {
+          if (/^--(contains|merged|no-merged)$/.test(rest[i]) && rest[i + 1] && !rest[i + 1].startsWith('-')) i++;
+          continue;
+        }
+        return false;
+      }
+      return true;
+    }
+    if (sub === 'remote') return rest.length === 0 || (rest.length === 1 && /^(-v|--verbose)$/.test(rest[0]));
+    if (sub === 'tag') return rest.length === 0 || rest.every((x) => /^(-l|--list|-n\d*)$/.test(x) || (!x.startsWith('-') && rest.includes('-l')));
+    if (sub === 'stash') return rest[0] === 'list' || rest[0] === 'show';
+    if (sub === 'reflog') return rest.length === 0 || rest[0] === 'show' || rest[0].startsWith('-');
+    if (sub === 'config') return rest.some((x) => /^(--get|--get-all|--list|-l|--get-regexp)$/.test(x)) && !rest.some((x) => /^--(add|unset|replace|rename|remove|edit)/.test(x));
+    return false;
+  }
+  if (name === 'sed') return !t.slice(1).some((x) => /^-[a-zA-Z]*i/.test(x) || x.startsWith('--in-place'));
+  if (name === 'find') return !t.slice(1).some((x) => /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(x));
+  // 只是看版本号
+  if (t.length === 2 && t[1] === '--version') return true;
+  return READONLY_CMDS.has(name);
+}
+/** 整条命令都只是查看（每一段都只读，没有写重定向、命令替换、后台执行） */
+function readOnlyCommand(command) {
+  const c = String(command || '').trim();
+  if (!c) return false;
+  const cleaned = c.replace(/\s*[12]?>\s*\/dev\/null/g, ' ').replace(/\s*2>&1/g, ' ');
+  if (/[`<>]|\$\(|(^|[^&])&($|[^&])/.test(cleaned)) return false;
+  const segs = segments(c);
+  return segs.length > 0 && segs.every(readOnlySegment);
+}
+
+// ---------- 永远要确认：不管审批设成「全部自动」还是加过白名单 ----------
+// 对外、不可撤回、会丢东西的命令：推送、发布、丢弃改动、删分支、改写历史、递归 / 强制删除
+const ALWAYS_CONFIRM = [
+  ['push', /\bgit\s+push\b/],
+  ['discard', /\bgit\s+reset\b[^;&|\n]*--hard\b/],
+  ['discard', /\bgit\s+clean\b[^;&|\n]*\s-[a-zA-Z]*f/],
+  ['discard', /\bgit\s+checkout\s+(?:[^;&|\n]*\s)?(--\s|\.(\s|$)|-f\b|--force\b)/],
+  ['discard', /\bgit\s+restore\b(?![^;&|\n]*--staged)/],
+  ['discard', /\bgit\s+stash\s+(drop|clear)\b/],
+  ['discard', /\bgit\s+branch\s+[^;&|\n]*(-D\b|--delete\s+--force|-d\s+-f|--force\s+--delete)/],
+  ['history', /\bgit\s+(rebase|filter-branch|filter-repo|update-ref)\b/],
+  ['history', /\bgit\s+commit\b[^;&|\n]*--amend\b/],
+  ['discard', /(^|[\s;&|(])(\/bin\/)?rm\s+(-[a-zA-Z]*[rRf][a-zA-Z]*\s|--recursive|--force)/],
+  ['publish', /\b(npm|pnpm|yarn|bun)\s+(publish|unpublish)\b|\bcargo\s+publish\b|\bgh\s+release\s+create\b|\bdocker\s+push\b|\btwine\s+upload\b/],
+];
+/** 命令属于「永远要确认」的哪一类：push / discard / history / publish；都不是返回 '' */
+function alwaysConfirm(command) {
+  const c = String(command || '');
+  for (const [kind, re] of ALWAYS_CONFIRM) if (re.test(c)) return kind;
+  return '';
+}
+
+module.exports = { SHELL_OPS, RISKY_CMDS, allowKey, commandAllowed, readOnlyCommand, alwaysConfirm };
