@@ -81,7 +81,7 @@ function loadSettings() {
     provider: 'deepseek', models: {}, keys: {}, extraModels: {}, customBaseUrl: '', workspace: '',
     customInstructions: '',
     temperature: 0.2,
-    maxSteps: 40,
+    maxSteps: 60,
     commandTimeout: 60,
     blockedCommands: ['rm -rf /', 'rm -rf ~', 'sudo ', 'git push --force', 'git push -f', 'mkfs', 'shutdown', 'reboot'],
     ignoreDirs: tools.DEFAULT_IGNORE,
@@ -1029,7 +1029,7 @@ function compactMessages(messages, c) {
       ...rest,
     ];
   }
-  const out = messages.map(({ userText, attachments, expert, expertAsk, expertModel, undoNote, steer, ...m }) => m);
+  const out = messages.map(({ userText, attachments, expert, expertAsk, expertModel, undoNote, steer, autoContinue, ...m }) => m);
   // 图片的 base64 不按字符计（厂商按每张约 1000 token 计费），否则带一张图就会把旧对话全挤掉
   const size = () => charsOf(out);
   const budget = c?.ctxRatio ? Math.round(ctxLimit(loadSettings()) / ctxRatioOf(c)) : CONTEXT_BUDGET_CHARS;
@@ -3904,12 +3904,34 @@ function abortPromise(signal) {
     else signal.addEventListener('abort', fail, { once: true });
   });
 }
+// ---------- 不卡壳：临时故障自动重试、说了要做却停下时提醒继续 ----------
+const RETRY_TRANSIENT = 2;
+/** 值得自动重试的错误：网络、超时、流中断、厂商临时出错、空回复；额度、会员、登录、参数错误不重试 */
+function transientError(e) {
+  if (!e || e.name === 'AbortError') return false;
+  if (e instanceof PlatformError) return /^(upstream_error|upstream_unreachable|server_error|upstream_empty|too_many_requests)$/.test(e.code || '');
+  return /fetch failed|network|socket|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|terminated|timeout|timed out|stream|aborted by server|502|503|504|529|空回复|empty/i.test(String(e.message || ''));
+}
+/** 回复的最后一句是在宣布「接下来要做什么」，而不是在提问或交付结果 */
+function announcesWithoutDoing(text) {
+  const tail = String(text || '').trim().split('\n').filter((l) => l.trim()).slice(-2).join(' ').slice(-160);
+  if (/[？?]\s*$/.test(tail)) return false; // 在问用户
+  if (/(要不要|是否需要|需要我|你看|告诉我|确认一下|请确认|选哪|选一个|如果你|您看)/.test(tail)) return false;
+  return /(接下来|下面|现在|马上|这就|然后|先)(我)?(将|会|来|去|开始|直接|继续)?[^。！\n]{0,24}(修改|改|创建|新建|写|编写|执行|运行|生成|处理|安装|实现|修复|添加|更新|删除|读取|查看|检查|搜索|调整)[^。！？?\n]{0,40}[：:。…]?\s*$/.test(tail) ||
+    /\b(Let me|I'll now|I will now|Now I'll|Next,? I'll|I'm going to)\b[^.?!]{0,80}[:.…]?\s*$/i.test(tail);
+}
+
 async function runLoop(settings, c, msgs, userText, signal) {
   let suggestFrom = null;
   let failed = false;
   try {
     // 深度编程模式（大项目）默认放宽到 80 步
-    const maxSteps = Math.max(Number(settings.maxSteps) || 40, agentMode() ? 80 : 0);
+    // 默认 60 步（原来 40，大一点的任务常被打断）；没改过设置的老用户存的还是旧默认值 40，按新默认算。深度编程模式至少 120 步
+    const savedSteps = Number(settings.maxSteps) || 60;
+    const maxSteps = Math.max(savedSteps === 40 ? 60 : savedSteps, agentMode() ? 120 : 0);
+    let nudged = false; // 「说了要做却停下」的提醒，每条用户消息最多一次
+    let lastFailSig = ''; // 上一次失败的工具调用（名字 + 参数）
+    let failStreak = 0;
     let taskTokens = 0; // 本次任务（这条用户消息触发的所有模型调用）累计 token
     let taskCalls = 0;
     const run0 = runs.get(c.id);
@@ -3941,16 +3963,33 @@ async function runLoop(settings, c, msgs, userText, signal) {
       send({ type: 'thinking' });
       const t0 = Date.now();
       let called;
-      try {
-        called = await callModel(settings, signal, c);
-      } catch (e) {
-        // 后台下架 / 换了模型而客户端还是旧列表：刷新模型列表，换到可用的模型再试一次
-        if (!(e instanceof PlatformError) || e.code !== 'model_unavailable' || settings.useOwnKey || step > 0) throw e;
-        await refreshCatalog().catch(() => {});
-        if (!platformModels().length) throw e;
-        settings.platformModel = effectivePlatformModel(loadSettings());
-        send({ type: 'catalog-changed', convId: null });
-        called = await callModel(settings, signal, c);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          called = await callModel(settings, signal, c);
+          // 空回复（没文字也没工具调用）：多半是厂商偶发抽风，重来一次通常就好，别让用户对着空白重问
+          if (!called.msg.tool_calls?.length && !String(called.msg.content || '').trim() && attempt < RETRY_TRANSIENT) {
+            send({ type: 'assistant-discard' });
+            send({ type: 'status', text: T('autoRetry', { n: attempt + 1 }) });
+            continue;
+          }
+          break;
+        } catch (e) {
+          if (signal.aborted) throw e;
+          // 后台下架 / 换了模型而客户端还是旧列表：刷新模型列表，换到可用的模型再试一次
+          if (e instanceof PlatformError && e.code === 'model_unavailable' && !settings.useOwnKey && step === 0 && attempt === 0) {
+            await refreshCatalog().catch(() => {});
+            if (!platformModels().length) throw e;
+            settings.platformModel = effectivePlatformModel(loadSettings());
+            send({ type: 'catalog-changed', convId: null });
+            continue;
+          }
+          // 网络断了、流中途断开、厂商临时出错：等一会儿自动重试，最多 RETRY_TRANSIENT 次；额度、会员、登录这类不重试
+          if (attempt >= RETRY_TRANSIENT || !transientError(e)) throw e;
+          send({ type: 'assistant-discard' });
+          send({ type: 'status', text: T('autoRetry', { n: attempt + 1 }) });
+          await new Promise((r) => setTimeout(r, [3000, 8000][attempt] || 8000));
+          if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+        }
       }
       const { msg, usage, sent } = called;
       reportUsage(settings, usage, 'success', Date.now() - t0);
@@ -3968,6 +4007,14 @@ async function runLoop(settings, c, msgs, userText, signal) {
         // 回答写完前用户又插了话：接着按新要求做，不结束
         if (runs.get(c.id)?.steer?.length && step + 1 < maxSteps) continue;
         if (typeof clean.content === 'string' && clean.content.trim()) {
+          // 回复最后说「接下来我来改 / 我现在去执行」却没有调用工具就停了：提醒它接着做，不用用户再说一遍「继续」
+          if (!nudged && c.workspace && step + 1 < maxSteps && announcesWithoutDoing(clean.content)) {
+            nudged = true;
+            msgs.push({ role: 'user', content: T('autoContinueMsg'), autoContinue: true });
+            saveConv(c);
+            send({ type: 'notice', text: T('autoContinueNotice') });
+            continue;
+          }
           suggestFrom = clean.content;
           reportCannot(c, userText, clean.content);
         }
@@ -4023,6 +4070,14 @@ async function runLoop(settings, c, msgs, userText, signal) {
         const diff = d ? { path: d.path, rows: d.rows, ...tools.diffStats(d.rows) } : undefined;
         if (diff) (c.toolDiffs ||= {})[call.id] = diff;
         result = redactSecrets(result); // 命令输出、读到的文件里如果有用户保存的密钥，回给模型前打码
+        // 同一个工具、同样的参数连续失败：第 3 次起直接告诉模型别再原样重试，换办法或者跟用户说明（不然会一直耗步数）
+        {
+          const sig = call.function.name + '|' + String(call.function.arguments || '');
+          const isErr = /^(错误：|Error: )/.test(result);
+          failStreak = isErr && sig === lastFailSig ? failStreak + 1 : isErr ? 1 : 0;
+          lastFailSig = isErr ? sig : '';
+          if (failStreak >= 3) result += '\n\n' + T('repeatFailHint', { n: failStreak });
+        }
         send({ type: 'tool', id: call.id, name: call.function.name, args, status: 'done', result, diff });
         msgs.push({ role: 'tool', tool_call_id: call.id, content: result });
         saveConv(c);
@@ -4033,7 +4088,8 @@ async function runLoop(settings, c, msgs, userText, signal) {
     failed = e.name !== 'AbortError';
     if (failed) reportRunError(e, settings);
     if (e instanceof PlatformError) send({ type: 'platform-error', code: e.code, text: e.message, data: e.data });
-    else send({ type: 'error', text: e.name === 'AbortError' ? T('stopped') : e.message });
+    // 网络类错误（fetch failed、超时、流中断）原文用户看不懂：换成一句人话，界面上有「重试」按钮
+    else send({ type: 'error', text: e.name === 'AbortError' ? T('stopped') : transientError(e) ? T('netErrorFriendly') : e.message });
     reportUsage(settings, null, e.name === 'AbortError' ? 'cancelled' : 'error', null, e.name === 'AbortError' ? null : 'client_error');
     // 保证消息历史合法：未完成的 tool_calls 补上占位结果（多个工具执行到一半被中断时，后面的也要补）
     const fixed = fixToolPairs(msgs);
@@ -4509,6 +4565,23 @@ ipcMain.handle('chat:send', (_e, input) => {
   return true;
 });
 ipcMain.handle('chat:stop', (_e, id) => stopRun(id || conv?.id));
+// 出错后点「重试」：不加新消息，在当前对话上接着跑（模型接着回答原来的问题；中断的工具调用已经补了占位结果）
+ipcMain.handle('chat:resume', () => {
+  if (!conv || !conv.messages?.length) return { ok: false, error: 'no_conv' };
+  if (runs.has(conv.id)) return { ok: false, error: 'running' };
+  if (runs.size >= MAX_RUNS) return { ok: false, error: 'too_many', message: T('bgTooMany', { n: MAX_RUNS }) };
+  if (!currentUser) return { ok: false, error: 'login', message: T('needLogin') };
+  const c = conv;
+  const settings = loadSettings();
+  const lastUser = [...c.messages].reverse().find((m) => m.role === 'user' && !m.autoContinue);
+  const userText = typeof lastUser?.content === 'string' ? lastUser.content : lastUser?.userText || '';
+  const abort = new AbortController();
+  runs.set(c.id, { conv: c, abort, partial: '', startedAt: Date.now(), steer: [] });
+  send({ type: 'convs-changed', currentId: c.id, runId: c.id });
+  runCtx.run({ conv: c }, () => runLoop(settings, c, c.messages, userText, abort.signal));
+  return true;
+});
+
 // 问「到哪了」：直接从运行状态回答（不调用模型、不打断、不花 token）
 ipcMain.handle('chat:progress', (_e, id) => {
   const r = runs.get(id);

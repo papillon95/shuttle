@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('api', {
   openConv: (id) => ipcRenderer.invoke('conv:open', id),
   deleteConv: (id) => ipcRenderer.invoke('conv:delete', id),
   send: (input) => ipcRenderer.invoke('chat:send', input),
+  resume: () => ipcRenderer.invoke('chat:resume'),
   openImage: (p) => ipcRenderer.invoke('open:image', p),
   imageCopy: (src) => ipcRenderer.invoke('image:copy', src),
   imageSave: (src) => ipcRenderer.invoke('image:save', src),

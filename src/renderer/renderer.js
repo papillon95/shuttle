@@ -894,7 +894,13 @@ function renderMessages(messages, compact, toolDiffs) {
     const m = messages[i];
     if (compact?.upto === i) addCompactDivider();
     if (m.role === 'user' && m.expertAsk) addMsg('expert-ask', esc(T('expertAskMsg', { name: expertName(m.expertAsk) })));
-    else if (m.role === 'user') addUserMsg(m.attachments ? userHtml(m.userText ?? '', m.attachments) + imgOnly(m.content) : userHtml(m.content), userPayload(m));
+    else if (m.role === 'user' && m.autoContinue) {
+      // 自动「提醒继续」的消息不是用户打的字：显示成一行灰色提示
+      const n = document.createElement('div');
+      n.className = 'notice-line';
+      n.textContent = T('autoContinueNotice');
+      append(n);
+    } else if (m.role === 'user') addUserMsg(m.attachments ? userHtml(m.userText ?? '', m.attachments) + imgOnly(m.content) : userHtml(m.content), userPayload(m));
     else if (m.role === 'assistant' && m.undoNote) addMsg('note undo-note', esc(m.content));
     else if (m.role === 'assistant') {
       if (m.content) addReplyActs(addMsg('assistant' + (m.expert ? ' from-expert' : ''), (m.expert ? expertTag(expertName(m.expert) + (m.expertModel ? `（${m.expertModel}）` : '')) : '') + md(m.content)), typeof m.content === 'string' ? m.content : '');
@@ -2003,6 +2009,14 @@ window.api.onEvent((evt) => {
         requestAnimationFrame(() => renderStream(false));
       }
       break;
+    case 'assistant-discard':
+      // 这次回复中途出错 / 是空的，马上会自动重试：把没写完的那段去掉，免得重试后出现两遍
+      if (streamEl) {
+        streamEl.remove();
+        streamEl = null;
+        streamText = '';
+      }
+      break;
     case 'assistant-end':
       renderStream(true);
       addReplyActs(streamEl, streamText);
@@ -2134,9 +2148,31 @@ window.api.onEvent((evt) => {
     case 'suggestion':
       if (!running) setSuggestion(evt.text);
       break;
-    case 'error':
-      addMsg('error', esc(evt.text));
+    case 'error': {
+      const el = addMsg('error', esc(evt.text));
+      // 出错了给一个「重试」按钮：接着刚才的任务做，不用用户把问题再打一遍
+      if (el && evt.text !== T('stopped')) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'primary small continue-btn';
+        b.textContent = T('retryBtn');
+        b.onclick = async () => {
+          b.remove();
+          // 在当前对话上接着跑，不发新消息（模型接着回答原来的问题）
+          stickBottom = true;
+          setRunning(true);
+          if (currentConvId) runningConvs.add(currentConvId);
+          const started = await window.api.resume();
+          if (started === false || (started && started.ok === false)) {
+            if (currentConvId) runningConvs.delete(currentConvId);
+            setRunning(false);
+            if (started && started.message) showToast(started.message);
+          }
+        };
+        el.appendChild(b);
+      }
       break;
+    }
     case 'done':
       planEl?.classList.add('idle');
       if (evt.checkpoint) {
@@ -2740,7 +2776,7 @@ function openSettings(tab = 'models') {
   renderMemory();
   $('temperature').value = settings.temperature;
   $('tempVal').textContent = settings.temperature;
-  $('maxSteps').value = settings.maxSteps;
+  $('maxSteps').value = Number(settings.maxSteps) === 40 ? 60 : settings.maxSteps;
   $('suggestNext').checked = settings.suggestNext !== false;
   $('errorReports').checked = settings.errorReports !== false;
   $('imageWatermark').checked = settings.imageWatermark !== false;
@@ -2801,7 +2837,7 @@ $('settingsSave').onclick = async () => {
     customInstructions: $('customInstructions').value.trim(),
     memory: $('memoryOn').checked,
     temperature: Number($('temperature').value),
-    maxSteps: clampNum($('maxSteps').value, 5, 200, 40),
+    maxSteps: clampNum($('maxSteps').value, 5, 200, 60),
     suggestNext: $('suggestNext').checked,
     errorReports: $('errorReports').checked,
     approval: $('approvalSel2').value,
