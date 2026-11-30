@@ -389,6 +389,28 @@ function showToolAudio(callId, absPath) {
   scrollToEnd();
 }
 
+// AI 生成的视频：对话里直接播放，左上角标「AI 生成」
+function showToolVideo(callId, absPath) {
+  const el = toolEls[callId];
+  if (!el || el.querySelector('.gen-video')) return;
+  const box = document.createElement('div');
+  box.className = 'gen-video';
+  const v = document.createElement('video');
+  v.controls = true;
+  v.preload = 'metadata';
+  v.playsInline = true;
+  v.src = fileUrl(absPath) + '?t=' + Date.now();
+  v.title = absPath;
+  v.onerror = () => box.remove();
+  const tag = document.createElement('span');
+  tag.className = 'ai-tag';
+  tag.textContent = T('aiGenerated');
+  box.append(v, tag);
+  el.insertBefore(box, el.querySelector('pre'));
+  el.open = true;
+  scrollToEnd();
+}
+
 const SEND_ICONS = {
   send: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
   stop: '<svg viewBox="0 0 24 24" width="14" height="14"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor"/></svg>',
@@ -449,6 +471,7 @@ function toolSummary(name, a) {
   if (name === 'search') return a.pattern;
   if (name === 'run_command') return a.command;
   if (name === 'generate_image') return a.prompt;
+  if (name === 'generate_video') return `${a.resolution || '720p'} · ${a.duration || 5}s · ${a.prompt || ''}`;
   if (name === 'text_to_speech') return (a.voice ? a.voice + ' · ' : '') + String(a.text || a.text_file || '').slice(0, 80);
   if (name === 'generate_images') return T('batchToolSummary', { n: (a.items || []).length });
   if (name === 'ai_visibility' || name === 'geo_content') return a.brand || a.project || '';
@@ -879,6 +902,8 @@ function renderMessages(messages, compact, toolDiffs) {
       if (voiced && settings.workspace) showToolAudio(m.tool_call_id, settings.workspace.replace(/[\\/]+$/, '') + '/' + voiced[1]);
       const saved = call.name === 'generate_image' && /(?:已保存图片|Saved image) (.+?)(?:（| \()/.exec(m.content || '');
       if (saved && settings.workspace) showToolImage(m.tool_call_id, settings.workspace.replace(/[\\/]+$/, '') + '/' + saved[1]);
+      const video = call.name === 'generate_video' && /(?:已生成视频并保存到|Video saved to) (.+?\.mp4)/.exec(m.content || '');
+      if (video && settings.workspace) showToolVideo(m.tool_call_id, settings.workspace.replace(/[\\/]+$/, '') + '/' + video[1]);
       if (call.name === 'browser_capture') {
         const shots = [...String(m.content || '').matchAll(/^(?:已保存截图|Saved screenshot) (.+\.png)$/gm)].map((x) => x[1]);
         for (const f of shots) shots.length > 1 ? showToolImageGrid(m.tool_call_id, f) : showToolImage(m.tool_call_id, f);
@@ -1976,6 +2001,12 @@ window.api.onEvent((evt) => {
       break;
     case 'audio':
       showToolAudio(evt.callId, evt.path);
+      break;
+    case 'video':
+      showToolVideo(evt.callId, evt.path);
+      break;
+    case 'toast':
+      showToast(evt.text, evt.kind || 'info');
       break;
     case 'confirm':
       showConfirm(evt);

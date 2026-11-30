@@ -227,6 +227,47 @@ async function refreshCatalog() {
   fs.writeFileSync(IMAGE_MODELS_FILE(), JSON.stringify(imageModelsCache));
   ttsModelsCache = r.data.ttsModels || [];
   fs.writeFileSync(TTS_MODELS_FILE(), JSON.stringify(ttsModelsCache));
+  videoModelsCache = r.data.videoModels || [];
+  fs.writeFileSync(VIDEO_MODELS_FILE(), JSON.stringify(videoModelsCache));
+  if (r.data.ctx && typeof r.data.ctx === 'object') {
+    ctxCfgCache = r.data.ctx;
+    fs.writeFileSync(CTX_CFG_FILE(), JSON.stringify(ctxCfgCache));
+  }
+}
+// 上下文上限和自动整理门槛（服务器目录里的 ctx，后台可调；没拿到时用下面 ctxCfg() 里的默认值）
+const CTX_CFG_FILE = () => path.join(app.getPath('userData'), 'ctx-config.json');
+let ctxCfgCache;
+function ctxCfg() {
+  if (ctxCfgCache === undefined) {
+    try {
+      ctxCfgCache = JSON.parse(fs.readFileSync(CTX_CFG_FILE(), 'utf8'));
+    } catch {
+      ctxCfgCache = null;
+    }
+  }
+  const c = ctxCfgCache || {};
+  const n = (v, d) => (Number(v) > 0 ? Number(v) : d);
+  return {
+    cap: Number(process.env.AGENT_CTX_CAP) || n(c.cap, 128000),
+    compactTokens: Number(process.env.AGENT_COMPACT_TOKENS) || n(c.compactTokens, 64000),
+    bigWindowMin: n(c.bigWindowMin, 200000),
+    bigCap: Number(process.env.AGENT_CTX_CAP) || n(c.bigCap, 200000),
+    bigCompactTokens: Number(process.env.AGENT_COMPACT_TOKENS) || n(c.bigCompactTokens, 120000),
+    minGrowth: n(c.minGrowth, 24000),
+  };
+}
+// 视频模型（服务器目录里的 videoModels）：credits 是各清晰度每秒扣多少额度
+const VIDEO_MODELS_FILE = () => path.join(app.getPath('userData'), 'video-models.json');
+let videoModelsCache;
+function videoModels() {
+  if (videoModelsCache === undefined) {
+    try {
+      videoModelsCache = JSON.parse(fs.readFileSync(VIDEO_MODELS_FILE(), 'utf8'));
+    } catch {
+      videoModelsCache = [];
+    }
+  }
+  return videoModelsCache || [];
 }
 // 配音模型（服务器目录里的 ttsModels），目前是千问 TTS
 const TTS_MODELS_FILE = () => path.join(app.getPath('userData'), 'tts-models.json');
@@ -898,10 +939,10 @@ const OLD_REASONING_CHARS = 200; // 上一轮及更早的思考过程只留开�
 const CONTEXT_BUDGET_CHARS = 240000; // 还没测出这个对话「每个字符多少 token」时的兜底预算
 // 上下文用量 + 自动整理（像 Claude 那样）：用量到上限的 80% 时，用便宜模型把前面的对话总结成摘要，
 // 发给模型时用「摘要 + 最近的内容」代替，用量就降回去了。本地保存的完整对话不动，往上翻还能看到。
-const CTX_CAP = Number(process.env.AGENT_CTX_CAP) || 128000; // 我们自己的上限（token）：目前所有模型都支持 12.8 万；再大每一步都很贵
+// 我们自己的上限（token）和自动整理门槛：服务器下发、后台可调（见 ctxCfg）。窗口大的模型（≥ bigWindowMin）用大一档的上限和门槛，
+// 写代码这类长任务不用频繁整理；窗口小的模型和免费模型用普通档，省额度
 const CTX_COMPACT_AT = 0.8; // 到上限的 80% 自动整理
-// 但最多到 6.4 万 token 就整理：再往上每一步都更慢、更贵，模型也更容易忘掉前面的要求
-const CTX_COMPACT_TOKENS = Number(process.env.AGENT_COMPACT_TOKENS) || 64000;
+// 但对话内容（不算系统提示和工具定义：它们每次都一样、有缓存）到 compactTokens 就整理：再往上每一步都更慢、更贵，模型也更容易忘掉前面的要求
 // 之前轮次里的大段工具结果（读的文件、命令输出）只留开头和结尾：本轮已经用过了，要再看可以重新读。
 // 只动「最后一条用户消息」之前的内容，同一轮里前面的内容不变，缓存照样命中
 const OLD_TOOL_CHARS = 6000;
@@ -909,15 +950,33 @@ const OLD_TOOL_HEAD = 2000;
 const OLD_TOOL_TAIL = 800;
 const CTX_KEEP = 0.15; // 整理后保留的最近内容不超过上限的 15%（其余由摘要代替）
 const CTX_DEFAULT_RATIO = 0.4; // 还没测出时：每个字符约 0.4 token
+const CTX_RATIO_MAX = 0.8; // 正常文字最多约 1 字 0.75 token（纯中文）；厂商报的比这还高就是虚高，不拿来校准
+// 整理完之后，对话内容至少再涨 minGrowth（token）才会再自动整理一次，防止一步一整理
+/** 这个对话「每个字符约多少 token」：老版本可能存过被虚高 usage 顶到 1.5 的值，这里统一封顶 */
+function ctxRatioOf(c) {
+  return Math.min(CTX_RATIO_MAX, c?.ctxRatio || CTX_DEFAULT_RATIO);
+}
 /** 消息列表的字符数（图片的 base64 按 3000 字符算） */
 function charsOf(list) {
   return list.reduce((n, m) => n + JSON.stringify(m).replace(/data:image\/[^"]+/g, 'x'.repeat(3000)).length, 0);
+}
+/** 当前模型是不是大窗口档（上下文窗口 ≥ bigWindowMin） */
+function ctxBig(settings) {
+  if (settings.useOwnKey) return false;
+  const win = platformModels().find((m) => m.value === effectivePlatformModel(settings))?.contextWindow || 0;
+  return win >= ctxCfg().bigWindowMin;
 }
 /** 当前模型的上下文上限（token） */
 function ctxLimit(settings) {
   let win = 0;
   if (!settings.useOwnKey) win = platformModels().find((m) => m.value === effectivePlatformModel(settings))?.contextWindow || 0;
-  return Math.min(win || 128000, CTX_CAP);
+  const cfg = ctxCfg();
+  return Math.min(win || 128000, win >= cfg.bigWindowMin ? cfg.bigCap : cfg.cap);
+}
+/** 对话内容到多少 token 自动整理 */
+function ctxCompactAt(settings) {
+  const cfg = ctxCfg();
+  return ctxBig(settings) ? cfg.bigCompactTokens : cfg.compactTokens;
 }
 
 // 保证工具调用成对：每个 tool_calls 后面都要紧跟它每个调用 id 的 tool 结果，否则厂商直接 400。
@@ -972,7 +1031,7 @@ function compactMessages(messages, c) {
   const out = messages.map(({ userText, attachments, expert, expertAsk, expertModel, undoNote, steer, ...m }) => m);
   // 图片的 base64 不按字符计（厂商按每张约 1000 token 计费），否则带一张图就会把旧对话全挤掉
   const size = () => charsOf(out);
-  const budget = c?.ctxRatio ? Math.round(ctxLimit(loadSettings()) / c.ctxRatio) : CONTEXT_BUDGET_CHARS;
+  const budget = c?.ctxRatio ? Math.round(ctxLimit(loadSettings()) / ctxRatioOf(c)) : CONTEXT_BUDGET_CHARS;
 
   // 1.5 当前这一轮之前的图片换成文字占位：同一张图每次请求都会被重新计费，旧图一般不需要再看
   let lastUserIdx = -1;
@@ -1042,6 +1101,30 @@ class PlatformError extends Error {
   }
 }
 
+// 个别货源（尤其长对话时）会让模型把工具调用写成正文里的 <tool_call>{"name":…,"arguments":…}</tool_call>，
+// 而不是走正规的 tool_calls 字段：不处理的话界面上露出一段 JSON，任务也就此中断。这里把能解析的块转成真正的工具调用，并从正文里去掉
+const TEXT_TOOL_RE = /<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/g;
+function textToolCalls(msg) {
+  const text = typeof msg.content === 'string' ? msg.content : '';
+  if (!text.includes('<tool_call>')) return;
+  const calls = [];
+  const rest = text.replace(TEXT_TOOL_RE, (whole, json) => {
+    try {
+      const o = JSON.parse(json);
+      const name = o.name || o.function?.name;
+      const args = o.arguments ?? o.parameters ?? o.input ?? o.function?.arguments ?? {};
+      if (typeof name !== 'string' || !/^[\w.-]{1,64}$/.test(name)) return whole;
+      calls.push({ id: `txt_${Date.now()}_${calls.length}`, type: 'function', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) } });
+      return '';
+    } catch {
+      return whole;
+    }
+  });
+  if (!calls.length) return;
+  msg.tool_calls = calls;
+  msg.content = rest.trim();
+}
+
 // 读流式回复时的看门狗：模型一直没有新数据超过 STREAM_IDLE_MS（厂商卡住），就停掉并报错，不让界面一直转圈
 const STREAM_IDLE_MS = 180000;
 async function* idleChunks(body, ms = STREAM_IDLE_MS) {
@@ -1079,10 +1162,17 @@ async function callModel(settings, signal, c) {
   const toolsChars = JSON.stringify(toolDefinitions(settings, c)).length;
   // 快到上限：先自动整理（失败就照旧，超出预算时省略最早的几轮）
   const limit = ctxLimit(settings);
-  if ((charsOf(messages) + toolsChars) * (c.ctxRatio || CTX_DEFAULT_RATIO) > Math.min(limit * CTX_COMPACT_AT, CTX_COMPACT_TOKENS) && c.messages.length > 4) {
+  const ratio = ctxRatioOf(c);
+  const msgChars = charsOf(messages) - JSON.stringify(messages[0]).length; // 对话内容（不含系统提示）
+  const total = (charsOf(messages) + toolsChars) * ratio;
+  const grown = msgChars * ratio - (c.compactedAtTokens || 0);
+  if ((msgChars * ratio > ctxCompactAt(settings) || total > limit * CTX_COMPACT_AT) && grown > ctxCfg().minGrowth && c.messages.length > 4) {
     send({ type: 'status', text: T('compacting') });
     try {
-      if ((await compactConv(c, { auto: true, signal })).ok) messages = build();
+      if ((await compactConv(c, { auto: true, signal })).ok) {
+        messages = build();
+        c.compactedAtTokens = Math.round((charsOf(messages) - JSON.stringify(messages[0]).length) * ratio);
+      } else c.compactedAtTokens = Math.round(msgChars * ratio); // 整理不了（太短 / 摘要失败）：等内容再涨一截再试，别每一步都试
     } catch (e) {
       if (signal?.aborted) throw e;
       console.warn('[compact]', e.message);
@@ -1203,6 +1293,7 @@ async function callModel(settings, signal, c) {
   if (started) send({ type: 'assistant-end' });
 
   msg.tool_calls = msg.tool_calls.filter(Boolean).map((t, i) => ({ ...t, id: t.id || `call_${Date.now()}_${i}` }));
+  if (!msg.tool_calls.length) textToolCalls(msg);
   if (!msg.tool_calls.length) delete msg.tool_calls;
   if (!msg.reasoning_content) delete msg.reasoning_content;
   return { msg, usage, sent };
@@ -1375,6 +1466,29 @@ const IMAGE_TOOL = {
         path: { type: 'string', description: '保存路径（相对工作目录），如 images/logo.png；不填则自动命名' },
         use_attached_images: { type: 'boolean', description: '用户在对话里发了图片、要在那张图的基础上修改（加东西、去掉东西、换背景、换风格、改文字、多图合成）时设为 true，会把用户最近发的图片作为参考图' },
         reference_images: { type: 'array', items: { type: 'string' }, description: '作为参考图的工作目录里的图片路径（png / jpg / webp），比如要在已有图片上修改时' },
+      },
+      required: ['prompt'],
+    },
+  },
+};
+// 生成视频：平台模式、服务器提供了视频模型时才给模型。基础版及以上可用（服务器判断），生成要 2～4 分钟
+const VIDEO_TOOL = {
+  type: 'function',
+  function: {
+    name: 'generate_video',
+    description:
+      '根据文字描述生成一段短视频（AI 生成，带声音）并保存到工作目录，生成后直接在对话里播放。只在用户明确要视频时调用；视频比图片贵很多，会扣不少会员额度（调用时会弹窗让用户确认）。' +
+      '生成要 2～4 分钟，期间会显示进度。prompt 要具体：主体、动作、场景、镜头运动（推近、环绕、跟拍等）、光线、风格、声音。' +
+      '清晰度默认 720p；用户说要高清、1080p 时用 1080p；用户说先试试、随便看看时用 480p 更省额度。时长默认 5 秒，最长 15 秒，越长越贵。' +
+      '免费用户、首月优惠期内的会员不能生成视频，工具会返回原因，照实告诉用户即可。',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: '视频描述，中文或英文，500 字以内' },
+        duration: { type: 'integer', minimum: 1, maximum: 15, description: '时长（秒），默认 5' },
+        resolution: { type: 'string', enum: ['480p', '720p', '1080p'], description: '清晰度，默认 720p' },
+        aspect_ratio: { type: 'string', enum: ['16:9', '9:16', '1:1'], description: '画面比例：16:9 横屏（默认）、9:16 竖屏（抖音、视频号）、1:1 方形' },
+        path: { type: 'string', description: '保存路径（相对工作目录），如 videos/cat.mp4；不填则自动命名' },
       },
       required: ['prompt'],
     },
@@ -2010,7 +2124,7 @@ function toolDefinitions(settings, c) {
 }
 function toolDefinitionsAll(settings) {
   // 生图始终走平台（扣会员额度），和对话用的是平台模型还是自己的 Key 无关
-  const base = [...tools.definitions, ...(currentUser && imageModels().length ? [IMAGE_TOOL, IMAGE_BATCH_TOOL] : []), ...(currentUser && ttsModels().length ? [TTS_TOOL] : []), ...(currentUser ? [GEO_TOOL, GEO_CONTENT_TOOL] : [])];
+  const base = [...tools.definitions, ...(currentUser && imageModels().length ? [IMAGE_TOOL, IMAGE_BATCH_TOOL] : []), ...(currentUser && videoModels().length ? [VIDEO_TOOL] : []), ...(currentUser && ttsModels().length ? [TTS_TOOL] : []), ...(currentUser ? [GEO_TOOL, GEO_CONTENT_TOOL] : [])];
   const expertTool = settings.expertAuto !== false && expertsAvail.length ? [expertToolDef()] : [];
   return [...base, PLAN_TOOL, ...(settings.memory !== false ? [MEMORY_TOOL] : []), EXPLORE_TOOL, ...expertTool, ...BROWSER_TOOLS, SCHEDULE_TOOL, ...MCP_ADMIN_TOOLS, ...(hasEnabledSkills() ? [SKILL_TOOL] : []), ...(mcp.lazyServers().length ? MCP_LAZY_TOOLS : []), ...mcp.toolDefinitions()];
 }
@@ -2661,6 +2775,71 @@ async function generateImage(args, root, callId) {
   return T('imageSaved', { path: rel, size: img.size || '', billed: Number(r.data.billed || 0).toLocaleString() });
 }
 
+/** 生成视频：确认 → 提交 → 每 8 秒查进度 → 下载保存 → 对话里播放。用户点停止时不再等，但视频照样生成、完成后自动保存 */
+async function generateVideo(args, root, callId, signal) {
+  if (!currentUser) return T('imageNeedsPlatform');
+  const m = videoModels()[0];
+  if (!m) return T('errorPrefix') + T('err_model_unavailable');
+  const resolution = ['480p', '720p', '1080p'].includes(args.resolution) ? args.resolution : '720p';
+  const duration = Math.max(1, Math.min(15, Math.round(Number(args.duration) || 5)));
+  const aspect = ['16:9', '9:16', '1:1'].includes(args.aspect_ratio) ? args.aspect_ratio : '16:9';
+  const credits = Number((m.credits || {})[resolution] || 0) * duration;
+  // 视频很贵：不管用户怎么设置自动执行，都要确认
+  const ok = await askConfirm({ tool: 'generate_video', title: T('confirmVideo', { res: resolution, sec: duration, n: credits.toLocaleString() }), command: args.prompt });
+  if (!ok) return T('rejectedVideo');
+  send({ type: 'status', text: T('videoSubmitting') });
+  const r = await api('/aidesk/video/generations', { method: 'POST', token: token(), timeout: 70000, body: { prompt: String(args.prompt || ''), duration, resolution, aspect_ratio: aspect } });
+  if (!r.ok) {
+    if (r.error === 'unauthorized') send({ type: 'auth-expired' });
+    const extra = r.error === 'upstream_error' && r.data?.detail ? `（${String(r.data.detail).slice(0, 200)}）` : '';
+    const key = 'err_' + r.error;
+    return T('errorPrefix') + (T(key) !== key ? T(key, { limit: r.data?.limit ?? '' }) : T('err_server_error')) + extra;
+  }
+  const id = r.data.id;
+  let rel = (args.path || `videos/AI生成-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}.mp4`).replace(/^\/+/, '');
+  if (!/\.mp4$/i.test(rel)) rel += '.mp4';
+  const abs = tools.safePath(root, rel);
+  const t0 = Date.now();
+  const job = (async () => {
+    for (let i = 0; i < 120; i++) {
+      await new Promise((ok2) => setTimeout(ok2, 8000));
+      const s = await api(`/aidesk/video/generations/${id}`, { token: token(), timeout: 40000 });
+      if (!s.ok) continue;
+      if (s.data.status === 'failed') return { error: T('videoFailed', { reason: s.data.error || '' }) };
+      if (s.data.status === 'completed') {
+        const base = (loadSettings().serverUrl || '').replace(/\/$/, '');
+        for (let k = 0; k < 4; k++) {
+          try {
+            const res = await fetch(`${base}/aidesk/video/generations/${id}/content`, { headers: { Authorization: `Bearer ${token()}` }, signal: AbortSignal.timeout(300000) });
+            if (res.ok) {
+              const buf = Buffer.from(await res.arrayBuffer());
+              fs.mkdirSync(path.dirname(abs), { recursive: true });
+              if (fs.existsSync(abs)) tools.backup(BACKUP_DIR(), abs);
+              fs.writeFileSync(abs, buf);
+              return { billed: s.data.billed, remaining: s.data.remaining, mb: (buf.length / 1048576).toFixed(1) };
+            }
+          } catch {}
+          await new Promise((ok2) => setTimeout(ok2, 5000));
+        }
+        return { error: T('videoDownloadFailed') };
+      }
+      if (!signal?.aborted) send({ type: 'status', text: T('videoProgress', { p: Number(s.data.progress || 0), sec: Math.round((Date.now() - t0) / 1000) }) });
+    }
+    return { error: T('videoTimeout') };
+  })();
+  const stopped = new Promise((res2) => signal?.addEventListener('abort', () => res2({ aborted: true }), { once: true }));
+  const out = await Promise.race([job, stopped]);
+  if (out.aborted) {
+    // 停止等待：任务在服务器上照样生成、照样扣额度；生成完自动保存，并提示一下
+    job.then((o) => send({ type: 'toast', kind: o.error ? 'error' : 'ok', text: o.error || T('videoSavedLater', { path: rel }) })).catch(() => {});
+    return T('videoStillRunning', { path: rel });
+  }
+  if (out.error) return T('errorPrefix') + out.error;
+  send({ type: 'video', callId, path: abs });
+  send({ type: 'quota', quota: { billed: out.billed, remaining: out.remaining } });
+  return T('videoSaved', { path: rel, res: resolution, sec: duration, mb: out.mb, billed: Number(out.billed || 0).toLocaleString() });
+}
+
 // 画面比例 → 像素尺寸。standard 都在 Seedream 的低价档（≤ 261 万像素），hd 在高价档（≤ 463 万像素）
 const IMAGE_SIZES = {
   standard: { '1:1': '1024x1024', '2:3': '1024x1536', '3:2': '1536x1024', '3:4': '1152x1536', '4:3': '1536x1152', '9:16': '1080x1920', '16:9': '1920x1080' },
@@ -3130,6 +3309,10 @@ async function executeTool(name, args, root, signal, callId) {
       fs.mkdirSync(defaultWorkspace(), { recursive: true });
       return name === 'geo_content' ? geoContentTool(args, defaultWorkspace(), signal) : aiVisibility(args, defaultWorkspace(), signal);
     }
+    if (name === 'generate_video') {
+      fs.mkdirSync(defaultWorkspace(), { recursive: true });
+      return generateVideo(args, defaultWorkspace(), callId, signal);
+    }
     if (name === 'generate_image' || name === 'generate_images') {
       fs.mkdirSync(defaultWorkspace(), { recursive: true });
       return name === 'generate_images' ? generateImages(args, defaultWorkspace(), callId, signal) : generateImage(args, defaultWorkspace(), callId);
@@ -3140,6 +3323,7 @@ async function executeTool(name, args, root, signal, callId) {
     else if (FOLDER_ONLY_TOOLS.has(name) || name === 'read_file') return T('chatNoFolderTool');
   }
   if (name === 'generate_image') return generateImage(args, root, callId);
+  if (name === 'generate_video') return generateVideo(args, root, callId, signal);
   if (name === 'generate_images') return generateImages(args, root, callId, signal);
   if (name === 'ai_visibility') return aiVisibility(args, root, signal);
   if (name === 'geo_content') return geoContentTool(args, root, signal);
@@ -3362,8 +3546,13 @@ async function summarizeConv(c) {
 function updateCtx(c, settings, usage, sent) {
   if (!usage?.prompt_tokens || !sent) return;
   const chars = sent.system + sent.tools + sent.messages;
-  if (chars > 2000) c.ctxRatio = Math.min(1.5, Math.max(0.15, usage.prompt_tokens / chars));
-  const used = usage.prompt_tokens + (usage.completion_tokens || 0);
+  // 有的第三方分组报的 prompt_tokens 会虚高好几倍（把它自己塞的提示词、重复的缓存都算进去），拿它校准会让我们以为上下文快满了，
+  // 每一步都去整理、刚读的文件被摘要替掉、只好反复重读。所以：比例超过 CTX_RATIO_MAX 的样本不采用，用量按估算显示
+  const raw = usage.prompt_tokens / chars;
+  const trusted = chars > 2000 && raw <= CTX_RATIO_MAX;
+  if (trusted) c.ctxRatio = Math.max(0.15, raw);
+  const promptTokens = trusted || chars <= 2000 ? usage.prompt_tokens : Math.round(chars * ctxRatioOf(c));
+  const used = promptTokens + (usage.completion_tokens || 0);
   const k = used / chars;
   c.ctx = { used, limit: ctxLimit(settings), system: Math.round(sent.system * k), tools: Math.round(sent.tools * k), messages: Math.round(sent.messages * k), at: Date.now() };
   send({ type: 'context', convId: c.id, ctx: ctxView(c) });
@@ -3375,7 +3564,7 @@ function ctxView(c) {
   const limit = ctxLimit(settings);
   if (c.ctx && !(c.compact && c.compact.at > c.ctx.at)) return { ...c.ctx, limit, compacts: c.compact?.count || 0 };
   if ((c.messages || []).length < 2) return null;
-  const ratio = c.ctxRatio || CTX_DEFAULT_RATIO;
+  const ratio = ctxRatioOf(c);
   const msgs = compactMessages([{ role: 'system', content: systemPrompt(c.workspace, settings.customInstructions) }, ...c.messages.slice(1)], c);
   const system = Math.round(String(msgs[0].content).length * ratio);
   const tools = Math.round(JSON.stringify(toolDefinitions(settings, c)).length * ratio);
@@ -3416,7 +3605,7 @@ async function compactConv(c, { auto = false, signal } = {}) {
   if (!cuts.length) return { ok: false, reason: 'short' };
   let upto;
   if (auto) {
-    const ratio = c.ctxRatio || CTX_DEFAULT_RATIO;
+    const ratio = ctxRatioOf(c);
     const keep = ctxLimit(settings) * CTX_KEEP;
     upto = cuts.find((i) => charsOf(msgs.slice(i)) * ratio <= keep) || cuts[cuts.length - 1];
   } else {
