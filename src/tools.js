@@ -678,13 +678,18 @@ function backup(backupDir, abs) {
 }
 
 // extraPath：额外加到 PATH 最前面的目录（Shuttle 自己装的 Node.js / uv，技能脚本常用）
+// 用户安全保存的密钥：执行命令时作为同名环境变量注入（main.js 设置来源，值不经过模型）
+let secretEnv = () => ({});
+function setSecretEnv(fn) {
+  secretEnv = typeof fn === 'function' ? fn : () => ({});
+}
 function runCommand(root, command, signal, timeoutSec = 60, extraPath = []) {
   return new Promise((resolve) => {
     // Windows 没有 SHELL 环境变量，用系统自带的 cmd.exe；先切到 UTF-8 代码页，否则中文 Windows 上输出是乱码
     const isWin = process.platform === 'win32';
     const shell = isWin ? process.env.ComSpec || 'cmd.exe' : process.env.SHELL || '/bin/zsh';
     const cmd = isWin ? `chcp 65001>nul & ${command}` : command;
-    const env = extraPath.length ? { ...process.env, PATH: [...extraPath, process.env.PATH || ''].join(require('path').delimiter) } : process.env;
+    const env = { ...process.env, ...secretEnv(), ...(extraPath.length ? { PATH: [...extraPath, process.env.PATH || ''].join(require('path').delimiter) } : {}) };
     const child = exec(cmd, { cwd: root, timeout: timeoutSec * 1000, maxBuffer: 4 * 1024 * 1024, shell, windowsHide: true, env },
       (err, stdout, stderr) => {
         let out = '';
@@ -719,7 +724,7 @@ function startBackground(root, command, extraPath = []) {
   const isWin = process.platform === 'win32';
   const shell = isWin ? process.env.ComSpec || 'cmd.exe' : process.env.SHELL || '/bin/zsh';
   const args = isWin ? ['/d', '/s', '/c', `chcp 65001>nul & ${command}`] : ['-c', command];
-  const env = { ...process.env, ...(extraPath.length ? { PATH: [...extraPath, process.env.PATH || ''].join(path.delimiter) } : {}), FORCE_COLOR: '0' };
+  const env = { ...process.env, ...secretEnv(), ...(extraPath.length ? { PATH: [...extraPath, process.env.PATH || ''].join(path.delimiter) } : {}), FORCE_COLOR: '0' };
   // 非 Windows 用独立进程组，停止时能连子进程一起结束
   const child = require('child_process').spawn(shell, args, { cwd: root, env, windowsHide: true, detached: !isWin });
   const id = 'bg' + ++bgSeq;
@@ -788,6 +793,6 @@ function bgKillAll() {
 }
 
 module.exports = {
-  startBackground, bgOutput, bgStop, bgKillAll, bgList,
+  startBackground, bgOutput, bgStop, bgKillAll, bgList, setSecretEnv,
   lineDiff,
   diffStats, setLang, DEFAULT_IGNORE, definitions, safePath, listDir, readFile, readFileAt, search, findFiles, globToRegExp, applyEdit, applyEdits, replaceAll, makeEditPreview, backup, runCommand };

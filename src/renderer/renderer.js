@@ -1655,8 +1655,8 @@ async function submit() {
     addUserMsg(userHtml(t), { text: t, images: [], files: [] }).classList.add('steer-pending');
     return;
   }
-  const text = $('input').value.trim();
-  if (!text && !pendingImages.length && !pendingFiles.length) return;
+  const text0 = $('input').value.trim();
+  if (!text0 && !pendingImages.length && !pendingFiles.length) return;
   setSuggestion('');
   // 当前平台模型看不懂图片：直接提示，图片留在输入框里，换个模型再发
   if (pendingImages.length && !settings.useOwnKey) {
@@ -1666,7 +1666,11 @@ async function submit() {
       return;
     }
   }
-  if (text && looksSecret(text) && !(await confirmSendSecret())) return;
+  let text = text0;
+  if (text && looksSecret(text)) {
+    text = await confirmSendSecret(text);
+    if (text === null) return;
+  }
   const images = pendingImages.map((i) => i.url);
   const files = pendingFiles.slice();
   $('input').value = '';
@@ -2744,6 +2748,7 @@ function openSettings(tab = 'models') {
   $('blockedCommands').value = (settings.blockedCommands || []).join('\n');
   $('allowedCommands').value = (settings.allowedCommands || []).join('\n');
   $('chatTools').checked = settings.chatTools !== false;
+  renderSecrets();
   $('commandTimeout').value = settings.commandTimeout;
   $('ignoreDirs').value = (settings.ignoreDirs || []).join(', ');
   $('language').value = lang();
@@ -4021,27 +4026,92 @@ function showSecretRequest(evt) {
 }
 
 // 发送前检查：消息里像是密码 / Token，提醒用户（内容会发给模型厂商并保存在聊天记录里）
-const SECRET_PATTERNS = [
-  /(密码|口令|password|passwd|pwd)\s*(是|为|[:：=])\s*\S{4,}/i,
-  /\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[ousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[bpa]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.)/,
+// 设置 → 安全：已安全保存的密钥（只显示名字，可删除；值永远不回到界面）
+async function renderSecrets() {
+  const box = $('secretList');
+  if (!box) return;
+  const names = (await window.api.secretList().catch(() => [])) || [];
+  if (!names.length) {
+    box.innerHTML = `<div class="memory-empty">${esc(T('savedSecretsEmpty'))}</div>`;
+    return;
+  }
+  box.innerHTML = names
+    .map((n) => `<div class="memory-item" data-name="${esc(n)}"><span class="mt"><code>${esc('$' + n)}</code></span><button type="button" class="memory-del" title="${esc(T('savedSecretsDel'))}">×</button></div>`)
+    .join('');
+  box.querySelectorAll('.memory-del').forEach((b) => (b.onclick = async () => {
+    const n = b.closest('.memory-item').dataset.name;
+    if (!confirm(T('savedSecretsDelAsk', { name: n }))) return;
+    await window.api.secretDelete(n);
+    renderSecrets();
+  }));
+}
+
+// 疑似密码 / 密钥：发送前提醒，推荐「安全保存」——值加密存在本机，消息里换成 $名字，AI 只看到名字
+const SECRET_FINDERS = [
+  { re: /(密码|口令|password|passwd|pwd)\s*(?:是|为|[:：=])\s*([^\s，。、；：！？（）一-鿿]{4,})/gi, group: 2, name: 'PASSWORD' },
+  { re: /\bsk-ant-[A-Za-z0-9_-]{20,}/g, name: 'ANTHROPIC_API_KEY' },
+  { re: /\bsk-[A-Za-z0-9_-]{20,}/g, name: 'API_KEY' },
+  { re: /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[ousr]_[A-Za-z0-9]{20,})/g, name: 'GITHUB_TOKEN' },
+  { re: /\bAKIA[0-9A-Z]{16}\b/g, name: 'AWS_ACCESS_KEY_ID' },
+  { re: /\bAIza[0-9A-Za-z_-]{35}\b/g, name: 'GOOGLE_API_KEY' },
+  { re: /\bxox[bpa]-[A-Za-z0-9-]{10,}/g, name: 'SLACK_TOKEN' },
+  { re: /\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}/g, name: 'JWT_TOKEN' },
 ];
-const looksSecret = (text) => SECRET_PATTERNS.some((r) => r.test(text));
-function confirmSendSecret() {
-  return new Promise((resolve) => {
-    $('askTitle').textContent = T('secretWarnTitle');
-    $('askBody').textContent = T('secretWarnBody');
-    $('askYes').textContent = T('secretWarnBack');
-    $('askNo').textContent = T('secretWarnSend');
+/** 找出消息里的疑似密钥：[{ value, name }]（同一个值只算一次；sk-ant- 不会再被当成普通 sk-） */
+function findSecrets(text) {
+  const found = new Map();
+  for (const f of SECRET_FINDERS) {
+    for (const m of text.matchAll(f.re)) {
+      const v = (f.group ? m[f.group] : m[0]).replace(/[，。,.;；!！)）」』"'`]+$/, '');
+      if (v.length < 4 || found.has(v) || [...found.keys()].some((k) => k.includes(v))) continue;
+      found.set(v, f.name);
+    }
+  }
+  return [...found].map(([value, name]) => ({ value, name }));
+}
+const looksSecret = (text) => findSecrets(text).length > 0;
+/** 返回要发送的文字；null = 返回修改 */
+async function confirmSendSecret(text) {
+  const hits = findSecrets(text);
+  const existing = new Set((await window.api.secretList().catch(() => [])) || []);
+  // 起名：不和已保存的重名（不覆盖用户之前存的），同名加 _2、_3
+  const used = new Set(existing);
+  for (const h of hits) {
+    let n = h.name;
+    for (let i = 2; used.has(n); i++) n = `${h.name}_${i}`;
+    used.add(n);
+    h.name = n;
+  }
+  const choice = await new Promise((resolve) => {
+    $('askTitle').textContent = T('pasteSecretTitle');
+    $('askBody').textContent = T('pasteSecretDesc', { n: hits.length, example: '$' + hits[0].name });
+    $('askYes').textContent = T('pasteSecretSave');
+    $('askNo').textContent = T('secretWarnBack');
+    const send = document.createElement('button');
+    send.className = 'ghost';
+    send.textContent = T('pasteSecretSend');
+    $('askNo').before(send);
     $('askModal').classList.remove('hidden');
-    $('askYes').onclick = () => {
+    const done = (v) => {
       $('askModal').classList.add('hidden');
-      resolve(false);
+      send.remove();
+      resolve(v);
     };
-    $('askNo').onclick = () => {
-      $('askModal').classList.add('hidden');
-      resolve(true);
-    };
+    $('askYes').onclick = () => done('save');
+    $('askNo').onclick = () => done('back');
+    send.onclick = () => done('send');
   });
+  if (choice === 'back') return null;
+  if (choice === 'send') return text;
+  let out = text;
+  const saved = [];
+  for (const h of hits) {
+    if (!(await window.api.secretSave(h.name, h.value))) continue;
+    out = out.split(h.value).join('$' + h.name);
+    saved.push(h.name);
+  }
+  if (saved.length) showToast(T('pasteSecretSaved', { names: saved.join('、') }), 'ok');
+  return out;
 }
 
 // ---------- 连接器 ----------

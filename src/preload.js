@@ -34,6 +34,9 @@ contextBridge.exposeInMainWorld('api', {
   imageSaveUrl: (url) => ipcRenderer.invoke('image:saveUrl', url),
   imageMenu: (src) => ipcRenderer.invoke('image:menu', src),
   videoSave: (p) => ipcRenderer.invoke('video:save', p),
+  secretSave: (name, value) => ipcRenderer.invoke('secret:save', name, value),
+  secretList: () => ipcRenderer.invoke('secret:list'),
+  secretDelete: (name) => ipcRenderer.invoke('secret:delete', name),
   videoReveal: (p) => ipcRenderer.invoke('video:reveal', p),
   filePath: (file) => {
     try {
