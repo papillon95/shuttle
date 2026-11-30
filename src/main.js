@@ -1102,6 +1102,32 @@ class PlatformError extends Error {
   }
 }
 
+/**
+ * 解析模型给的工具参数。不合法时先修正几种常见的小错再试：
+ *   - 值没加引号：{"resolution": 480p}、{"mode": auto}
+ *   - Python 写法：True / False / None
+ *   - 最后多一个逗号：{"a": 1,}
+ * 还是不行就抛出带位置的错误，让模型知道错在哪（只说「不是合法 JSON」模型常会一直犯同一个错）
+ */
+function parseToolArgs(raw) {
+  const text = String(raw || '').trim() || '{}';
+  try {
+    return { args: JSON.parse(text), repaired: false };
+  } catch (e0) {
+    const fixed = text
+      .replace(/(:\s*)(True|False|None)(\s*[,}\]])/g, (m, a, v, b) => a + (v === 'True' ? 'true' : v === 'False' ? 'false' : 'null') + b)
+      .replace(/(:\s*)(-?\d+(?:\.\d+)?[A-Za-z%][\w.%:-]*|[A-Za-z_][\w.:-]*)(\s*[,}\]])/g, (m, a, v, b) => (/^(true|false|null)$/.test(v) ? m : `${a}"${v}"${b}`))
+      .replace(/,\s*([}\]])/g, '$1');
+    try {
+      const args = JSON.parse(fixed);
+      if (args && typeof args === 'object') return { args, repaired: true };
+    } catch {}
+    const pos = Number((/position (\d+)/.exec(e0.message) || [])[1]);
+    const near = Number.isFinite(pos) ? text.slice(Math.max(0, pos - 30), pos + 10) : '';
+    throw new Error(near ? `${e0.message}，出错位置附近：…${near}…` : e0.message);
+  }
+}
+
 // 个别货源（尤其长对话时）会让模型把工具调用写成正文里的 <tool_call>{"name":…,"arguments":…}</tool_call>，
 // 而不是走正规的 tool_calls 字段：不处理的话界面上露出一段 JSON，任务也就此中断。这里把能解析的块转成真正的工具调用，并从正文里去掉
 const TEXT_TOOL_RE = /<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/g;
@@ -3973,9 +3999,12 @@ async function runLoop(settings, c, msgs, userText, signal) {
         let args = {};
         let result = pre.get(call.id);
         try {
-          args = JSON.parse(call.function.arguments || '{}');
-        } catch {
-          result = T('badArgs');
+          const parsed = parseToolArgs(call.function.arguments);
+          args = parsed.args;
+          // 修正过的参数写回历史：有的厂商看到历史里不合法的 JSON 会直接报错
+          if (parsed.repaired) call.function.arguments = JSON.stringify(args);
+        } catch (e) {
+          result = T('badArgsDetail', { err: e.message });
         }
         if (!pre.has(call.id)) send({ type: 'tool', id: call.id, name: call.function.name, args, status: 'running' });
         if (run0) run0.tool = { name: call.function.name, args, at: Date.now() };
