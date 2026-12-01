@@ -706,11 +706,13 @@ button.small { padding: 3px 8px; font-size: 12px; }
 .browser-btn { display: inline-flex; align-items: center; gap: 6px; margin-right: 8px; }
 .browser-btn svg, .bp-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .browser-btn.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel)); }
-.browser-pane { position: relative; width: 46%; min-width: 360px; flex-shrink: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--panel); }
+.side-pane { position: relative; width: 46%; min-width: 360px; flex-shrink: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--panel); }
+.browser-pane, .term-pane { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.browser-pane.hidden, .term-pane.hidden { display: none; }
 .browser-pane.ai-busy { box-shadow: inset 3px 0 0 var(--accent); }
 .bp-resize { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 2; }
 body.resizing { cursor: col-resize; user-select: none; }
-.bp-bar { -webkit-app-region: no-drag; display: flex; align-items: center; gap: 4px; height: 52px; padding: 0 10px; border-bottom: 1px solid var(--border); }
+.bp-bar { -webkit-app-region: no-drag; display: flex; align-items: center; gap: 4px; height: 44px; padding: 0 10px; border-bottom: 1px solid var(--border); }
 .bp-btn { border: none; background: none; width: 30px; height: 30px; padding: 0; border-radius: 7px; color: var(--text-soft); display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .bp-btn:hover:not(:disabled) { background: var(--hover); }
 .bp-btn:disabled { opacity: 0.35; cursor: default; }
@@ -724,12 +726,46 @@ body.resizing { cursor: col-resize; user-select: none; }
 .bp-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; }
 .bp-placeholder .hint { max-width: 320px; }
 .bp-paused { font-size: 13px; color: var(--muted); }
-.bp-loading { position: absolute; left: 0; right: 0; top: 51px; height: 2px; background: linear-gradient(90deg, transparent, var(--accent), transparent); background-size: 50% 100%; animation: bp-load 1s linear infinite; }
+.bp-loading { position: absolute; left: 0; right: 0; top: 43px; height: 2px; background: linear-gradient(90deg, transparent, var(--accent), transparent); background-size: 50% 100%; animation: bp-load 1s linear infinite; }
 @keyframes bp-load { from { background-position: -50% 0; } to { background-position: 150% 0; } }
+
+/* ---------- 右侧面板的标签栏（浏览器 + 终端） ---------- */
+.sp-bar { -webkit-app-region: no-drag; display: flex; align-items: center; gap: 4px; height: 52px; padding: 0 10px; border-bottom: 1px solid var(--border); min-width: 0; }
+.sp-bar .spacer { flex: 1; }
+.tp-tabs, .tp-tabs-inner { display: flex; gap: 4px; min-width: 0; }
+.tp-tabs { overflow-x: auto; scrollbar-width: none; }
+.tp-tabs::-webkit-scrollbar { display: none; }
+.tp-tab { display: inline-flex; align-items: center; gap: 6px; flex: none; max-width: 180px; height: 30px; padding: 0 6px 0 10px; border-radius: 8px; border: 1px solid transparent; background: none; color: var(--text-soft); font-size: 12.5px; cursor: default; }
+.tp-tab:hover { background: var(--hover); }
+.tp-tab.active { background: var(--bg); border-color: var(--border); color: var(--text); }
+.tp-tab .tp-ico { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.8; flex: none; }
+.tp-tab .tp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tp-tab .tp-name-edit { width: 110px; height: 22px; padding: 0 6px; border: 1px solid var(--accent); border-radius: 5px; background: var(--panel); color: var(--text); font-size: 12.5px; outline: none; }
+.tp-tab .tp-ai { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
+.tp-tab .tp-run { width: 6px; height: 6px; border-radius: 50%; background: #2da44e; flex: none; animation: bp-pulse 1.4s ease-in-out infinite; }
+.tp-tab.exited .tp-name { color: var(--muted); text-decoration: line-through; }
+.tp-tab .tp-x { width: 18px; height: 18px; border: none; background: none; padding: 0; border-radius: 4px; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; opacity: 0; flex: none; }
+.tp-tab:hover .tp-x, .tp-tab.active .tp-x { opacity: 1; }
+.tp-tab .tp-x:hover { background: var(--hover); color: var(--text); }
+.tp-tab .tp-x svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; }
+.tp-body { position: relative; flex: 1; min-height: 0; }
+.tp-term { position: absolute; inset: 8px 4px 6px 12px; }
+.tp-term.hidden { display: none; }
+.tp-term .xterm { height: 100%; }
+.tp-term .xterm-viewport { background: transparent !important; }
+.tp-search { display: flex; align-items: center; gap: 2px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+.tp-search input { flex: 1; min-width: 0; height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 12.5px; outline: none; }
+.tp-search input:focus { border-color: var(--accent); }
+.tp-search-count { font-size: 11.5px; color: var(--muted); padding: 0 6px; min-width: 40px; text-align: center; }
+.tp-quote { position: absolute; right: 18px; top: 12px; z-index: 3; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border-radius: 14px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12); }
+.tp-quote:hover { border-color: var(--accent); color: var(--accent); }
+.tp-quote svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; }
+.term-pane.searching .tp-quote { top: 54px; }
+.os-win .sp-bar, .os-linux .sp-bar { height: 48px; padding-right: 150px; }
 
 /* 浏览器打开后聊天区变窄：顶栏收起文字，只留图标和必要信息 */
 .maincol { container-type: inline-size; container-name: main; }
-.browser-pane { width: clamp(360px, 44vw, calc(100vw - 700px)); }
+.side-pane { width: clamp(360px, 44vw, calc(100vw - 700px)); }
 @container main (max-width: 720px) {
   .topbar .sel-label > span, .browser-btn span { display: none; }
   .browser-btn { padding: 6px 8px; margin-right: 4px; }
@@ -866,15 +902,14 @@ body.resizing { cursor: col-resize; user-select: none; }
 @media (prefers-color-scheme: dark) { .pick-pop { box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.04); } }
 
 /* ---------- 界面上的文字不让误选中（拖选会出现大块蓝色） ---------- */
-.sidebar, .topbar, .composer-row, .composer-hint, .side-label, .bp-bar, button, label, .tabs, .empty .chips { user-select: none; -webkit-user-select: none; }
+.sidebar, .topbar, .composer-row, .composer-hint, .side-label, .bp-bar, .sp-bar, button, label, .tabs, .empty .chips { user-select: none; -webkit-user-select: none; }
 .sidebar input, .topbar input { user-select: text; }
 
 /* ---------- Windows / Linux ---------- */
 /* 没有红绿灯：侧栏顶部不用空那么多；顶栏高度和右上角的系统按钮一致（main.js titleBarOverlay height 48），右边让出按钮的位置 */
 .os-win .side-top, .os-linux .side-top { height: 14px; }
 .os-win .topbar, .os-linux .topbar { height: 48px; padding-top: 0; padding-bottom: 0; padding-right: 150px; box-sizing: border-box; }
-.os-win body:has(#browserPane:not(.hidden)) .topbar, .os-linux body:has(#browserPane:not(.hidden)) .topbar { padding-right: 14px; }
-.os-win .bp-bar, .os-linux .bp-bar { height: 48px; padding-right: 150px; }
+.os-win body:has(#sidePane:not(.hidden)) .topbar, .os-linux body:has(#sidePane:not(.hidden)) .topbar { padding-right: 14px; }
 .os-win .auth-drag, .os-linux .auth-drag { height: 48px; }
 /* 细滚动条（Mac 用系统自带的浮动滚动条，不改） */
 .os-win ::-webkit-scrollbar, .os-linux ::-webkit-scrollbar { width: 10px; height: 10px; }

@@ -1,4 +1,4 @@
-// MCP 服务需要的运行环境（Node.js、uv）一键安装
+// 运行环境一键安装：MCP 服务需要的 Node.js、uv，画布合成视频需要的 ffmpeg，终端面板需要的 node-pty
 //
 // 装在 Shuttle 自己的数据目录（userData/runtimes/），不需要管理员密码，也不改动用户电脑上已有的环境；
 // 启动 MCP 服务时把这里的 bin 目录加进 PATH。
@@ -20,6 +20,31 @@ function init({ dir, mirrorFirst }) {
 }
 const nodeDir = () => path.join(baseDir, 'node');
 const uvDir = () => path.join(baseDir, 'uv');
+const ffmpegDir = () => path.join(baseDir, 'ffmpeg');
+const ptyDir = () => path.join(baseDir, 'node-pty');
+// 终端组件 node-pty：不放进安装包，第一次打开终端时下载。我们自己从 npm 的 node-pty 包里
+// 只挑出本平台的预编译文件（不含调试符号）打成小包放在 COS，校验值写死在这里
+const PTY = {
+  version: '1.1.0',
+  base: 'https://mamahug-1256157831.cos.ap-guangzhou.myqcloud.com/shuttle/runtimes/',
+  sha256: {
+    'darwin-arm64': '11dbb7126f9cb47112336f7ef528ab4eb29b6b7ae26086d46d366d6a316dd3d1',
+    'darwin-x64': '52a92a8af1edb76e287240947dcf7e36f676ad9f6abb0ffff0e0bc4582a8b6ff',
+    'win32-x64': '0eefc29c871289486fd2c8dd206e3c5c910947546f7e6a5fd767f50d91f18a46',
+  },
+};
+const ptyKey = () => `${process.platform}-${process.arch}`;
+/** 已装好的终端组件目录（可以直接 require），没装返回 null */
+function nodePtyPath() {
+  const d = path.join(ptyDir(), 'node-pty');
+  return fs.existsSync(path.join(d, 'package.json')) && fs.existsSync(path.join(d, 'prebuilds', ptyKey())) ? d : null;
+}
+const nodePtyInstallable = () => !!PTY.sha256[ptyKey()];
+/** Shuttle 自己装的 ffmpeg（没装返回 null） */
+function ffmpegPath() {
+  const f = path.join(ffmpegDir(), isWin ? 'ffmpeg.exe' : 'ffmpeg');
+  return fs.existsSync(f) ? f : null;
+}
 
 /** 已安装运行环境的 bin 目录（加进 MCP 服务的 PATH 最前面） */
 function binDirs() {
@@ -31,7 +56,7 @@ function binDirs() {
   return out;
 }
 /** 能自动安装的运行环境（python 系统级安装、docker 需要用户自己装） */
-const canInstall = (rt) => rt === 'node' || rt === 'uv';
+const canInstall = (rt) => rt === 'node' || rt === 'uv' || rt === 'ffmpeg' || (rt === 'node-pty' && nodePtyInstallable());
 
 // ---------- 下载工具 ----------
 const sha256File = (file) =>
@@ -155,13 +180,17 @@ function uvWheelTag() {
 }
 // 版本和校验值：优先 PyPI 官方 JSON；连不上时解析清华镜像的 simple 页（链接里带 #sha256=）
 async function uvRelease() {
+  return pypiWheel('uv');
+}
+// PyPI 上某个包适合本机的 wheel：版本、文件名、校验值、下载地址
+async function pypiWheel(pkg) {
   const tag = uvWheelTag();
   try {
-    const j = JSON.parse(await fetchText('https://pypi.org/pypi/uv/json'));
+    const j = JSON.parse(await fetchText(`https://pypi.org/pypi/${pkg}/json`));
     const f = j.urls.find((u) => u.filename.endsWith('.whl') && tag.test(u.filename));
     if (f) return { version: j.info.version, filename: f.filename, sha256: f.digests.sha256, urlPath: new URL(f.url).pathname };
   } catch {}
-  const html = await fetchText('https://pypi.tuna.tsinghua.edu.cn/simple/uv/');
+  const html = await fetchText(`https://pypi.tuna.tsinghua.edu.cn/simple/${pkg}/`);
   const links = [...html.matchAll(/href="([^"]+?)#sha256=([0-9a-f]{64})"[^>]*>([^<]+\.whl)</g)]
     .map((m) => ({ href: m[1], sha256: m[2], filename: m[3] }))
     .filter((l) => tag.test(l.filename) && !/[a-z]\d*\.whl$|rc|dev/.test(l.filename.split('-')[1]));
@@ -172,8 +201,8 @@ async function uvRelease() {
     return 0;
   });
   const l = links[0];
-  if (!l) throw new Error('uv wheel not found');
-  return { version: l.filename.split('-')[1], filename: l.filename, sha256: l.sha256, url: new URL(l.href, 'https://pypi.tuna.tsinghua.edu.cn/simple/uv/').href };
+  if (!l) throw new Error(`${pkg} wheel not found`);
+  return { version: l.filename.split('-')[1], filename: l.filename, sha256: l.sha256, url: new URL(l.href, `https://pypi.tuna.tsinghua.edu.cn/simple/${pkg}/`).href };
 }
 async function installUv(onProgress) {
   onProgress({ phase: 'resolve' });
@@ -209,16 +238,77 @@ async function installUv(onProgress) {
   }
 }
 
+// ---------- ffmpeg（画布合成视频、视频封面、配音转 MP3） ----------
+// 用 PyPI 上的 imageio-ffmpeg 包：里面带着各平台编好的 ffmpeg 程序（BSD 许可的封装），国内走清华镜像
+async function installFfmpeg(onProgress) {
+  onProgress({ phase: 'resolve' });
+  const rel = await pypiWheel('imageio-ffmpeg');
+  const urls = rel.url
+    ? [rel.url]
+    : preferMirror
+      ? [`https://pypi.tuna.tsinghua.edu.cn${rel.urlPath}`, `https://files.pythonhosted.org${rel.urlPath}`]
+      : [`https://files.pythonhosted.org${rel.urlPath}`, `https://pypi.tuna.tsinghua.edu.cn${rel.urlPath}`];
+  const tmp = tmpDir('ffmpeg');
+  try {
+    const file = path.join(tmp, rel.filename.replace(/\.whl$/, '.zip'));
+    await firstOk(urls, async (u) => {
+      await download(u, file, (pct, bytes) => onProgress({ phase: 'download', pct, bytes, version: rel.version }));
+      if ((await sha256File(file)) !== rel.sha256) throw new Error('checksum mismatch');
+    });
+    onProgress({ phase: 'extract', version: rel.version });
+    const out = path.join(tmp, 'x');
+    await extract(file, out);
+    const binDir = path.join(out, 'imageio_ffmpeg', 'binaries');
+    const exe = fs.existsSync(binDir) && fs.readdirSync(binDir).find((f) => /^ffmpeg/i.test(f) && (!isWin || /\.exe$/i.test(f)));
+    if (!exe) throw new Error('unexpected wheel layout');
+    rm(ffmpegDir());
+    fs.mkdirSync(ffmpegDir(), { recursive: true });
+    const dest = path.join(ffmpegDir(), isWin ? 'ffmpeg.exe' : 'ffmpeg');
+    fs.copyFileSync(path.join(binDir, exe), dest);
+    if (!isWin) fs.chmodSync(dest, 0o755);
+    // 装完跑一下确认能用（架构不对、被系统拦截都会在这里发现）
+    await new Promise((resolve, reject) => execFile(dest, ['-version'], { timeout: 20000, windowsHide: true }, (e, o) => (e ? reject(new Error('ffmpeg check failed: ' + e.message)) : resolve(o))));
+    return { version: rel.version, path: dest };
+  } finally {
+    rm(tmp);
+  }
+}
+
+// ---------- 终端组件 node-pty ----------
+async function installNodePty(onProgress) {
+  const sha = PTY.sha256[ptyKey()];
+  if (!sha) throw new Error('terminal is not supported on ' + ptyKey());
+  const name = `node-pty-${PTY.version}-${ptyKey()}.tar.gz`;
+  const tmp = tmpDir('pty');
+  try {
+    const file = path.join(tmp, name);
+    await download(PTY.base + name, file, (pct, bytes) => onProgress({ phase: 'download', pct, bytes, version: PTY.version }));
+    if ((await sha256File(file)) !== sha) throw new Error('checksum mismatch');
+    onProgress({ phase: 'extract', version: PTY.version });
+    const out = path.join(tmp, 'x');
+    await extract(file, out);
+    if (!fs.existsSync(path.join(out, 'node-pty', 'package.json'))) throw new Error('unexpected archive layout');
+    rm(ptyDir());
+    fs.mkdirSync(baseDir, { recursive: true });
+    fs.renameSync(out, ptyDir());
+    const helper = path.join(ptyDir(), 'node-pty', 'prebuilds', ptyKey(), 'spawn-helper');
+    if (fs.existsSync(helper)) fs.chmodSync(helper, 0o755);
+    return { version: PTY.version, path: nodePtyPath() };
+  } finally {
+    rm(tmp);
+  }
+}
+
 // 同一个运行环境同时只装一次
 const running = new Map();
 function install(rt, onProgress = () => {}) {
   if (!canInstall(rt)) return Promise.reject(new Error(`cannot auto-install ${rt}`));
   if (running.has(rt)) return running.get(rt);
   fs.mkdirSync(baseDir, { recursive: true });
-  const p = (rt === 'node' ? installNode(onProgress) : installUv(onProgress)).finally(() => running.delete(rt));
+  const p = (rt === 'node' ? installNode(onProgress) : rt === 'ffmpeg' ? installFfmpeg(onProgress) : rt === 'node-pty' ? installNodePty(onProgress) : installUv(onProgress)).finally(() => running.delete(rt));
   running.set(rt, p);
   return p;
 }
 const isInstalling = (rt) => running.has(rt);
 
-module.exports = { init, binDirs, canInstall, install, isInstalling };
+module.exports = { init, binDirs, canInstall, install, isInstalling, ffmpegPath, nodePtyPath, nodePtyInstallable };

@@ -17,6 +17,8 @@ const mcp = require('./mcp');
 const runtimes = require('./runtimes');
 const skills = require('./skills');
 const browser = require('./browser');
+const terminal = require('./terminal');
+const canvas = require('./canvas');
 const scheduler = require('./scheduler');
 const memory = require('./memory');
 const quickask = require('./quickask');
@@ -537,7 +539,7 @@ function projectNotesSection(workspace) {
 
 /** 任务清单：多步骤任务先列计划，做一步勾一步（界面上显示成清单卡片） */
 // ---------- 方案模式：先只查看、写出方案，用户确认后再动手 ----------
-const PLAN_MODE_TOOLS = new Set(['read_file', 'list_dir', 'search', 'find_files', 'explore', 'browser_open', 'browser_read', 'browser_scroll', 'browser_back', 'load_skill', 'command_output']);
+const PLAN_MODE_TOOLS = new Set(['read_file', 'list_dir', 'search', 'find_files', 'explore', 'browser_open', 'browser_read', 'browser_scroll', 'browser_back', 'load_skill', 'command_output', 'read_terminal']);
 function planModeSection() {
   if (lang === 'en') {
     return `
@@ -667,7 +669,7 @@ ${identityLine()}
   return body + planSection() + skillsSection() + mcpLazySection() + secretsSection() + (custom ? (en ? `\n\nThe user's personal instructions (always follow them):\n${custom}` : `\n\n用户的个人要求（请始终遵守）：\n${custom}`) : '');
 }
 // ---------- 普通聊天的工作文件夹：没关联文件夹时，写脚本、执行命令、保存结果都在这里（不碰用户的其他文件） ----------
-const CHAT_WORK_TOOLS = new Set(['run_command', 'command_output', 'command_stop', 'write_file', 'edit_file', 'list_dir', 'find_files', 'search', 'read_file']);
+const CHAT_WORK_TOOLS = new Set(['run_command', 'run_in_terminal', 'command_output', 'command_stop', 'write_file', 'edit_file', 'list_dir', 'find_files', 'search', 'read_file']);
 function chatToolsOn() {
   return loadSettings().chatTools !== false;
 }
@@ -2138,7 +2140,7 @@ async function scheduleTool(args) {
 }
 
 // 纯聊天对话不给的工具：读写文件、执行命令（附件仍可用 read_file 按完整路径读）
-const FOLDER_ONLY_TOOLS = new Set(['list_dir', 'search', 'find_files', 'edit_file', 'write_file', 'run_command', 'command_output', 'command_stop', 'explore']);
+const FOLDER_ONLY_TOOLS = new Set(['list_dir', 'search', 'find_files', 'edit_file', 'write_file', 'run_command', 'run_in_terminal', 'command_output', 'command_stop', 'explore']);
 // 「以后都允许」的命令白名单在 allow.js
 function toolDefinitions(settings, c) {
   const all = toolDefinitionsAll(settings);
@@ -2157,7 +2159,7 @@ function toolDefinitionsAll(settings) {
   // 生图始终走平台（扣会员额度），和对话用的是平台模型还是自己的 Key 无关
   const base = [...tools.definitions, ...(currentUser && imageModels().length ? [IMAGE_TOOL, IMAGE_BATCH_TOOL] : []), ...(currentUser && videoModels().length ? [VIDEO_TOOL] : []), ...(currentUser && ttsModels().length ? [TTS_TOOL] : []), ...(currentUser ? [GEO_TOOL, GEO_CONTENT_TOOL] : [])];
   const expertTool = settings.expertAuto !== false && expertsAvail.length ? [expertToolDef()] : [];
-  return [...base, PLAN_TOOL, ...(settings.memory !== false ? [MEMORY_TOOL] : []), EXPLORE_TOOL, ...expertTool, ...BROWSER_TOOLS, SCHEDULE_TOOL, SECRET_TOOL, ...MCP_ADMIN_TOOLS, ...(hasEnabledSkills() ? [SKILL_TOOL] : []), ...(mcp.lazyServers().length ? MCP_LAZY_TOOLS : []), ...mcp.toolDefinitions()];
+  return [...base, PLAN_TOOL, ...(settings.memory !== false ? [MEMORY_TOOL] : []), EXPLORE_TOOL, ...expertTool, ...BROWSER_TOOLS, ...(terminal.available().ok ? terminalToolDefs() : []), ...(currentUser ? [canvasToolDef()] : []), SCHEDULE_TOOL, SECRET_TOOL, ...MCP_ADMIN_TOOLS, ...(hasEnabledSkills() ? [SKILL_TOOL] : []), ...(mcp.lazyServers().length ? MCP_LAZY_TOOLS : []), ...mcp.toolDefinitions()];
 }
 
 // ---------- MCP 密钥 ----------
@@ -2284,7 +2286,7 @@ const SECRET_TOOL = {
   function: {
     name: 'request_secret',
     description:
-      '弹出安全输入框，请用户亲自输入密码、API Key、Token、数据库密码等敏感信息。值只加密保存在用户电脑上，你看不到；之后执行命令时它是同名环境变量（命令里写 $NAME）。任务需要任何密钥或密码时一定用这个工具，绝不要让用户把它发在对话里。已经保存过的同名密钥会被替换。',
+      '弹出安全输入框，请用户亲自输入密码、API Key、Token、数据库密码等敏感信息。值只加密保存在用户电脑上，你看不到；之后执行命令时它是同名环境变量（命令里写 $NAME）。任务需要任何密钥或密码时一定用这个工具，绝不要让用户把它发在对话里。已经保存过的同名密钥会被替换。如果是某个命令运行时自己弹出提示要密码（sudo、npm login、ssh、git push 要账号密码等），不用这个工具，改用 run_in_terminal 在终端里运行，让用户直接在终端里输入。',
     parameters: {
       type: 'object',
       properties: {
@@ -2527,6 +2529,287 @@ ipcMain.handle('skills:open', (_e, name) => {
 
 // MCP 工具：外部程序提供的能力，默认和「执行命令」一样需要用户确认（审批模式为「全部自动」时不问）
 // 工具很多的 MCP 服务：不把全部工具发给模型，改为「搜索 → 调用」
+// ---------- 无限画布：给 AI 的工具（拆分镜、填画面描述；生成要用户确认价格） ----------
+function canvasToolDef() {
+  const en = lang === 'en';
+  return {
+    type: 'function',
+    function: {
+      name: 'canvas',
+      description: en
+        ? 'Work with the user\'s Canvas (storyboard projects in Shuttle: each shot card can generate an image and/or a video, keeps all versions, and can be played in order or merged into one MP4). Use it when the user wants a short video / ad / series of shots planned: split the script into shots and fill in each shot\'s image prompt and video prompt (concrete subject, action, scene, lighting, camera). actions: list; read (project); create (name); add_shots (project, shots); update_shot (project, shot, fields); open (show the project to the user); generate (project, kind image|video, shots optional = all with a prompt) - always shows the user the price and asks first. Prefer letting the user review the shots before generating videos (videos are expensive).'
+        : '操作用户的「画布」（Shuttle 里的分镜项目：每张分镜卡可以生成图片和 / 或视频，保留全部版本，能按顺序播放或合成一个 MP4）。用户想做短视频、广告、一组画面时用它：把脚本拆成分镜，给每个分镜写好画面描述（image_prompt）和视频描述（video_prompt），要具体：主体、动作、场景、光线、镜头。action：list 列出项目；read 读项目（project）；create 新建（name）；add_shots 加分镜（project、shots）；update_shot 改一个分镜（project、shot、字段）；open 打开给用户看；generate 生成（project、kind=image|video、shots 不填就是所有写了描述的分镜），一定会先给用户看价格、确认后才生成。视频比较贵，最好先让用户看过分镜再生成视频。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'read', 'create', 'add_shots', 'update_shot', 'open', 'generate'] },
+          project: { type: 'string', description: en ? 'Project id or name' : '项目编号或名称' },
+          name: { type: 'string', description: en ? 'New project name (create)' : '新项目名称（create）' },
+          shots: {
+            type: 'array',
+            description: en ? 'add_shots: the shots to add in order; generate: shot ids' : 'add_shots：按顺序要加的分镜；generate：分镜编号列表',
+            items: {
+              anyOf: [
+                { type: 'string' },
+                {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    mode: { type: 'string', enum: ['image', 'video'], description: en ? 'Which tab the card shows first' : '卡片先显示图片还是视频' },
+                    image_prompt: { type: 'string' },
+                    video_prompt: { type: 'string' },
+                    aspect: { type: 'string', enum: ['16:9', '9:16', '1:1'] },
+                    duration: { type: 'number', description: en ? 'Video seconds 1-15' : '视频秒数 1～15' },
+                    resolution: { type: 'string', enum: ['480p', '720p', '1080p'] },
+                  },
+                },
+              ],
+            },
+          },
+          shot: { type: 'string', description: en ? 'Shot id (update_shot)' : '分镜编号（update_shot）' },
+          fields: { type: 'object', description: en ? 'update_shot: title, mode, image_prompt, video_prompt, aspect, duration, resolution' : 'update_shot：title、mode、image_prompt、video_prompt、aspect、duration、resolution' },
+          kind: { type: 'string', enum: ['image', 'video'] },
+        },
+        required: ['action'],
+      },
+    },
+  };
+}
+function canvasFind(ref) {
+  const all = canvas.list();
+  const r = String(ref || '').trim();
+  return all.find((x) => x.id === r) || all.find((x) => x.name === r) || all.find((x) => r && x.name.includes(r)) || (!r ? all[0] : null);
+}
+function shotFields(f = {}) {
+  const out = {};
+  if (f.title) out.title = String(f.title);
+  if (f.mode) out.mode = f.mode;
+  const aspect = ['16:9', '9:16', '1:1'].includes(f.aspect) ? f.aspect : undefined;
+  if (f.image_prompt != null || aspect) out.image = { ...(f.image_prompt != null ? { prompt: String(f.image_prompt) } : {}), ...(aspect ? { aspect } : {}) };
+  if (f.video_prompt != null || aspect || f.duration != null || f.resolution) out.video = { ...(f.video_prompt != null ? { prompt: String(f.video_prompt) } : {}), ...(aspect ? { aspect } : {}), ...(f.duration != null ? { duration: f.duration } : {}), ...(f.resolution ? { resolution: f.resolution } : {}) };
+  return out;
+}
+async function canvasTool(args) {
+  try {
+    const a = args.action;
+    if (a === 'list') {
+      const all = canvas.list();
+      return all.length ? all.map((x) => `[${x.id}] ${x.name}  ${T('canvasShotsCount', { n: x.shots })}`).join('\n') : T('canvasNoProjects');
+    }
+    if (a === 'create') {
+      const p = canvas.create(args.name);
+      // 新项目自带一张空分镜：AI 马上要加分镜的话先删掉它，免得多一张空卡
+      canvas.deleteShots(p.id, p.shots.map((x) => x.id));
+      win?.webContents.send('canvas:event', { type: 'open', id: p.id });
+      return T('canvasCreated', { name: p.name, id: p.id });
+    }
+    const pr = canvasFind(args.project);
+    if (!pr) return T('canvasNoProject') + '\n' + (canvas.list().map((x) => `[${x.id}] ${x.name}`).join('\n') || T('canvasNoProjects'));
+    if (a === 'read') return canvas.aiSummary(pr.id);
+    if (a === 'open') {
+      win?.webContents.send('canvas:event', { type: 'open', id: pr.id });
+      return T('canvasOpened', { name: pr.name });
+    }
+    if (a === 'add_shots') {
+      const list = (args.shots || []).filter((x) => x && typeof x === 'object').slice(0, 30);
+      if (!list.length) return T('canvasNeedShots');
+      for (const f of list) canvas.addShot(pr.id, shotFields(f));
+      win?.webContents.send('canvas:event', { type: 'open', id: pr.id });
+      return T('canvasShotsAdded', { n: list.length }) + '\n\n' + canvas.aiSummary(pr.id);
+    }
+    if (a === 'update_shot') {
+      canvas.updateShot(pr.id, String(args.shot || ''), shotFields(args.fields || {}));
+      return T('canvasShotUpdated');
+    }
+    if (a === 'generate') {
+      const kind = args.kind === 'video' ? 'video' : 'image';
+      const proj = canvas.open(pr.id);
+      const ids = (args.shots || []).filter((x) => typeof x === 'string');
+      const q = await canvas.quote(pr.id, ids.length ? ids : proj.shots.map((x) => x.id), kind);
+      if (q.error) return T('errorPrefix') + q.error;
+      if (!q.items.length) return T('canvasNothingToGen') + (q.skipped.length ? '\n' + q.skipped.map((x) => `${x.title}: ${x.reason}`).join('\n') : '');
+      const lines = q.items.map((x) => `${x.title}  ${x.detail}  ${x.credits.toLocaleString()}`).join('\n');
+      // 花钱的事：不管审批设置，都让用户看价格确认
+      const ok = await askConfirm({ tool: 'canvas', title: T('canvasConfirmGen', { n: q.items.length, kind: T(kind === 'image' ? 'canvasImage' : 'canvasVideo'), total: q.total.toLocaleString() }), command: lines + (q.remaining != null ? `\n\n${T('canvasRemaining', { n: q.remaining.toLocaleString() })}` : '') });
+      if (!ok) return T('canvasGenRejected');
+      const n = canvas.generate(pr.id, q.items.map((x) => x.id), kind);
+      win?.webContents.send('canvas:event', { type: 'open', id: pr.id });
+      return T('canvasGenStarted', { n, kind: T(kind === 'image' ? 'canvasImage' : 'canvasVideo') });
+    }
+    return T('unknownTool', { name: 'canvas.' + a });
+  } catch (e) {
+    return T('errorPrefix') + e.message;
+  }
+}
+
+// ---------- 终端面板 ----------
+// 右侧的终端：用户自己敲命令，AI 也能在里面跑命令（用户看得见、能接手）、读最近的输出
+function terminalToolDefs() {
+  const en = lang === 'en';
+  return [
+    {
+      type: 'function',
+      function: {
+        name: 'run_in_terminal',
+        description: en
+          ? 'Run a command in the terminal panel the user can see (a real interactive terminal). Use it for things the user should watch or take over: dev servers, watchers, interactive programs, or when the user asks to run something "in the terminal". For ordinary one-off commands whose output only you need, use run_command. Without tab it opens a new terminal tab (in the work folder, or cwd). With tab it types into that tab, which also answers a prompt from a running program (e.g. "y"). interrupt=true sends Ctrl+C to that tab (stops the running program). Returns the tab id, whether a program is still running, and the output so far. URLs printed there (e.g. http://localhost:3000) can be opened with browser_open. Commands that ask for a password themselves (sudo, npm login, ssh, git credentials, database CLIs, gh auth login…) must be run here so the user types it in the terminal; never type a password, passphrase or verification code yourself, and never ask the user to send one in chat.'
+          : '在用户看得见的终端面板里运行命令（真正的交互式终端）。适合用户需要看着或接手的情况：开发服务器、监听编译、交互式程序，或者用户说「在终端里运行」。只是你自己要看结果的一次性命令用 run_command。不带 tab 时新开一个终端标签（默认在工作文件夹，可用 cwd 指定）；带 tab 时输入到那个标签里，也可以用来回答正在运行的程序的提问（比如输入 y）。interrupt=true 给那个标签发 Ctrl+C（停止正在运行的程序）。返回标签编号、程序是否还在运行和目前的输出。里面打印的网址（如 http://localhost:3000）可以用 browser_open 打开验证。命令自己会要密码的（sudo、npm login、ssh、git 账号密码、数据库命令行、gh auth login 等）必须在这里运行，让用户在终端里亲手输入；你绝不代填密码、口令、验证码，也不让用户把它们发在对话里。',
+        parameters: {
+          type: 'object',
+          properties: {
+            command: { type: 'string', description: en ? 'Command (or input text) to type; Enter is pressed after it' : '要输入的命令（或文字），输入后自动回车' },
+            tab: { type: 'string', description: en ? 'Existing terminal tab id, e.g. t2; omit to open a new tab' : '已有的终端标签编号，如 t2；不填就新开一个' },
+            cwd: { type: 'string', description: en ? 'Folder for a new tab (absolute, or relative to the work folder); default the work folder' : '新开标签时的文件夹（绝对路径，或相对工作文件夹的路径），默认工作文件夹' },
+            wait: { type: 'number', description: en ? 'Seconds to wait for output (0-60, default 5); returns early once output goes quiet' : '最多等几秒看输出（0～60，默认 5），输出停下来就提前返回' },
+            interrupt: { type: 'boolean', description: en ? 'Send Ctrl+C to the tab first' : '先给这个标签发 Ctrl+C' },
+          },
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'read_terminal',
+        description: en
+          ? 'Read recent output from the terminal panel (the tabs the user or you opened), as plain text, and list all tabs with what is running in them. Use it when the user refers to something in the terminal ("this error", "did it start?"), or to check on a program you started there. wait waits for new output first (e.g. a server still starting, a build still running).'
+          : '读取终端面板里最近的输出（用户或你打开的标签），纯文本；同时列出所有标签和里面正在跑的程序。用户说到终端里的东西（「这个报错」「启动了吗」），或者要看你在终端里启动的程序怎么样了，就用它。wait 会先等新的输出（比如服务器还在启动、构建还在跑）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            tab: { type: 'string', description: en ? 'Tab id; omit for the tab the user is looking at' : '标签编号；不填就读用户当前看的那个' },
+            lines: { type: 'number', description: en ? 'How many trailing lines (default 80, max 400)' : '读最后多少行（默认 80，最多 400）' },
+            wait: { type: 'number', description: en ? 'Wait up to this many seconds for new output before reading (0-120, default 0)' : '读之前最多等几秒新输出（0～120，默认 0）' },
+          },
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'close_terminal',
+        description: en
+          ? 'Close a terminal tab and end everything running in it (e.g. a dev server you started that is no longer needed). Closing a tab the user opened asks the user first.'
+          : '关闭一个终端标签，结束里面运行的所有程序（比如你启动的、已经不需要的开发服务器）。关闭用户自己开的标签前会先问用户。',
+        parameters: { type: 'object', properties: { tab: { type: 'string' } }, required: ['tab'] },
+      },
+    },
+  ];
+}
+function termTabLine(t) {
+  const state = t.exited ? T('termTabExited', { code: t.code ?? '?' }) : terminal.busy(t.id) ? T('termTabBusy', { prog: terminal.list().find((x) => x.id === t.id)?.fg || '?' }) : T('termTabIdle');
+  return `${t.id}${t.active ? ' *' : ''}  ${t.name || t.title}  ${state}  ${t.cwd}${t.byAi ? '  ' + T('termByAiTag') : ''}`;
+}
+// ---------- 终端里的敏感信息 ----------
+// 用户在终端里随手敲的、会回显的密钥（export KEY=sk-…、粘贴到提示符后面）没进密钥库，redactSecrets 认不出：
+// 读终端返回给 AI 之前，看起来像密钥的一律打码（规则和对话框里「粘贴了疑似密钥」的识别一致，再加上 KEY=值 这类写法）
+const TERM_SECRET_RES = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  /\bsk-ant-[A-Za-z0-9_-]{20,}/g,
+  /\bsk-[A-Za-z0-9_-]{20,}/g,
+  /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[ousr]_[A-Za-z0-9]{20,})/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  /\bxox[bpa]-[A-Za-z0-9-]{10,}/g,
+  /\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}/g,
+];
+// NAME=值 / NAME: 值，名字里带 KEY、TOKEN、SECRET、PASSWORD、PASSWD、PWD、密码 的
+// 只在同一行里找（[ \t] 而不是 \s）：「Password:」提示后面换行打印的下一行不是密码
+const TERM_SECRET_ASSIGN = /((?:[A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_.-]*|密码|口令)[ \t]*[=:：][ \t]*["']?)([^\s"'`;&|]{6,})/gi;
+function redactTerminal(text) {
+  let out = redactSecrets(text);
+  for (const re of TERM_SECRET_RES) out = out.replace(re, (m) => (m.startsWith('-----BEGIN') ? '-----BEGIN PRIVATE KEY----- ****** -----END PRIVATE KEY-----' : m.slice(0, 4) + '******'));
+  out = out.replace(TERM_SECRET_ASSIGN, (_m, head, v) => (/^\$|^\*{3,}|^<|^%/.test(v) ? head + v : head + '******'));
+  return out;
+}
+// 终端最后一行是在等密码 / 口令：这时只能用户自己在终端里输入，AI 不能代填
+const PASSWORD_PROMPT = /(password|passphrase|passcode|密码|口令|\bPIN\b|verification code|验证码|one-time code|OTP)[^\n]{0,60}[:：?？]\s*$|\[sudo\][^\n]*$|^Enter (?:PEM )?pass[^\n]*$/i;
+async function termWaitingPassword(id) {
+  if (!terminal.busy(id)) return false;
+  const r = await terminal.readText(id, 3);
+  const last = (r?.text || '').split('\n').pop() || '';
+  return PASSWORD_PROMPT.test(last.trim());
+}
+function termCut(text) {
+  const MAX = 8000;
+  return text.length > MAX ? T('midTruncated') + '\n' + text.slice(-MAX) : text;
+}
+function termTabsText() {
+  return terminal.list().map(termTabLine).join('\n');
+}
+async function readTerminalTool(args, signal) {
+  if (!terminal.list().length) return T('termNoTabs');
+  const tabs = terminal.list();
+  const id = String(args.tab || terminal.activeId() || tabs[tabs.length - 1].id);
+  if (!tabs.some((t) => t.id === id)) return T('termNotFound', { id }) + '\n' + termTabsText();
+  const wait = Math.min(120, Math.max(0, Number(args.wait) || 0));
+  if (wait) await terminal.waitNew(id, terminal.mark(id), wait * 1000, 1500, signal);
+  await terminal.refreshBusy(id);
+  const r = await terminal.readText(id, Number(args.lines) || 80);
+  const pw = (await termWaitingPassword(id)) ? '\n\n' + T('termPasswordWait', { id }) : '';
+  if (pw) win?.webContents.send('term:event', { type: 'password', id });
+  return `${T('termTabs')}\n${termTabsText()}\n\n${T('termOutputOf', { id })}${r.cut ? ' ' + T('termTail') : ''}\n${termCut(redactTerminal(r.text)) || T('noOutput')}${pw}`;
+}
+async function runInTerminalTool(args, root, signal) {
+  const command = String(args.command ?? '');
+  if (!command && !args.interrupt) return T('termNeedCommand');
+  let tab = args.tab ? terminal.list().find((t) => t.id === String(args.tab)) : null;
+  if (args.tab && (!tab || tab.exited)) return T('termNotFound', { id: args.tab }) + (terminal.list().length ? '\n' + termTabsText() : '');
+  if (tab && command && (await termWaitingPassword(tab.id))) {
+    win?.webContents.send('term:event', { type: 'password', id: tab.id });
+    return T('termPasswordNoType', { id: tab.id });
+  }
+  let cwd = root || defaultWorkspace();
+  if (!tab && args.cwd) {
+    cwd = path.resolve(cwd, String(args.cwd).replace(/^~(?=$|[\\/])/, require('os').homedir()));
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return T('termNoDir', { dir: cwd });
+  }
+  if (command) {
+    const refused = await confirmCommand('run_in_terminal', command, 'confirmCmdTerm', tab ? `[${tab.id}] ${command}` : cwd !== root ? `cd ${cwd}\n${command}` : command);
+    if (refused) return refused;
+  }
+  if (!tab) {
+    try {
+      tab = terminal.create({ cwd, title: (command || 'shell').slice(0, 24), byAi: true, extraEnv: userSecrets(), extraPath: runtimes.binDirs() });
+    } catch (e) {
+      return T('errorPrefix') + e.message;
+    }
+    // 新开的 shell 先等它把提示符打出来，免得命令被登录脚本的输出夹在中间
+    await terminal.waitQuiet(tab.id, 4000, 400, signal);
+  }
+  const from = terminal.mark(tab.id);
+  if (args.interrupt) terminal.write(tab.id, '\x03');
+  if (command) terminal.write(tab.id, command + '\r');
+  const wait = Math.min(60, Math.max(0, args.wait == null ? 5 : Number(args.wait) || 0));
+  if (wait) await terminal.waitQuiet(tab.id, wait * 1000, 1500, signal);
+  const running = await terminal.refreshBusy(tab.id);
+  const now = terminal.list().find((t) => t.id === tab.id);
+  const out = await terminal.readText(tab.id, 80, from);
+  const state = !now || now.exited ? T('termTabExited', { code: now?.code ?? '?' }) : running ? T('termStillRunning', { prog: now.fg || '?' }) : T('termTabIdle');
+  const pw = running && (await termWaitingPassword(tab.id)) ? '\n\n' + T('termPasswordWait', { id: tab.id }) : '';
+  if (pw) win?.webContents.send('term:event', { type: 'password', id: tab.id });
+  return `${T('termRanIn', { id: tab.id })} ${state}\n${termCut(redactTerminal(out?.text || '')) || T('noOutput')}${pw}`;
+}
+async function closeTerminalTool(args) {
+  const t = terminal.list().find((x) => x.id === String(args.tab || ''));
+  if (!t) return T('termNotFound', { id: args.tab || '' }) + (terminal.list().length ? '\n' + termTabsText() : '');
+  if (!t.byAi && !t.exited) {
+    const ok = await askConfirm({ tool: 'close_terminal', title: T('confirmCloseTerm'), command: `${t.id}  ${t.name || t.fg || t.title}\n${t.cwd}` });
+    if (!ok) return T('rejectedCmd');
+  }
+  terminal.kill(t.id);
+  return T('termClosed', { id: t.id });
+}
+// 用户在面板里点「+」新开终端：在当前对话的文件夹里打开（纯聊天就是它的工作文件夹，还没有的话用默认的「文稿/Shuttle」）
+function termCwd() {
+  if (conv?.workspace) return conv.workspace;
+  if (conv?.workDir && fs.existsSync(conv.workDir)) return conv.workDir;
+  const d = defaultWorkspace();
+  try {
+    fs.mkdirSync(d, { recursive: true });
+  } catch {}
+  return d;
+}
+
 // ---------- 内置浏览器 ----------
 const BROWSER_TOOLS = [
   {
@@ -3296,6 +3579,9 @@ function ffmpegCandidates() {
 }
 function findFfmpeg() {
   if (ffmpegPath && fs.existsSync(ffmpegPath)) return ffmpegPath;
+  // Shuttle 自己装的（画布里一键安装，放在数据目录的 runtimes/ffmpeg）优先
+  const own = runtimes.ffmpegPath();
+  if (own) return (ffmpegPath = own);
   ffmpegPath = ffmpegCandidates().find((c) => fs.existsSync(c)) || null;
   if (!ffmpegPath) {
     try {
@@ -3441,7 +3727,34 @@ function saveCheckpoint(c, cp) {
 
 // 改文件 / 写文件的逐行对比，执行完由调用处取走（callId -> {path, rows}）
 const toolDiffs = new Map();
+// 执行命令前的确认（run_command、run_in_terminal 共用）：返回空字符串 = 可以执行，否则是告诉模型的拒绝原因
+async function confirmCommand(name, command, titleKey, display = command) {
+  const st = loadSettings();
+  const blocked = (st.blockedCommands || []).find((b) => b.trim() && command.includes(b.trim()));
+  if (blocked) return T('blockedCmd', { rule: blocked.trim() });
+  // 「以后都允许」过的命令、只读的命令（git status、cat…）不再询问（手机远程发起的任务照旧每次确认）；
+  // 推送、发布、丢弃改动、改写历史这类不管设置成什么都要确认，也不给「以后都允许」
+  const remoteRun = !!runCtx.getStore()?.conv?.remote;
+  const danger = allowRules.alwaysConfirm(command);
+  const skip = !remoteRun && (commandAllowed(command, st.allowedCommands) || allowRules.readOnlyCommand(command));
+  if (danger || (needsConfirm('run_command') && !skip)) {
+    const key = remoteRun || danger ? '' : allowKey(command);
+    const title = danger ? T('confirmCmdDanger', { what: T('danger_' + danger) }) : T(titleKey);
+    const r = await askConfirm({ tool: name, title, command: display, ...(key ? { allowKey: key } : {}) }, true);
+    if (!r.ok) return T('rejectedCmd');
+    if (r.values?.always === true && key) {
+      const s2 = loadSettings();
+      s2.allowedCommands = [...new Set([...(s2.allowedCommands || []), key])].slice(-100);
+      saveSettings(s2);
+    }
+  }
+  return '';
+}
+
 async function executeTool(name, args, root, signal, callId) {
+  if (name === 'read_terminal') return readTerminalTool(args, signal);
+  if (name === 'canvas') return canvasTool(args);
+  if (name === 'close_terminal') return closeTerminalTool(args);
   if (runCtx.getStore()?.conv?.planMode && !PLAN_MODE_TOOLS.has(name)) return T('planModeBlocked');
   if (name === 'ask_expert') return expertTool(args, signal);
   if (name === 'update_plan') return planTool(args);
@@ -3483,6 +3796,7 @@ async function executeTool(name, args, root, signal, callId) {
   if (isMcpAdminTool(name)) return mcpAdminTool(name, args);
   if (name === 'load_skill') return loadSkillTool(args);
   if (/^browser_/.test(name)) return browserTool(name, args, root, callId);
+  if (name === 'run_in_terminal') return runInTerminalTool(args, root, signal);
   if (name === 'schedule_task') return scheduleTool(args);
   if (name === 'mcp_find_tools' || name === 'mcp_call_tool') return mcpLazyTool(name, args, signal);
   const st = loadSettings();
@@ -3531,24 +3845,8 @@ async function executeTool(name, args, root, signal, callId) {
       return T(exists ? 'overwritten' : 'created', { path: args.path }) + (await autoPreview(abs));
     }
     case 'run_command': {
-      const blocked = (st.blockedCommands || []).find((b) => b.trim() && args.command.includes(b.trim()));
-      if (blocked) return T('blockedCmd', { rule: blocked.trim() });
-      // 「以后都允许」过的命令、只读的命令（git status、cat…）不再询问（手机远程发起的任务照旧每次确认）；
-      // 推送、发布、丢弃改动、改写历史这类不管设置成什么都要确认，也不给「以后都允许」
-      const remoteRun = !!runCtx.getStore()?.conv?.remote;
-      const danger = allowRules.alwaysConfirm(args.command);
-      const skip = !remoteRun && (commandAllowed(args.command, st.allowedCommands) || allowRules.readOnlyCommand(args.command));
-      if (danger || (needsConfirm(name) && !skip)) {
-        const key = remoteRun || danger ? '' : allowKey(args.command);
-        const title = danger ? T('confirmCmdDanger', { what: T('danger_' + danger) }) : T(args.background ? 'confirmCmdBg' : 'confirmCmd');
-        const r = await askConfirm({ tool: name, title, command: args.command, ...(key ? { allowKey: key } : {}) }, true);
-        if (!r.ok) return T('rejectedCmd');
-        if (r.values?.always === true && key) {
-          const s2 = loadSettings();
-          s2.allowedCommands = [...new Set([...(s2.allowedCommands || []), key])].slice(-100);
-          saveSettings(s2);
-        }
-      }
+      const refused = await confirmCommand(name, args.command, args.background ? 'confirmCmdBg' : 'confirmCmd');
+      if (refused) return refused;
       if (args.background) return tools.startBackground(root, args.command, runtimes.binDirs());
       return tools.runCommand(root, args.command, signal, Number(st.commandTimeout) || 60, runtimes.binDirs());
     }
@@ -4664,6 +4962,104 @@ ipcMain.handle('open:external', (_e, url) => shell.openExternal(url));
 const TERMS_VERSION = '2026-11-26';
 // 带上版本号：系统浏览器之前缓存过旧版也会重新打开新版
 ipcMain.handle('open:terms', (_e, doc) => shell.openExternal((loadSettings().serverUrl || DEFAULT_SERVER).replace(/\/$/, '') + '/aidesk/web/' + (doc === 'privacy' ? 'privacy' : 'terms') + '.html?v=' + TERMS_VERSION));
+// 无限画布（分镜板）：数据和文件都在本机，见 canvas.js
+canvas.init({
+  T,
+  lang: () => lang,
+  api,
+  token: () => token(),
+  loggedIn: () => !!currentUser,
+  serverUrl: () => (loadSettings().serverUrl || DEFAULT_SERVER).replace(/\/$/, ''),
+  imageModels,
+  videoModels,
+  hdFactor: IMAGE_HD_FACTOR,
+  imageSize: imageSizeOf,
+  shrinkDataUrl,
+  watermark: () => loadSettings().imageWatermark !== false,
+  findFfmpeg,
+  defaultWorkspace,
+  trash: (p) => shell.trashItem(p),
+  emit: (e) => win?.webContents.send('canvas:event', e),
+  quota: (q) => send({ type: 'quota', quota: q }),
+  authExpired: () => send({ type: 'auth-expired' }),
+  notifyDone: (title, body, projectId) => {
+    if (win?.isFocused()) return;
+    notify(title, body, () => {
+      win?.show();
+      win?.focus();
+      win?.webContents.send('canvas:event', { type: 'open', id: projectId });
+    });
+  },
+});
+const CANVAS_METHODS = new Set(['list', 'create', 'open', 'rename', 'remove', 'addShot', 'updateShot', 'deleteShots', 'reorder', 'adopt', 'deleteVersion', 'importAssets', 'deleteAsset', 'assetAsVersion', 'quote', 'generate', 'retrySave', 'composePlan', 'compose', 'cancelCompose', 'deleteCompose', 'exportAdopted']);
+ipcMain.handle('canvas:call', async (_e, method, ...args) => {
+  if (!CANVAS_METHODS.has(method)) return { error: 'unknown method' };
+  try {
+    return { ok: true, data: await canvas[method](...args) };
+  } catch (e) {
+    return { error: e.message };
+  }
+});
+ipcMain.handle('canvas:pickAssets', async (_e, id) => {
+  const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'], filters: [{ name: T('canvasMedia'), extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'mp4', 'mov', 'm4v', 'webm', 'mkv'] }] });
+  if (r.canceled || !r.filePaths.length) return { ok: true, data: [] };
+  try {
+    return { ok: true, data: canvas.importAssets(id, r.filePaths) };
+  } catch (e) {
+    return { error: e.message };
+  }
+});
+// 画布合成视频要 ffmpeg：从 PyPI 下载装到 Shuttle 自己的数据目录（进度推给界面）
+ipcMain.handle('canvas:installFfmpeg', async () => {
+  try {
+    const r = await runtimes.install('ffmpeg', (pr) => win?.webContents.send('canvas:event', { type: 'ffmpeg-progress', ...pr }));
+    ffmpegPath = null;
+    return { ok: true, data: { version: r.version, found: !!findFfmpeg() } };
+  } catch (e) {
+    return { error: e.message };
+  }
+});
+ipcMain.handle('canvas:reveal', (_e, p) => {
+  if (typeof p === 'string' && p.startsWith(canvas.root())) shell.showItemInFolder(p);
+});
+ipcMain.handle('canvas:openPath', (_e, p) => {
+  if (typeof p === 'string' && p.startsWith(canvas.root())) shell.openPath(p);
+});
+// 终端面板
+terminal.init((e) => {
+  win?.webContents.send('term:event', e);
+  // 终端里跑了很久的命令结束了、用户又没在看：发系统通知，点开直接到那个终端
+  if (e.type === 'done' && !(win?.isFocused() && !win.isMinimized())) {
+    notify(T('termDoneTitle', { name: e.name }), T('termDoneBody', { prog: e.prog, t: Math.round(e.ms / 1000) }), () => {
+      win?.show();
+      win?.focus();
+      win?.webContents.send('term:event', { type: 'reveal', id: e.id });
+    });
+  }
+});
+ipcMain.handle('term:available', () => terminal.available());
+// 终端组件第一次用时下载安装（Mac 约 35 KB、Windows 约 1.3 MB）
+ipcMain.handle('term:install', async () => {
+  try {
+    await runtimes.install('node-pty', (pr) => win?.webContents.send('term:event', { type: 'install-progress', ...pr }));
+    return terminal.available();
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+ipcMain.handle('term:list', () => terminal.list().map((t) => ({ ...t, buffer: terminal.snapshot(t.id) })));
+ipcMain.handle('term:create', (_e, o = {}) => {
+  try {
+    return terminal.create({ cwd: termCwd(), cols: o.cols, rows: o.rows, extraEnv: userSecrets(), extraPath: runtimes.binDirs() });
+  } catch (e) {
+    return { error: e.message };
+  }
+});
+ipcMain.on('term:write', (_e, id, data) => terminal.write(id, data));
+ipcMain.on('term:resize', (_e, id, cols, rows) => terminal.resize(id, cols, rows));
+ipcMain.handle('term:kill', (_e, id) => terminal.kill(id));
+ipcMain.on('term:focus', (_e, id) => terminal.setActive(id));
+ipcMain.handle('term:rename', (_e, id, name) => terminal.rename(id, name));
 // 内置浏览器面板
 ipcMain.handle('browser:show', () => browser.show());
 ipcMain.handle('browser:hide', () => browser.hide());
@@ -5659,6 +6055,7 @@ async function afterLogin() {
   migrateLegacyConvs();
   await Promise.all([refreshCatalog().catch(() => {}), pullSettings().catch(() => {})]);
   syncTeamConnector().catch(() => {});
+  canvas.resume(); // 画布里关软件前没跑完的视频任务：接着查进度、下载
   // 之后每 30 分钟、以及窗口切回前台时（最多 10 分钟一次）刷新模型列表：后台改了模型不用重启
   if (!catalogTimer) {
     let last = Date.now();
@@ -5716,6 +6113,7 @@ ipcMain.on('errlog:report', (_e, p) => {
 });
 app.on('before-quit', () => errlog.flush());
 app.on('before-quit', () => tools.bgKillAll());
+app.on('before-quit', () => terminal.killAll());
 
 // 回复下面点了「有问题」：原因 + 说明 + （用户同意时）最近 20 条消息，作为反馈提交（类型 reply）
 ipcMain.handle('feedback:reply', async (_e, p) => {

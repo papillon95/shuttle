@@ -481,6 +481,9 @@ function toolSummary(name, a) {
   if (name === 'run_command') return (a.background ? '⏵ ' : '') + (a.command || '');
   if (name === 'command_output') return (a.id || '') + (a.wait ? `  ≤${a.wait}s` : '');
   if (name === 'command_stop') return a.id || '';
+  if (name === 'run_in_terminal') return [a.tab, a.interrupt ? 'Ctrl+C' : '', a.cwd && !a.tab ? a.cwd + ' $' : '', a.command].filter(Boolean).join('  ');
+  if (name === 'read_terminal') return (a.tab || '') + (a.wait ? `  ≤${a.wait}s` : '');
+  if (name === 'close_terminal') return a.tab || '';
   if (name === 'search') return a.pattern;
   if (name === 'run_command') return a.command;
   if (name === 'generate_image') return a.prompt;
@@ -2206,7 +2209,7 @@ function showConfirm(evt) {
       `<label class="confirm-choice"><span>${esc(c.label)}</span><select data-key="${esc(c.key)}">${c.options.map((o) =>
         `<option value="${esc(String(o.value))}"${String(o.value) === String(c.value) ? ' selected' : ''}>${esc(o.label)}</option>`).join('')}</select></label>`).join('');
   } else if (evt.command) {
-    body.innerHTML = `<div class="cmd">${evt.tool === 'run_command' ? '$ ' : ''}${esc(evt.command)}</div>`
+    body.innerHTML = `<div class="cmd">${evt.tool === 'run_command' || evt.tool === 'run_in_terminal' ? '$ ' : ''}${esc(evt.command)}</div>`
       + (evt.allowKey ? `<label class="confirm-always"><input type="checkbox" id="confirmAlways" /><span>${esc(T('allowAlways', { cmd: evt.allowKey }))}</span></label>` : '');
   } else {
     body.innerHTML = diffHtml(evt.diff);
@@ -2229,30 +2232,75 @@ function showConfirm(evt) {
   $('confirmNo').onclick = () => done(false);
 }
 
-// ---------- 内置浏览器面板 ----------
-// 网页是主进程的原生视图，叠在 #browserView 上；这里负责把占位区域的位置同步过去，
-// 并在弹窗打开时让浏览器暂时让开（原生视图总在最上层，会挡住弹窗）。
-let browserOpen = false;
+// ---------- 右侧面板：浏览器和终端共用，顶上一排标签切换 ----------
+// 浏览器的网页是主进程的原生视图，叠在 #browserView 上；这里负责把占位区域的位置同步过去，
+// 不在看浏览器（切到了终端、面板收起、弹窗打开、正在拖宽度）时让原生视图暂时让开（它总在最上层，会挡住别的东西）。
+// 终端的每个标签对应主进程里的一个终端（node-pty），这里用 xterm 显示、把按键发回去。
+// 收起面板不会结束终端，里面的程序继续跑；点终端标签上的 × 才结束。
+let sideOpen = false;
+let sideView = 'term'; // 'browser' | 'term'
+let browserOpen = false; // 浏览器标签在不在
+let modalPaused = false;
+let paneResizing = false;
+const terms = new Map(); // id -> { term, fit, search, el, tabEl, tab }
+let termActive = null;
+let termAvail = null;
+
+function applyBrowserSuspend() {
+  window.api.browserSuspend(modalPaused || paneResizing || !sideOpen || sideView !== 'browser' || !browserOpen);
+}
 function syncBrowserBounds() {
-  if (!browserOpen) return;
+  if (!browserOpen || !sideOpen || sideView !== 'browser') return;
   const r = $('browserView').getBoundingClientRect();
   window.api.browserBounds({ x: r.left, y: r.top, width: r.width, height: r.height });
 }
-function openBrowserPane() {
-  if (browserOpen) return syncBrowserBounds();
-  browserOpen = true;
-  $('browserPane').classList.remove('hidden');
-  $('browserBtn').classList.add('on');
+function renderSide() {
+  $('sidePane').classList.toggle('hidden', !sideOpen);
+  $('browserPane').classList.toggle('hidden', sideView !== 'browser');
+  $('termPane').classList.toggle('hidden', sideView !== 'term');
+  $('spBrowserTab').classList.toggle('hidden', !browserOpen);
+  $('spBrowserTab').classList.toggle('active', sideView === 'browser');
+  for (const t of terms.values()) termRenderTab(t);
+  $('browserBtn').classList.toggle('on', sideOpen && sideView === 'browser');
+  $('termBtn').classList.toggle('on', sideOpen && sideView === 'term');
+  applyBrowserSuspend();
   requestAnimationFrame(() => {
     syncBrowserBounds();
-    window.api.browserShow();
+    if (sideView === 'term') termFitActive();
   });
 }
+function showSide(view) {
+  sideOpen = true;
+  sideView = view;
+  renderSide();
+}
+// 收起整个面板：浏览器关掉（和以前一样，下次点「浏览器」再打开）；终端留着在后台跑
+function hideSide() {
+  if (browserOpen) {
+    browserOpen = false;
+    window.api.browserHide();
+  }
+  sideOpen = false;
+  renderSide();
+}
+
+// ---------- 浏览器 ----------
+function openBrowserPane() {
+  const first = !browserOpen;
+  browserOpen = true;
+  showSide('browser');
+  if (first) requestAnimationFrame(() => window.api.browserShow());
+}
+// fromMain：主进程已经藏好了页面（切到了没开过浏览器的对话）
 function closeBrowserPane(fromMain) {
+  if (!browserOpen) return;
   browserOpen = false;
-  $('browserPane').classList.add('hidden');
-  $('browserBtn').classList.remove('on');
   if (fromMain !== true) window.api.browserHide();
+  if (sideView === 'browser') {
+    if (terms.size && sideOpen) sideView = 'term';
+    else sideOpen = false;
+  }
+  renderSide();
 }
 function renderBrowserState(s) {
   if (document.activeElement !== $('bpUrl')) $('bpUrl').value = s.url && s.url !== 'about:blank' ? s.url : '';
@@ -2260,8 +2308,17 @@ function renderBrowserState(s) {
   $('bpFwd').disabled = !s.canForward;
   $('bpLoading').classList.toggle('hidden', !s.loading);
 }
-$('browserBtn').onclick = () => (browserOpen ? closeBrowserPane() : openBrowserPane());
+// 顶栏「浏览器」：正在看浏览器就关掉它；浏览器开着但在看终端就切过去；没开就打开
+$('browserBtn').onclick = () => {
+  if (sideOpen && sideView === 'browser') closeBrowserPane();
+  else openBrowserPane();
+};
+$('spBrowserTab').onclick = (e) => {
+  if (e.target.closest('.tp-x')) return;
+  showSide('browser');
+};
 $('bpClose').onclick = () => closeBrowserPane();
+$('spClose').onclick = () => hideSide();
 $('bpBack').onclick = () => window.api.browserBack();
 $('bpFwd').onclick = () => window.api.browserForward();
 $('bpReload').onclick = () => window.api.browserReload();
@@ -2276,49 +2333,372 @@ window.addEventListener('resize', syncBrowserBounds);
 // 任何弹窗打开时暂时隐藏网页
 {
   const anyModal = () => [...document.querySelectorAll('.modal')].some((m) => !m.classList.contains('hidden')) || !$('authScreen').classList.contains('hidden');
-  let last = false;
   const check = () => {
     const s = anyModal();
-    if (s === last) return;
-    last = s;
+    if (s === modalPaused) return;
+    modalPaused = s;
     $('bpPaused').classList.toggle('hidden', !s);
-    window.api.browserSuspend(s);
+    applyBrowserSuspend();
   };
   const mo = new MutationObserver(check);
   document.querySelectorAll('.modal, #authScreen').forEach((m) => mo.observe(m, { attributes: true, attributeFilter: ['class'] }));
 }
-// 拖动左边缘调整宽度
+// 拖动左边缘调整宽度（浏览器和终端共用一个宽度）
 {
-  const pane = $('browserPane');
+  const pane = $('sidePane');
   let startX = 0;
   let startW = 0;
   const move = (e) => {
-    const w = Math.min(Math.max(startW + (startX - e.clientX), 360), window.innerWidth - 560);
-    pane.style.width = w + 'px';
+    pane.style.width = Math.min(Math.max(startW + (startX - e.clientX), 360), window.innerWidth - 560) + 'px';
     syncBrowserBounds();
   };
   const up = () => {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
     document.body.classList.remove('resizing');
-    window.api.browserSuspend(false);
+    paneResizing = false;
+    applyBrowserSuspend();
+    syncBrowserBounds();
     try {
-      localStorage.setItem('browserPaneWidth', pane.style.width);
+      localStorage.setItem('sidePaneWidth', pane.style.width);
     } catch {}
   };
-  $('bpResize').addEventListener('mousedown', (e) => {
+  $('spResize').addEventListener('mousedown', (e) => {
     startX = e.clientX;
     startW = pane.getBoundingClientRect().width;
     document.body.classList.add('resizing');
-    window.api.browserSuspend(true); // 拖动时网页会吃掉鼠标事件，先隐藏
+    paneResizing = true; // 拖动时网页会吃掉鼠标事件，先隐藏
+    applyBrowserSuspend();
     document.addEventListener('mousemove', move);
     document.addEventListener('mouseup', up);
   });
   try {
-    const w = localStorage.getItem('browserPaneWidth');
+    const w = localStorage.getItem('sidePaneWidth') || localStorage.getItem('browserPaneWidth');
     if (w) pane.style.width = w;
   } catch {}
 }
+
+// ---------- 终端 ----------
+const TERM_LIGHT = {
+  black: '#1f2328', red: '#c4312b', green: '#1a7f37', yellow: '#9a6700', blue: '#2f6fde', magenta: '#8250df', cyan: '#1b7c83', white: '#6e7781',
+  brightBlack: '#57606a', brightRed: '#d1242f', brightGreen: '#2da44e', brightYellow: '#bf8700', brightBlue: '#3b82f6', brightMagenta: '#a475f9', brightCyan: '#3192aa', brightWhite: '#8c959f',
+};
+function termTheme() {
+  const cs = getComputedStyle(document.body);
+  const v = (n) => cs.getPropertyValue(n).trim();
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  return { background: v('--panel') || (dark ? '#242423' : '#ffffff'), foreground: v('--text') || (dark ? '#e9e8e4' : '#1f2328'), cursor: v('--accent'), cursorAccent: v('--panel'), selectionBackground: dark ? '#3a4d75' : '#c9d9f7', ...(dark ? {} : TERM_LIGHT) };
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  const th = termTheme();
+  for (const t of terms.values()) t.term.options.theme = th;
+});
+function termFitActive() {
+  const t = terms.get(termActive);
+  if (!t || !sideOpen || sideView !== 'term') return;
+  try {
+    t.fit.fit();
+  } catch {}
+}
+const termLabel = (tab) => tab.name || tab.fg || tab.title;
+function termRenderTab(t) {
+  const tab = t.tab;
+  t.tabEl.classList.toggle('active', sideView === 'term' && tab.id === termActive);
+  t.tabEl.classList.toggle('exited', !!tab.exited);
+  t.tabEl.querySelector('.tp-run').classList.toggle('hidden', !tab.fg || !!tab.exited);
+  const nameEl = t.tabEl.querySelector('.tp-name');
+  if (nameEl) nameEl.textContent = termLabel(tab);
+  t.tabEl.title = `${termLabel(tab)}\n${tab.cwd}${tab.byAi ? '\n' + T('termByAi') : ''}\n${T('termRenameTip')}`;
+}
+function termSelect(id) {
+  if (!terms.has(id)) return;
+  termActive = id;
+  for (const [tid, t] of terms) t.el.classList.toggle('hidden', tid !== id);
+  showSide('term');
+  termHideQuote();
+  window.api.termFocus(id);
+  setTimeout(() => {
+    termFitActive();
+    terms.get(id)?.term.focus();
+  }, 0);
+}
+// 终端里的网址：本机的开发服务器（localhost）在内置浏览器里打开，其他的用系统浏览器
+function termOpenLink(_e, uri) {
+  const local = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(uri);
+  if (!local) return window.api.openExternal(uri);
+  window.api.browserNavigate(uri.replace('://0.0.0.0', '://localhost'));
+  openBrowserPane();
+}
+function termAdd(tab, buffer) {
+  if (terms.has(tab.id)) return terms.get(tab.id);
+  const term = new Terminal({
+    fontFamily: 'Menlo, Monaco, "SF Mono", Consolas, "Cascadia Mono", "Courier New", monospace',
+    fontSize: 12.5,
+    lineHeight: 1.15,
+    cursorBlink: true,
+    scrollback: 5000,
+    macOptionIsMeta: true,
+    allowProposedApi: true, // 搜索高亮要用
+    theme: termTheme(),
+  });
+  const fit = new FitAddon.FitAddon();
+  const search = new SearchAddon.SearchAddon();
+  term.loadAddon(fit);
+  term.loadAddon(search);
+  term.loadAddon(new WebLinksAddon.WebLinksAddon(termOpenLink));
+  const el = document.createElement('div');
+  el.className = 'tp-term hidden';
+  $('tpBody').append(el);
+  term.open(el);
+  term.onData((d) => window.api.termWrite(tab.id, d));
+  term.onResize(({ cols, rows }) => window.api.termResize(tab.id, cols, rows));
+  term.onSelectionChange(() => {
+    if (tab.id !== termActive) return;
+    const sel = term.hasSelection() ? term.getSelection().trim() : '';
+    $('tpQuote').classList.toggle('hidden', !sel);
+  });
+  search.onDidChangeResults?.((r) => {
+    if (tab.id !== termActive) return;
+    $('tpSearchCount').textContent = r && r.resultCount ? `${r.resultIndex + 1}/${r.resultCount}` : $('tpSearchInput').value ? '0' : '';
+  });
+  term.attachCustomKeyEventHandler((e) => {
+    if (e.type !== 'keydown' || !(e.metaKey || e.ctrlKey)) return true;
+    // 有选中文字时 Cmd/Ctrl+C 复制，没选中时照常发给终端（中断程序）
+    if (e.key === 'c' && term.hasSelection()) {
+      navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+      return false;
+    }
+    // 搜索：Mac 上 Cmd+F；Windows 上 Ctrl+Shift+F（Ctrl+F 留给 shell）
+    const isMac = /Mac/.test(navigator.platform);
+    if (e.key.toLowerCase() === 'f' && !e.altKey && (isMac ? e.metaKey && !e.shiftKey : e.ctrlKey && e.shiftKey)) {
+      e.preventDefault();
+      termOpenSearch();
+      return false;
+    }
+    // Mac 上 Cmd+K 清屏（只清显示，和系统终端一样）
+    if (isMac && e.metaKey && e.key === 'k') {
+      e.preventDefault();
+      term.clear();
+      return false;
+    }
+    return true;
+  });
+  if (buffer) term.write(buffer);
+  const tabEl = document.createElement('div');
+  tabEl.className = 'tp-tab';
+  tabEl.innerHTML = `${tab.byAi ? '<i class="tp-ai"></i>' : ''}<i class="tp-run hidden"></i><span class="tp-name"></span><button type="button" class="tp-x"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>`;
+  tabEl.querySelector('.tp-x').title = T('termCloseTab');
+  tabEl.onclick = (e) => {
+    if (e.target.closest('.tp-x') || e.target.closest('.tp-name-edit')) return;
+    termSelect(tab.id);
+  };
+  tabEl.ondblclick = (e) => {
+    if (!e.target.closest('.tp-x')) termStartRename(tab.id);
+  };
+  tabEl.querySelector('.tp-x').onclick = () => window.api.termKill(tab.id);
+  $('tpTabs').append(tabEl);
+  const t = { term, fit, search, el, tabEl, tab };
+  terms.set(tab.id, t);
+  termRenderTab(t);
+  return t;
+}
+function termStartRename(id) {
+  const t = terms.get(id);
+  if (!t || t.tabEl.querySelector('.tp-name-edit')) return;
+  const nameEl = t.tabEl.querySelector('.tp-name');
+  const inp = document.createElement('input');
+  inp.className = 'tp-name-edit';
+  inp.value = t.tab.name || termLabel(t.tab);
+  nameEl.replaceWith(inp);
+  inp.focus();
+  inp.select();
+  let done = false;
+  const finish = (save) => {
+    if (done) return;
+    done = true;
+    const span = document.createElement('span');
+    span.className = 'tp-name';
+    inp.replaceWith(span);
+    if (save) {
+      // 清空 = 恢复自动名字（正在跑的程序 / shell）
+      t.tab.name = inp.value.trim() === (t.tab.fg || t.tab.title) ? '' : inp.value.trim();
+      window.api.termRename(id, t.tab.name);
+    }
+    termRenderTab(t);
+    t.term.focus();
+  };
+  inp.onkeydown = (e) => {
+    if (e.key === 'Enter') finish(true);
+    else if (e.key === 'Escape') finish(false);
+    e.stopPropagation();
+  };
+  inp.onblur = () => finish(true);
+}
+function termRemove(id) {
+  const t = terms.get(id);
+  if (!t) return;
+  t.term.dispose();
+  t.el.remove();
+  t.tabEl.remove();
+  terms.delete(id);
+  if (termActive !== id) return;
+  termActive = null;
+  termHideQuote();
+  const next = [...terms.keys()].pop();
+  if (next) termSelect(next);
+  else if (browserOpen && sideOpen) showSide('browser');
+  else {
+    sideOpen = false;
+    renderSide();
+  }
+}
+// 新终端按面板大小启动（还没有 xterm 可以量，按字宽估算；打开后会再精确适配一次）
+function termGuessSize() {
+  const t0 = terms.get(termActive);
+  if (t0) return { cols: t0.term.cols, rows: t0.term.rows };
+  const r = $('tpBody').getBoundingClientRect();
+  return r.width > 100 ? { cols: Math.floor((r.width - 30) / 7.6), rows: Math.floor((r.height - 14) / 16.6) } : {};
+}
+let termInstalling = false;
+async function termEnsureAvail() {
+  if (!termAvail?.ok) termAvail = await window.api.termAvailable();
+  if (termAvail.ok) return true;
+  // 终端组件不在安装包里：第一次用时一键安装（很小，几秒钟）
+  if (termAvail.installable) {
+    if (termInstalling || !confirm(T('termNeedInstall'))) return false;
+    termInstalling = true;
+    showToast(T('termInstalling'), 'info');
+    try {
+      termAvail = await window.api.termInstall();
+    } finally {
+      termInstalling = false;
+    }
+    if (termAvail.ok) {
+      showToast(T('termInstalled'), 'info');
+      return true;
+    }
+    showToast(T('termInstallFailed', { e: termAvail.error || termAvail.reason || '' }));
+    return false;
+  }
+  showToast(T('termUnsupported'));
+  return false;
+}
+async function termNew() {
+  if (!(await termEnsureAvail())) return;
+  if (!sideOpen || sideView !== 'term') showSide('term'); // 先显示出来，才量得到面板大小
+  const r = await window.api.termCreate(termGuessSize());
+  if (r?.error) showToast(T('termCreateFail', { e: r.error }));
+  // 标签由主进程的 created 事件加进来
+}
+// 顶栏「终端」：正在看终端就收起面板；否则切到终端（还没有就新开一个）
+$('termBtn').onclick = async () => {
+  if (sideOpen && sideView === 'term') return hideSide();
+  if (!(await termEnsureAvail())) return;
+  if (!terms.size) return termNew();
+  termSelect(termActive && terms.has(termActive) ? termActive : [...terms.keys()].pop());
+};
+$('tpNew').onclick = () => termNew();
+
+// 选中终端里的文字 → 「发给 AI」：放进输入框，用户补一句问题再发
+function termHideQuote() {
+  $('tpQuote').classList.add('hidden');
+}
+$('tpQuote').onmousedown = (e) => e.preventDefault(); // 别让点击把选区清掉
+$('tpQuote').onclick = () => {
+  const t = terms.get(termActive);
+  const sel = t?.term.getSelection().replace(/\s+$/gm, '').trim();
+  if (!sel) return termHideQuote();
+  const inp = $('input');
+  const block = `${T('termQuoteHead', { name: termLabel(t.tab) })}\n\`\`\`\n${sel}\n\`\`\`\n`;
+  inp.value = inp.value.trim() ? `${inp.value.replace(/\s+$/, '')}\n\n${block}` : block;
+  inp.dispatchEvent(new Event('input'));
+  t.term.clearSelection();
+  termHideQuote();
+  inp.focus();
+  inp.setSelectionRange(inp.value.length, inp.value.length);
+};
+
+// Cmd/Ctrl+F 搜索
+function termOpenSearch() {
+  $('tpSearch').classList.remove('hidden');
+  $('termPane').classList.add('searching');
+  const t = terms.get(termActive);
+  const sel = t?.term.hasSelection() ? t.term.getSelection().split('\n')[0].trim() : '';
+  if (sel) $('tpSearchInput').value = sel;
+  $('tpSearchInput').focus();
+  $('tpSearchInput').select();
+  if ($('tpSearchInput').value) termFind(true, true);
+  requestAnimationFrame(termFitActive);
+}
+function termCloseSearch() {
+  $('tpSearch').classList.add('hidden');
+  $('termPane').classList.remove('searching');
+  $('tpSearchCount').textContent = '';
+  for (const t of terms.values()) t.search.clearDecorations();
+  requestAnimationFrame(termFitActive);
+  terms.get(termActive)?.term.focus();
+}
+function termFind(next = true, incremental = false) {
+  const t = terms.get(termActive);
+  const q = $('tpSearchInput').value;
+  if (!t) return;
+  if (!q) {
+    t.search.clearDecorations();
+    $('tpSearchCount').textContent = '';
+    return;
+  }
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  const opts = {
+    incremental,
+    decorations: { matchBackground: dark ? '#5a4a12' : '#fff1a8', matchOverviewRuler: '#d4a72c', activeMatchBackground: dark ? '#b8860b' : '#ffb340', activeMatchColorOverviewRuler: '#ff8c00' },
+  };
+  const found = next ? t.search.findNext(q, opts) : t.search.findPrevious(q, opts);
+  if (!found) $('tpSearchCount').textContent = '0';
+}
+$('tpSearchInput').oninput = () => termFind(true, true);
+$('tpSearchInput').onkeydown = (e) => {
+  if (e.key === 'Enter') termFind(!e.shiftKey);
+  else if (e.key === 'Escape') termCloseSearch();
+};
+$('tpSearchNext').onclick = () => termFind(true);
+$('tpSearchPrev').onclick = () => termFind(false);
+$('tpSearchClose').onclick = () => termCloseSearch();
+
+window.api.onTermEvent((e) => {
+  if (e.type === 'data') terms.get(e.id)?.term.write(e.data);
+  else if (e.type === 'created') {
+    termAdd(e.tab);
+    // AI 开的终端：把面板打开给用户看；用户自己点「+」开的也切过去
+    termSelect(e.tab.id);
+  } else if (e.type === 'tab') {
+    const t = terms.get(e.tab.id);
+    if (t) {
+      Object.assign(t.tab, e.tab);
+      termRenderTab(t);
+    }
+  } else if (e.type === 'exit') {
+    const t = terms.get(e.id);
+    if (t) {
+      t.tab.exited = true;
+      t.tab.fg = '';
+      t.term.write(`\r\n\x1b[2m${T('termExitedLine', { code: e.code ?? '?' })}\x1b[0m\r\n`);
+      termRenderTab(t);
+    }
+  } else if (e.type === 'closed') termRemove(e.id);
+  else if (e.type === 'reveal') termSelect(e.id); // 点了「命令跑完了」的系统通知
+  else if (e.type === 'password') {
+    // 终端在等密码：切过去、把光标放进终端，提示用户自己输入
+    termSelect(e.id);
+    showToast(T('termPasswordToast'), 'info');
+  }
+});
+// 界面重新加载（比如更新后）：把主进程里还开着的终端接回来
+window.api.termList().then((list) => {
+  for (const tab of list || []) termAdd(tab, tab.buffer);
+  if (list?.length) termActive = (list.find((x) => x.active) || list[list.length - 1]).id;
+});
+new ResizeObserver(() => termFitActive()).observe($('tpBody'));
+document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && termFitActive());
 
 // ---------- 设置弹窗 ----------
 const SAVE_TABS = ['models', 'behavior', 'safety'];

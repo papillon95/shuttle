@@ -1,0 +1,908 @@
+// 无限画布（分镜板）界面。数据和文件都在主进程（canvas.js），这里负责显示和操作。
+// 用到 renderer.js 里的全局：$、T、esc、showToast、submit
+(() => {
+  const api = (m, ...a) => window.api.canvasCall(m, ...a);
+  const cv = {
+    open: false,
+    projects: [],
+    p: null, // 当前项目（主进程推过来的完整数据）
+    sel: [], // 勾选的分镜（顺序 = 合成顺序）
+    active: null, // 右侧正在编辑的分镜
+    zoom: 1,
+    pan: { x: 0, y: 0 },
+    assetFilter: 'all',
+    pick: null, // 素材库挑参考图模式：{ shotId, kind }
+    imageSec: 3,
+  };
+  const IMAGE_ASPECTS = ['16:9', '9:16', '1:1', '4:3', '3:4', '3:2', '2:3'];
+  const VIDEO_ASPECTS = ['16:9', '9:16', '1:1'];
+
+  function fileUrl(p) {
+    if (!p) return '';
+    const u = p.replace(/\\/g, '/');
+    return 'file://' + (u.startsWith('/') ? '' : '/') + encodeURI(u).replace(/#/g, '%23').replace(/\?/g, '%3F');
+  }
+  const fmtN = (n) => Number(n || 0).toLocaleString();
+  const ago = (t) => {
+    const s = Math.round((Date.now() - t) / 1000);
+    if (s < 60) return T('canvasJustNow');
+    if (s < 3600) return T('canvasMinAgo', { n: Math.floor(s / 60) });
+    const d = new Date(t);
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+  async function call(m, ...a) {
+    const r = await api(m, ...a);
+    if (r?.error) {
+      showToast(r.error);
+      return null;
+    }
+    return r.data;
+  }
+
+  // ---------- 骨架 ----------
+  const view = $('canvasView');
+  view.innerHTML = `
+  <div class="cv-top">
+    <div class="cv-title"><b>${esc(T('canvasTitle'))}</b><span>${esc(T('canvasSubtitle'))}</span></div>
+    <select id="cvProj"></select>
+    <button id="cvNew" type="button">${esc(T('canvasNewProject'))}</button>
+    <input id="cvName" spellcheck="false" maxlength="40" />
+    <span id="cvSaved" class="cv-saved"></span>
+    <div class="spacer"></div>
+    <button id="cvHelp" type="button" class="ghost">${esc(T('canvasHelp'))}</button>
+    <div class="cv-menu-wrap"><button id="cvMenuBtn" type="button">${esc(T('canvasProjectOps'))} ▾</button>
+      <div id="cvMenu" class="cv-menu hidden">
+        <button id="cvFolder" type="button">${esc(T('canvasOpenFolder'))}</button>
+        <button id="cvExport" type="button">${esc(T('canvasExport'))}</button>
+        <button id="cvDelete" type="button" class="danger">${esc(T('canvasDeleteProject'))}</button>
+      </div></div>
+    <button id="cvClose" type="button" class="bp-btn" title="${esc(T('canvasClose'))}"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+  </div>
+  <div class="cv-body">
+    <aside id="cvAssets" class="cv-assets hidden">
+      <div class="cva-head"><b>${esc(T('canvasAssets'))}</b><div class="spacer"></div><button id="cvImport" type="button" class="small primary">${esc(T('canvasImport'))}</button></div>
+      <div class="cv-seg" id="cvAssetSeg"><button data-f="all" type="button">${esc(T('canvasAll'))}</button><button data-f="image" type="button">${esc(T('canvasImage'))}</button><button data-f="video" type="button">${esc(T('canvasVideo'))}</button></div>
+      <div id="cvPickTip" class="cva-pick hidden"><span>${esc(T('canvasPickTip'))}</span><button id="cvPickCancel" type="button" class="small">${esc(T('cancel'))}</button></div>
+      <div id="cvAssetList" class="cva-list"></div>
+      <p class="cva-tip">${esc(T('canvasDropTip'))}</p>
+    </aside>
+    <div class="cv-main">
+      <div class="cv-tools">
+        <button id="cvAssetsBtn" type="button">${esc(T('canvasAssets'))}</button>
+        <div class="spacer"></div>
+        <button id="cvZoomOut" type="button" class="small">−</button><span id="cvZoomPct" class="cv-zoom"></span><button id="cvZoomIn" type="button" class="small">+</button>
+        <button id="cvFit" type="button" class="small">${esc(T('canvasFit'))}</button>
+        <button id="cvAddShot" type="button" class="primary">${esc(T('canvasAddShot'))}</button>
+        <button id="cvDelSel" type="button" class="danger"></button>
+      </div>
+      <div id="cvStage" class="cv-stage"><div id="cvBoard" class="cv-board"></div><div id="cvEmpty" class="cv-empty hidden"></div></div>
+      <div class="cv-bar">
+        <span id="cvSelInfo" class="cv-selinfo"></span>
+        <button id="cvSelAll" type="button" class="small">${esc(T('selectAll'))}</button>
+        <button id="cvSelNone" type="button" class="small">${esc(T('canvasSelNone'))}</button>
+        <button id="cvGenImg" type="button" class="small">${esc(T('canvasGenSelImg'))}</button>
+        <button id="cvGenVid" type="button" class="small">${esc(T('canvasGenSelVid'))}</button>
+        <button id="cvCompose" type="button" class="small">${esc(T('canvasCompose'))}</button>
+        <button id="cvPlay" type="button" class="small">${esc(T('canvasPlay'))}</button>
+        <div class="spacer"></div>
+        <span id="cvBilled" class="cv-billed"></span>
+      </div>
+      <div id="cvSeq" class="cv-seq"></div>
+      <div id="cvComposes" class="cv-composes"></div>
+    </div>
+    <aside id="cvPanel" class="cv-panel hidden"></aside>
+  </div>`;
+
+  // ---------- 打开 / 关闭 ----------
+  async function openCanvas(projectId) {
+    cv.open = true;
+    document.body.classList.add('canvas-on');
+    view.classList.remove('hidden');
+    $('canvasBtn').classList.add('on');
+    // 右侧的浏览器 / 终端面板先收起（网页原生视图会盖住画布）
+    if (typeof hideSide === 'function' && sideOpen) hideSide();
+    cv.projects = (await call('list')) || [];
+    let id = projectId || cv.p?.id || localStorage.getItem('canvasProject');
+    if (!cv.projects.some((x) => x.id === id)) id = cv.projects[0]?.id;
+    if (!id) {
+      const p = await call('create', '');
+      if (!p) return;
+      cv.projects = (await call('list')) || [];
+      id = p.id;
+    }
+    await loadProject(id);
+  }
+  function closeCanvas() {
+    cv.open = false;
+    document.body.classList.remove('canvas-on');
+    view.classList.add('hidden');
+    $('canvasBtn').classList.remove('on');
+    stopPlayer();
+  }
+  async function loadProject(id) {
+    const p = await call('open', id);
+    if (!p) return;
+    if (cv.p?.id !== p.id) {
+      cv.sel = [];
+      cv.active = null;
+      cv.pick = null;
+    }
+    cv.p = p;
+    try {
+      localStorage.setItem('canvasProject', id);
+    } catch {}
+    renderAll();
+  }
+  $('canvasBtn').onclick = () => (cv.open ? closeCanvas() : openCanvas());
+  // 点了侧栏的对话 / 新对话：回到聊天
+  document.addEventListener(
+    'click',
+    (e) => {
+      if (cv.open && e.target.closest('#convList .conv, #newBtn, #sideNew')) closeCanvas();
+    },
+    true,
+  );
+  $('cvClose').onclick = closeCanvas;
+  window.api.onCanvasEvent((e) => {
+    if (e.type === 'project') {
+      if (cv.p && e.project.id === cv.p.id) {
+        cv.p = e.project;
+        if (cv.open) renderAll();
+      }
+      const it = cv.projects.find((x) => x.id === e.project.id);
+      if (it) it.name = e.project.name;
+    } else if (e.type === 'open') openCanvas(e.id);
+    else if (e.type === 'ffmpeg-progress') {
+      const bar = document.getElementById('cviBar');
+      const txt = document.getElementById('cviText');
+      if (!bar || !txt) return;
+      if (e.phase === 'download') {
+        bar.style.width = (e.pct ?? 0) + '%';
+        txt.textContent = T('canvasFfmpegDownloading', { p: e.pct ?? '…', mb: ((e.bytes || 0) / 1048576).toFixed(1) });
+      } else if (e.phase === 'extract') {
+        bar.style.width = '100%';
+        txt.textContent = T('canvasFfmpegExtracting');
+      }
+    }
+  });
+
+  // ---------- 顶栏：项目 ----------
+  function renderTop() {
+    $('cvProj').innerHTML = cv.projects.map((x) => `<option value="${esc(x.id)}">${esc(x.id === cv.p.id ? cv.p.name : x.name)}</option>`).join('');
+    $('cvProj').value = cv.p.id;
+    if (document.activeElement !== $('cvName')) $('cvName').value = cv.p.name;
+    $('cvSaved').textContent = T('canvasSavedAt', { t: ago(cv.p.updatedAt) });
+  }
+  $('cvProj').onchange = (e) => loadProject(e.target.value);
+  $('cvNew').onclick = async () => {
+    const p = await call('create', '');
+    if (!p) return;
+    cv.projects = (await call('list')) || [];
+    await loadProject(p.id);
+    $('cvName').focus();
+    $('cvName').select();
+  };
+  {
+    let t = null;
+    $('cvName').oninput = () => {
+      clearTimeout(t);
+      t = setTimeout(() => $('cvName').value.trim() && call('rename', cv.p.id, $('cvName').value.trim()), 500);
+    };
+  }
+  $('cvMenuBtn').onclick = (e) => {
+    e.stopPropagation();
+    $('cvMenu').classList.toggle('hidden');
+  };
+  document.addEventListener('click', () => $('cvMenu').classList.add('hidden'));
+  $('cvFolder').onclick = () => window.api.canvasOpenPath(cv.p.dir);
+  $('cvExport').onclick = async () => {
+    const r = await call('exportAdopted', cv.p.id);
+    if (!r) return;
+    if (!r.n) return showToast(T('canvasExportNone'), 'info');
+    showToast(T('canvasExported', { n: r.n }), 'info');
+    window.api.canvasOpenPath(r.dir);
+  };
+  $('cvDelete').onclick = async () => {
+    if (!confirm(T('canvasDeleteConfirm', { name: cv.p.name }))) return;
+    if ((await call('remove', cv.p.id)) == null) return;
+    cv.p = null;
+    cv.projects = (await call('list')) || [];
+    if (cv.projects.length) loadProject(cv.projects[0].id);
+    else openCanvas();
+  };
+  $('cvHelp').onclick = () => showModal(`<h3>${esc(T('canvasHelpTitle'))}</h3><div class="cv-help">${T('canvasHelpBody')}</div><div class="row"><div class="spacer"></div><button class="primary" data-close type="button">${esc(T('canvasGotIt'))}</button></div>`);
+
+  // ---------- 画布：平移、缩放 ----------
+  function applyTransform() {
+    $('cvBoard').style.transform = `translate(${cv.pan.x}px, ${cv.pan.y}px) scale(${cv.zoom})`;
+    $('cvZoomPct').textContent = Math.round(cv.zoom * 100) + '%';
+  }
+  function zoomTo(z, cx, cy) {
+    const nz = Math.min(2, Math.max(0.3, z));
+    const r = $('cvStage').getBoundingClientRect();
+    const px = (cx ?? r.width / 2) - cv.pan.x;
+    const py = (cy ?? r.height / 2) - cv.pan.y;
+    cv.pan.x -= px * (nz / cv.zoom - 1);
+    cv.pan.y -= py * (nz / cv.zoom - 1);
+    cv.zoom = nz;
+    applyTransform();
+  }
+  $('cvZoomIn').onclick = () => zoomTo(cv.zoom + 0.1);
+  $('cvZoomOut').onclick = () => zoomTo(cv.zoom - 0.1);
+  $('cvFit').onclick = () => {
+    cv.zoom = 1;
+    cv.pan = { x: 0, y: 0 };
+    applyTransform();
+  };
+  $('cvStage').addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault();
+      const r = $('cvStage').getBoundingClientRect();
+      if (e.ctrlKey || e.metaKey) zoomTo(cv.zoom * (e.deltaY < 0 ? 1.08 : 1 / 1.08), e.clientX - r.left, e.clientY - r.top);
+      else {
+        cv.pan.x -= e.deltaX;
+        cv.pan.y -= e.deltaY;
+        applyTransform();
+      }
+    },
+    { passive: false },
+  );
+  // 在空白处按住拖动 = 平移
+  $('cvStage').addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || e.target.closest('.cv-card')) return;
+    const sx = e.clientX - cv.pan.x;
+    const sy = e.clientY - cv.pan.y;
+    $('cvStage').classList.add('panning');
+    const move = (ev) => {
+      cv.pan.x = ev.clientX - sx;
+      cv.pan.y = ev.clientY - sy;
+      applyTransform();
+    };
+    const up = () => {
+      $('cvStage').classList.remove('panning');
+      document.removeEventListener('mousemove', move);
+      document.removeEventListener('mouseup', up);
+    };
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+  });
+
+  // ---------- 分镜卡 ----------
+  const verOf = (s, kind) => s.versions.find((v) => v.id === s.adopted[kind]);
+  const runningOf = (s, kind) => s.versions.find((v) => v.kind === kind && v.status === 'running');
+  const lastFail = (s, kind) => {
+    const v = s.versions.find((x) => x.kind === kind);
+    return v && v.status === 'failed' ? v : null;
+  };
+  function statusText(v) {
+    if (v.phase === 'queued') return T('canvasQueued');
+    if (v.phase === 'submitting') return T('canvasSubmitting');
+    if (v.phase === 'saving') return T('canvasSaving');
+    if (v.kind === 'video') return T('canvasVideoProgress', { p: v.progress || 0 });
+    return T('canvasGenerating');
+  }
+  function slotHtml(s, kind) {
+    const v = verOf(s, kind);
+    const run = runningOf(s, kind);
+    const fail = !run && lastFail(s, kind);
+    let media = `<div class="cvc-ph">${esc(T(kind === 'image' ? 'canvasImgPh' : 'canvasVidPh'))}</div>`;
+    if (v && kind === 'image') media = `<img src="${fileUrl(v.path)}" loading="lazy" draggable="false" />`;
+    if (v && kind === 'video') media = `<video src="${fileUrl(v.path)}" ${v.thumb ? `poster="${fileUrl(v.path.replace(/\.[^.]+$/, '.jpg'))}"` : ''} muted loop playsinline preload="metadata"></video><span class="cvc-play">▶</span>`;
+    const overlay = run ? `<div class="cvc-run"><i class="cv-spin"></i>${esc(statusText(run))}</div>` : fail ? `<div class="cvc-fail" title="${esc(fail.error || '')}">${esc(T('canvasLastFailed'))}</div>` : '';
+    return `<div class="cvc-slot ${kind}"><span class="cvc-tag">${esc(T(kind === 'image' ? 'canvasImage' : 'canvasVideo'))}</span>${media}${overlay}</div>`;
+  }
+  function renderBoard() {
+    const shots = cv.p.shots;
+    cv.sel = cv.sel.filter((id) => shots.some((s) => s.id === id));
+    if (cv.active && !shots.some((s) => s.id === cv.active)) cv.active = null;
+    $('cvBoard').innerHTML =
+      shots
+        .map((s, i) => {
+          const si = cv.sel.indexOf(s.id);
+          const nVer = s.versions.filter((v) => v.status === 'done').length;
+          return `<div class="cv-card${cv.active === s.id ? ' active' : ''}${si >= 0 ? ' sel' : ''}" data-id="${esc(s.id)}" draggable="true">
+            <div class="cvc-head"><span class="cvc-no">${String(i + 1).padStart(2, '0')}</span><b class="cvc-t">${esc(s.title)}</b>
+              <label class="cvc-sel"><span>${si >= 0 ? esc(T('canvasSelN', { n: si + 1 })) : ''}</span><input type="checkbox" ${si >= 0 ? 'checked' : ''} /></label></div>
+            ${slotHtml(s, 'image')}${slotHtml(s, 'video')}
+            <div class="cvc-foot">${esc(T('canvasVersions', { n: nVer }))}${s.mode === 'video' ? ' · ' + esc(T('canvasVideo')) : ''}</div>
+          </div>`;
+        })
+        .join('') + `<button class="cv-card cv-add" id="cvAddCard" type="button"><span>+</span>${esc(T('canvasAddOne'))}</button>`;
+    $('cvAddCard').onclick = () => addShot();
+    for (const el of $('cvBoard').querySelectorAll('.cv-card[data-id]')) {
+      const id = el.dataset.id;
+      el.onclick = (e) => {
+        if (e.target.closest('.cvc-sel')) return;
+        cv.active = id;
+        renderBoard();
+        renderPanel(true);
+      };
+      el.querySelector('.cvc-sel input').onchange = (e) => {
+        if (e.target.checked) cv.sel.push(id);
+        else cv.sel = cv.sel.filter((x) => x !== id);
+        renderBoard();
+        renderBar();
+      };
+      for (const vid of el.querySelectorAll('video')) {
+        vid.onmouseenter = () => vid.play().catch(() => {});
+        vid.onmouseleave = () => vid.pause();
+      }
+      // 拖动排序
+      el.ondragstart = (e) => {
+        e.dataTransfer.setData('text/x-shot', id);
+        e.dataTransfer.effectAllowed = 'move';
+        el.classList.add('dragging');
+      };
+      el.ondragend = () => el.classList.remove('dragging');
+      el.ondragover = (e) => {
+        if (![...e.dataTransfer.types].includes('text/x-shot')) return;
+        e.preventDefault();
+        const r = el.getBoundingClientRect();
+        el.classList.toggle('drop-before', e.clientX < r.left + r.width / 2);
+        el.classList.toggle('drop-after', e.clientX >= r.left + r.width / 2);
+      };
+      el.ondragleave = () => el.classList.remove('drop-before', 'drop-after');
+      el.ondrop = (e) => {
+        const from = e.dataTransfer.getData('text/x-shot');
+        const after = el.classList.contains('drop-after');
+        el.classList.remove('drop-before', 'drop-after');
+        if (!from || from === id) return;
+        e.preventDefault();
+        const ids = cv.p.shots.map((s) => s.id).filter((x) => x !== from);
+        ids.splice(ids.indexOf(id) + (after ? 1 : 0), 0, from);
+        call('reorder', cv.p.id, ids);
+      };
+    }
+    $('cvEmpty').classList.toggle('hidden', shots.length > 0);
+    $('cvEmpty').textContent = T('canvasEmpty');
+    applyTransform();
+  }
+  async function addShot() {
+    const id = await call('addShot', cv.p.id, {}, cv.active || undefined);
+    if (id) {
+      cv.active = id;
+      renderPanel(true);
+    }
+  }
+  $('cvAddShot').onclick = addShot;
+  $('cvDelSel').onclick = async () => {
+    if (!cv.sel.length) return;
+    if (!confirm(T('canvasDelShotsConfirm', { n: cv.sel.length }))) return;
+    if ((await call('deleteShots', cv.p.id, cv.sel)) != null) cv.sel = [];
+  };
+
+  // ---------- 底栏：选择、批量、合成 ----------
+  function renderBar() {
+    const n = cv.sel.length;
+    $('cvSelInfo').textContent = T('canvasSelCount', { n });
+    $('cvDelSel').textContent = T('canvasDelSel', { n });
+    $('cvDelSel').disabled = !n;
+    $('cvGenImg').disabled = !n;
+    $('cvGenVid').disabled = !n;
+    $('cvBilled').textContent = T('canvasBilledTotal', { n: fmtN(cv.p.billedTotal) });
+  }
+  $('cvSelAll').onclick = () => {
+    cv.sel = cv.p.shots.map((s) => s.id);
+    renderBoard();
+    renderBar();
+  };
+  $('cvSelNone').onclick = () => {
+    cv.sel = [];
+    renderBoard();
+    renderBar();
+  };
+  $('cvGenImg').onclick = () => quoteAndGenerate(cv.sel, 'image');
+  $('cvGenVid').onclick = () => quoteAndGenerate(cv.sel, 'video');
+
+  // 分镜顺序预览：每个分镜采用的作品，按顺序排一行
+  function renderSeq() {
+    $('cvSeq').innerHTML =
+      `<div class="cvs-head"><b>${esc(T('canvasSeqTitle'))}</b><span>${esc(T('canvasSeqTip'))}</span></div><div class="cvs-row">` +
+      cv.p.shots
+        .map((s, i) => {
+          const v = verOf(s, 'video') || verOf(s, 'image');
+          const th = v ? (v.kind === 'image' ? v.path : v.thumb ? v.path.replace(/\.[^.]+$/, '.jpg') : '') : '';
+          return `<div class="cvs-item${v ? '' : ' blank'}" data-id="${esc(s.id)}">${th ? `<img src="${fileUrl(th)}" />` : v ? '<span class="cvs-v">▶</span>' : ''}<span class="cvs-no">${String(i + 1).padStart(2, '0')}</span><span class="cvs-t">${esc(s.title)}</span><span class="cvs-k">${v ? esc(T(v.kind === 'video' ? 'canvasVideo' : 'canvasImage')) : esc(T('canvasNotYet'))}</span></div>`;
+        })
+        .join('') +
+      '</div>';
+    for (const el of $('cvSeq').querySelectorAll('.cvs-item')) {
+      el.onclick = () => {
+        cv.active = el.dataset.id;
+        renderBoard();
+        renderPanel(true);
+      };
+    }
+  }
+  function renderComposes() {
+    const list = cv.p.composes || [];
+    $('cvComposes').innerHTML = list.length
+      ? `<div class="cvs-head"><b>${esc(T('canvasComposeRecords'))}</b></div>` +
+        list
+          .slice(0, 8)
+          .map((c) => {
+            const st = c.status === 'running' ? T('canvasComposing', { p: c.progress || 0 }) : c.status === 'done' ? T('canvasComposeDone', { mb: c.mb || '?' }) : c.status === 'cancelled' ? T('canvasCancelled') : T('canvasFailedWith', { e: c.error || '' });
+            return `<div class="cvx-row" data-id="${esc(c.id)}"><span class="cvx-name">${esc(c.file.split(/[\\/]/).pop())}</span><span class="cvx-st ${c.status}">${esc(st)}</span><span class="cvx-time">${esc(ago(c.createdAt))}</span>
+              ${c.status === 'done' ? `<button type="button" class="small" data-a="play">${esc(T('canvasOpen'))}</button><button type="button" class="small" data-a="reveal">${esc(T('canvasReveal'))}</button>` : ''}
+              ${c.status === 'running' ? `<button type="button" class="small" data-a="cancel">${esc(T('cancel'))}</button>` : `<button type="button" class="small danger" data-a="del">${esc(T('delete'))}</button>`}</div>`;
+          })
+          .join('')
+      : '';
+    for (const row of $('cvComposes').querySelectorAll('.cvx-row')) {
+      const c = list.find((x) => x.id === row.dataset.id);
+      for (const b of row.querySelectorAll('button')) {
+        b.onclick = () => {
+          const a = b.dataset.a;
+          if (a === 'play') window.api.canvasOpenPath(c.path);
+          else if (a === 'reveal') window.api.canvasReveal(c.path);
+          else if (a === 'cancel') call('cancelCompose', cv.p.id, c.id);
+          else if (a === 'del' && confirm(T('canvasDelComposeConfirm'))) call('deleteCompose', cv.p.id, c.id);
+        };
+      }
+    }
+  }
+
+  // ---------- 右侧：分镜设置 ----------
+  const shotById = (id) => cv.p.shots.find((s) => s.id === id);
+  let saveTimer = null;
+  let pending = {};
+  function queueSave(shotId, patch) {
+    // 同一个分镜的修改合并起来，停手半秒再存
+    pending[shotId] = deepMerge(pending[shotId] || {}, patch);
+    $('cvSaved').textContent = T('canvasSaving2');
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushSave, 500);
+  }
+  function flushSave() {
+    const all = pending;
+    pending = {};
+    for (const [id, patch] of Object.entries(all)) call('updateShot', cv.p.id, id, patch);
+  }
+  function deepMerge(a, b) {
+    const o = { ...a };
+    for (const [k, v] of Object.entries(b)) o[k] = v && typeof v === 'object' && !Array.isArray(v) ? deepMerge(a[k] || {}, v) : v;
+    return o;
+  }
+  /** 本地先改（界面马上反映），再排队存盘 */
+  function edit(s, patch) {
+    for (const [k, v] of Object.entries(patch)) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) Object.assign(s[k], v);
+      else s[k] = v;
+    }
+    queueSave(s.id, patch);
+  }
+  function refThumb(r) {
+    if (r.type === 'asset') {
+      const a = cv.p.assets.find((x) => x.id === r.id);
+      return a ? { url: fileUrl(a.path), name: a.name } : null;
+    }
+    const s = shotById(r.id);
+    const v = s && verOf(s, 'image');
+    return s ? { url: v ? fileUrl(v.path) : '', name: T('canvasRefShot', { t: s.title }) } : null;
+  }
+  function costOf(s, kind) {
+    const pr = cv.p.prices || {};
+    const m = kind === 'image' ? pr.image : pr.video;
+    if (kind === 'image') return m ? Math.ceil(m * (s.image.quality === 'hd' ? pr.hdFactor || 1.5 : 1)) : null;
+    return m ? Number(m[s.video.resolution] || 0) * s.video.duration : null;
+  }
+  function renderPanel(force) {
+    const s = cv.active && shotById(cv.active);
+    $('cvPanel').classList.toggle('hidden', !s);
+    if (!s) return;
+    // 正在输入的框：保留内容和光标位置（项目数据更新时整个面板会重画）
+    const ae = document.activeElement;
+    const keep = ae && $('cvPanel').contains(ae) && ae.id ? { id: ae.id, v: ae.value, a: ae.selectionStart, b: ae.selectionEnd } : null;
+    if (!force && keep && (keep.id === 'cvpPrompt' || keep.id === 'cvpTitle')) {
+      renderPanelLive(s);
+      return;
+    }
+    const kind = s.mode;
+    const st = s[kind];
+    const aspects = kind === 'image' ? IMAGE_ASPECTS : VIDEO_ASPECTS;
+    const otherShots = cv.p.shots.filter((x) => x.id !== s.id && verOf(x, 'image'));
+    $('cvPanel').innerHTML = `
+      <div class="cvp-head"><b>${esc(T('canvasShotSettings'))}</b><div class="spacer"></div><button id="cvpClose" type="button" class="bp-btn"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+      <label class="cvp-f"><span>${esc(T('canvasShotTitle'))}</span><input id="cvpTitle" maxlength="40" value="${esc(s.title)}" /></label>
+      <div class="cv-seg cvp-mode"><button type="button" data-m="image" class="${kind === 'image' ? 'on' : ''}">${esc(T('canvasImage'))}</button><button type="button" data-m="video" class="${kind === 'video' ? 'on' : ''}">${esc(T('canvasVideo'))}</button></div>
+      <label class="cvp-f"><span>${esc(T(kind === 'image' ? 'canvasImgPrompt' : 'canvasVidPrompt'))}</span><textarea id="cvpPrompt" rows="6" placeholder="${esc(T(kind === 'image' ? 'canvasImgPromptPh' : 'canvasVidPromptPh'))}">${esc(st.prompt)}</textarea></label>
+      <div class="cvp-grid">
+        <label class="cvp-f"><span>${esc(T('canvasAspect'))}</span><select id="cvpAspect">${aspects.map((a) => `<option ${a === st.aspect ? 'selected' : ''}>${a}</option>`).join('')}</select></label>
+        ${
+          kind === 'image'
+            ? `<label class="cvp-f"><span>${esc(T('canvasQuality'))}</span><select id="cvpQuality"><option value="standard" ${st.quality !== 'hd' ? 'selected' : ''}>${esc(T('canvasStd'))}</option><option value="hd" ${st.quality === 'hd' ? 'selected' : ''}>${esc(T('canvasHd'))}</option></select></label>`
+            : `<label class="cvp-f"><span>${esc(T('canvasRes'))}</span><select id="cvpRes">${['480p', '720p', '1080p'].map((r) => `<option ${r === st.resolution ? 'selected' : ''}>${r}</option>`).join('')}</select></label>
+               <label class="cvp-f"><span>${esc(T('canvasDuration'))}</span><select id="cvpDur">${Array.from({ length: 15 }, (_, i) => i + 1).map((d) => `<option value="${d}" ${d === st.duration ? 'selected' : ''}>${d}s</option>`).join('')}</select></label>`
+        }
+      </div>
+      <div class="cvp-refs-head"><span>${esc(T('canvasRefs'))}</span><span class="cvp-hint">${esc(T(kind === 'image' ? 'canvasRefsImgHint' : 'canvasRefsVidHint'))}</span></div>
+      <div class="cvp-refs" id="cvpRefs"></div>
+      <div class="cvp-refadd">
+        <button id="cvpRefAsset" type="button" class="small">${esc(T('canvasFromAssets'))}</button>
+        ${otherShots.length ? `<select id="cvpRefShot"><option value="">${esc(T('canvasFromShot'))}</option>${otherShots.map((x) => `<option value="${esc(x.id)}">${esc(x.title)}</option>`).join('')}</select>` : ''}
+      </div>
+      <div class="cvp-cost" id="cvpCost"></div>
+      <button id="cvpGen" type="button" class="primary cvp-gen"></button>
+      <div class="cvp-vers-head"><b>${esc(T('canvasVersionsTitle'))}</b><span id="cvpVerCount"></span></div>
+      <div class="cvp-vers" id="cvpVers"></div>`;
+    $('cvpClose').onclick = () => {
+      cv.active = null;
+      renderBoard();
+      renderPanel(true);
+    };
+    $('cvpTitle').oninput = (e) => edit(s, { title: e.target.value });
+    for (const b of $('cvPanel').querySelectorAll('.cvp-mode button')) {
+      b.onclick = () => {
+        edit(s, { mode: b.dataset.m });
+        renderPanel(true);
+        renderBoard();
+      };
+    }
+    $('cvpPrompt').oninput = (e) => edit(s, { [kind]: { prompt: e.target.value } });
+    $('cvpAspect').onchange = (e) => edit(s, { [kind]: { aspect: e.target.value } }) || renderPanelLive(s);
+    if (kind === 'image') $('cvpQuality').onchange = (e) => edit(s, { image: { quality: e.target.value } }) || renderPanelLive(s);
+    else {
+      $('cvpRes').onchange = (e) => edit(s, { video: { resolution: e.target.value } }) || renderPanelLive(s);
+      $('cvpDur').onchange = (e) => edit(s, { video: { duration: Number(e.target.value) } }) || renderPanelLive(s);
+    }
+    $('cvpRefAsset').onclick = () => startPick(s.id, kind);
+    if ($('cvpRefShot'))
+      $('cvpRefShot').onchange = (e) => {
+        if (!e.target.value) return;
+        addRef(s, kind, { type: 'shot', id: e.target.value });
+        e.target.value = '';
+      };
+    $('cvpGen').onclick = () => quoteAndGenerate([s.id], kind);
+    renderPanelLive(s);
+    if (keep) {
+      const el = $(keep.id);
+      if (el) {
+        el.focus();
+        if (typeof el.setSelectionRange === 'function' && keep.a != null) el.setSelectionRange(keep.a, keep.b);
+      }
+    }
+  }
+  // 面板里会随数据变化的部分：参考素材、价格、版本记录（不碰输入框）
+  function renderPanelLive(s) {
+    const kind = s.mode;
+    const st = s[kind];
+    const max = kind === 'image' ? 4 : 7;
+    $('cvpRefs').innerHTML =
+      st.refs
+        .map((r, i) => {
+          const t = refThumb(r);
+          return t ? `<div class="cvp-ref" data-i="${i}" title="${esc(t.name)}">${t.url ? `<img src="${t.url}" />` : `<span>${esc(t.name)}</span>`}<button type="button" class="cvp-ref-x">×</button></div>` : '';
+        })
+        .join('') || `<p class="cvp-none">${esc(T('canvasNoRefs'))}</p>`;
+    for (const el of $('cvpRefs').querySelectorAll('.cvp-ref')) {
+      el.querySelector('.cvp-ref-x').onclick = () => {
+        const refs = st.refs.filter((_, i) => i !== Number(el.dataset.i));
+        edit(s, { [kind]: { refs } });
+        renderPanelLive(s);
+      };
+    }
+    $('cvpRefAsset').disabled = st.refs.length >= max;
+    const c = costOf(s, kind);
+    $('cvpCost').textContent = c != null ? T('canvasEstimate', { n: fmtN(c) }) : kind === 'video' ? T('canvasVideoNeedsPlan') : '';
+    const run = runningOf(s, kind);
+    $('cvpGen').textContent = run ? statusText(run) : T(kind === 'image' ? 'canvasQuoteGenImg' : 'canvasQuoteGenVid');
+    $('cvpGen').disabled = !!run;
+    const vers = s.versions.filter((v) => v.kind === kind);
+    $('cvpVerCount').textContent = vers.length ? `(${vers.length})` : '';
+    $('cvpVers').innerHTML =
+      vers
+        .map((v) => {
+          const adopted = s.adopted[kind] === v.id;
+          const thumb = v.status === 'done' ? (kind === 'image' ? `<img src="${fileUrl(v.path)}" />` : v.thumb ? `<img src="${fileUrl(v.path.replace(/\.[^.]+$/, '.jpg'))}" />` : `<video src="${fileUrl(v.path)}" muted preload="metadata"></video>`) : `<span class="cvv-ph">${v.status === 'running' ? '<i class="cv-spin"></i>' : '!'}</span>`;
+          const state = v.status === 'running' ? statusText(v) : v.status === 'failed' ? T('canvasFailedWith', { e: v.error || '' }) : v.source === 'asset' ? T('canvasFromAsset') : T('canvasDoneBilled', { n: fmtN(v.billed) });
+          const params = v.params ? (kind === 'image' ? `${v.params.aspect} · ${v.params.quality === 'hd' ? T('canvasHd') : T('canvasStd')}` : `${v.params.resolution} · ${v.params.duration}s · ${v.params.aspect}`) : '';
+          return `<div class="cvv${adopted ? ' adopted' : ''} ${v.status}" data-id="${esc(v.id)}">
+            <div class="cvv-th">${thumb}</div>
+            <div class="cvv-info"><div class="cvv-st">${adopted ? `<b class="cvv-badge">${esc(T('canvasAdopted'))}</b>` : ''}${esc(state)}</div>
+              <div class="cvv-meta">${esc(ago(v.createdAt))}${params ? ' · ' + esc(params) : ''}</div>
+              <div class="cvv-prompt" title="${esc(v.prompt || '')}">${esc(v.prompt || '')}</div>
+              <div class="cvv-acts">
+                ${v.status === 'done' && !adopted ? `<button type="button" class="small primary" data-a="adopt">${esc(T('canvasAdopt'))}</button>` : ''}
+                ${v.status === 'done' ? `<button type="button" class="small" data-a="open">${esc(T('canvasOpen'))}</button><button type="button" class="small" data-a="reveal">${esc(T('canvasReveal'))}</button>` : ''}
+                ${v.status === 'failed' && v.canRetrySave ? `<button type="button" class="small primary" data-a="retry">${esc(T('canvasRetrySave'))}</button>` : ''}
+                ${v.status === 'done' && kind === 'image' ? `<button type="button" class="small" data-a="toVideo">${esc(T('canvasUseForVideo'))}</button>` : ''}
+                ${v.status !== 'running' ? `<button type="button" class="small danger" data-a="del">${esc(T('delete'))}</button>` : ''}
+              </div></div></div>`;
+        })
+        .join('') || `<p class="cvp-none">${esc(T('canvasNoVersions'))}</p>`;
+    for (const row of $('cvpVers').querySelectorAll('.cvv')) {
+      const v = vers.find((x) => x.id === row.dataset.id);
+      for (const b of row.querySelectorAll('button')) {
+        b.onclick = () => {
+          const a = b.dataset.a;
+          if (a === 'adopt') call('adopt', cv.p.id, s.id, v.id);
+          else if (a === 'open') window.api.canvasOpenPath(v.path);
+          else if (a === 'reveal') window.api.canvasReveal(v.path);
+          else if (a === 'retry') call('retrySave', cv.p.id, s.id, v.id);
+          else if (a === 'del' && confirm(T('canvasDelVersionConfirm'))) call('deleteVersion', cv.p.id, s.id, v.id);
+          else if (a === 'toVideo') {
+            // 用这张图做视频的参考图（首帧），切到视频
+            if (s.adopted.image !== v.id) call('adopt', cv.p.id, s.id, v.id);
+            const refs = [{ type: 'shot', id: s.id }, ...s.video.refs.filter((r) => !(r.type === 'shot' && r.id === s.id))].slice(0, 7);
+            edit(s, { mode: 'video', video: { refs, ...(s.video.prompt ? {} : { prompt: s.image.prompt }) } });
+            renderPanel(true);
+            renderBoard();
+          }
+        };
+      }
+    }
+  }
+  function addRef(s, kind, ref) {
+    const max = kind === 'image' ? 4 : 7;
+    const refs = s[kind].refs.filter((r) => !(r.type === ref.type && r.id === ref.id));
+    if (refs.length >= max) return showToast(T('canvasRefsMax', { n: max }), 'info');
+    refs.push(ref);
+    edit(s, { [kind]: { refs } });
+    renderPanelLive(s);
+  }
+
+  // ---------- 素材库 ----------
+  function renderAssets() {
+    const list = cv.p.assets.filter((a) => cv.assetFilter === 'all' || a.kind === cv.assetFilter).slice().reverse();
+    for (const b of $('cvAssetSeg').querySelectorAll('button')) b.classList.toggle('on', b.dataset.f === cv.assetFilter);
+    $('cvPickTip').classList.toggle('hidden', !cv.pick);
+    $('cvAssets').classList.toggle('picking', !!cv.pick);
+    const s = cv.active && shotById(cv.active);
+    $('cvAssetList').innerHTML =
+      list
+        .map(
+          (a) => `<div class="cva-item" data-id="${esc(a.id)}">
+          <div class="cva-th">${a.kind === 'image' ? `<img src="${fileUrl(a.path)}" loading="lazy" />` : `<video src="${fileUrl(a.path)}" muted preload="metadata"></video><span class="cvc-play">▶</span>`}</div>
+          <div class="cva-name" title="${esc(a.name)}">${esc(a.name)}</div>
+          <div class="cva-acts">
+            ${a.kind === 'image' && s ? `<button type="button" class="small" data-a="ref">${esc(T('canvasAsRef'))}</button>` : ''}
+            ${s ? `<button type="button" class="small" data-a="ver">${esc(T('canvasAsWork'))}</button>` : ''}
+            <button type="button" class="small" data-a="reveal">${esc(T('canvasReveal'))}</button>
+            <button type="button" class="small danger" data-a="del">${esc(T('delete'))}</button>
+          </div></div>`,
+        )
+        .join('') || `<p class="cvp-none">${esc(T('canvasNoAssets'))}</p>`;
+    for (const el of $('cvAssetList').querySelectorAll('.cva-item')) {
+      const a = cv.p.assets.find((x) => x.id === el.dataset.id);
+      el.onclick = (e) => {
+        if (!cv.pick || e.target.closest('button')) return;
+        if (a.kind !== 'image') return showToast(T('canvasRefImageOnly'), 'info');
+        const sh = shotById(cv.pick.shotId);
+        if (sh) addRef(sh, cv.pick.kind, { type: 'asset', id: a.id });
+        stopPick();
+      };
+      for (const b of el.querySelectorAll('button')) {
+        b.onclick = async () => {
+          const act = b.dataset.a;
+          const sh = cv.active && shotById(cv.active);
+          if (act === 'ref' && sh) addRef(sh, sh.mode, { type: 'asset', id: a.id });
+          else if (act === 'ver' && sh) {
+            if (await call('assetAsVersion', cv.p.id, sh.id, a.id)) showToast(T('canvasAssetAdded', { t: sh.title }), 'info');
+          } else if (act === 'reveal') window.api.canvasReveal(a.path);
+          else if (act === 'del' && confirm(T('canvasDelAssetConfirm'))) call('deleteAsset', cv.p.id, a.id);
+        };
+      }
+    }
+  }
+  function startPick(shotId, kind) {
+    cv.pick = { shotId, kind };
+    cv.assetFilter = 'image';
+    $('cvAssets').classList.remove('hidden');
+    renderAssets();
+  }
+  function stopPick() {
+    cv.pick = null;
+    renderAssets();
+  }
+  $('cvPickCancel').onclick = stopPick;
+  $('cvAssetsBtn').onclick = () => {
+    $('cvAssets').classList.toggle('hidden');
+    $('cvAssetsBtn').classList.toggle('on', !$('cvAssets').classList.contains('hidden'));
+    if (cv.pick) stopPick();
+  };
+  for (const b of $('cvAssetSeg').querySelectorAll('button')) {
+    b.onclick = () => {
+      cv.assetFilter = b.dataset.f;
+      renderAssets();
+    };
+  }
+  $('cvImport').onclick = async () => {
+    const r = await window.api.canvasPickAssets(cv.p.id);
+    if (r?.error) showToast(r.error);
+    else if (r?.data?.length) showToast(T('canvasImported', { n: r.data.length }), 'info');
+  };
+  // 把文件拖进画布任意位置：导入素材库
+  view.addEventListener('dragover', (e) => {
+    if ([...e.dataTransfer.types].includes('Files')) e.preventDefault();
+  });
+  view.addEventListener('drop', async (e) => {
+    if (![...e.dataTransfer.types].includes('Files')) return;
+    e.preventDefault();
+    const paths = [...e.dataTransfer.files].map((f) => window.api.filePath(f)).filter(Boolean);
+    if (!paths.length) return;
+    const ids = await call('importAssets', cv.p.id, paths);
+    if (ids?.length) {
+      showToast(T('canvasImported', { n: ids.length }), 'info');
+      $('cvAssets').classList.remove('hidden');
+    } else if (ids) showToast(T('canvasImportNone'), 'info');
+  });
+
+  // ---------- 报价和生成 ----------
+  async function quoteAndGenerate(shotIds, kind) {
+    flushSave();
+    clearTimeout(saveTimer);
+    await new Promise((r) => setTimeout(r, 150)); // 等刚才的修改存好，报价按最新的描述算
+    const q = await call('quote', cv.p.id, shotIds, kind);
+    if (!q) return;
+    if (q.error) return showToast(q.error);
+    const kindName = T(kind === 'image' ? 'canvasImage' : 'canvasVideo');
+    const rows = q.items.map((x) => `<tr><td>${esc(x.title)}</td><td>${esc(x.detail)}${x.refs ? ' · ' + esc(T('canvasRefsN', { n: x.refs })) : ''}</td><td class="num">${fmtN(x.credits)}</td></tr>`).join('');
+    const skipped = q.skipped.length ? `<p class="cvq-skip">${esc(T('canvasSkipped'))}${q.skipped.map((x) => `${esc(x.title)}（${esc(x.reason)}）`).join('、')}</p>` : '';
+    const short = q.remaining != null && q.remaining < q.total;
+    const body = q.items.length
+      ? `<table class="cvq"><thead><tr><th>${esc(T('canvasShot'))}</th><th>${esc(T('canvasParams'))}</th><th class="num">${esc(T('canvasCredits'))}</th></tr></thead><tbody>${rows}</tbody>
+         <tfoot><tr><td colspan="2">${esc(T('canvasTotal'))}</td><td class="num"><b>${fmtN(q.total)}</b></td></tr></tfoot></table>
+         ${q.remaining != null ? `<p class="cvq-rem${short ? ' short' : ''}">${esc(T('canvasRemaining', { n: fmtN(q.remaining) }))}${short ? ' · ' + esc(T('canvasNotEnough')) : ''}</p>` : ''}${skipped}
+         <p class="cvq-note">${esc(T(kind === 'video' ? 'canvasQuoteNoteVid' : 'canvasQuoteNoteImg'))}</p>`
+      : `<p>${esc(T('canvasNothingToGen'))}</p>${skipped}`;
+    const ok = await showModal(
+      `<h3>${esc(T('canvasQuoteTitle', { kind: kindName, n: q.items.length }))}</h3>${body}<div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button>${q.items.length && !short ? `<button type="button" class="primary" data-ok>${esc(T('canvasConfirmGenBtn'))}</button>` : ''}</div>`,
+    );
+    if (!ok) return;
+    const n = await call('generate', cv.p.id, q.items.map((x) => x.id), kind);
+    if (n) showToast(T('canvasGenStarted', { n, kind: kindName }), 'info');
+  }
+
+  // ---------- 合成视频 ----------
+  $('cvCompose').onclick = async () => {
+    const ids = cv.sel.length ? cv.sel.slice() : cv.p.shots.map((s) => s.id);
+    const plan = await call('composePlan', cv.p.id, ids);
+    if (!plan) return;
+    if (!plan.ffmpeg) {
+      // 没有 ffmpeg：一键装到 Shuttle 自己的数据目录（不改系统、不要密码），装好接着合成
+      const installed = await showModal(
+        `<h3>${esc(T('canvasNeedFfmpeg'))}</h3><p>${esc(T('canvasNeedFfmpegBody'))}</p><div class="cvi-prog hidden" id="cviProg"><div class="cvi-bar"><i id="cviBar"></i></div><span id="cviText"></span></div>
+        <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="primary" id="cviGo">${esc(T('canvasInstallFfmpeg'))}</button></div>`,
+        (box, done) => {
+          box.querySelector('#cviGo').onclick = async () => {
+            const go = box.querySelector('#cviGo');
+            go.disabled = true;
+            box.querySelector('#cviProg').classList.remove('hidden');
+            box.querySelector('#cviText').textContent = T('canvasFfmpegResolving');
+            const r = await window.api.canvasInstallFfmpeg();
+            if (r?.error) {
+              box.querySelector('#cviText').textContent = T('canvasFfmpegFailed', { e: r.error });
+              go.disabled = false;
+              go.textContent = T('canvasRetry');
+              return;
+            }
+            done(true);
+          };
+        },
+      );
+      if (!installed) return;
+      showToast(T('canvasFfmpegDone'), 'info');
+      return $('cvCompose').click();
+    }
+    if (!plan.items.length) return showToast(T('canvasComposeEmpty'), 'info');
+    let order = plan.items.slice();
+    const render = () =>
+      order
+        .map(
+          (it, i) => `<div class="cvm-it" data-i="${i}">${it.kind === 'image' ? `<img src="${fileUrl(it.path)}" />` : it.thumb ? `<img src="${fileUrl(it.thumb)}" />` : '<span class="cvs-v">▶</span>'}
+          <span class="cvm-no">${i + 1}</span><span class="cvm-t">${esc(it.title)}</span><span class="cvm-k">${esc(T(it.kind === 'video' ? 'canvasVideo' : 'canvasImage'))}</span>
+          <button type="button" class="small" data-mv="-1" ${i === 0 ? 'disabled' : ''}>↑</button><button type="button" class="small" data-mv="1" ${i === order.length - 1 ? 'disabled' : ''}>↓</button><button type="button" class="small" data-rm>×</button></div>`,
+        )
+        .join('');
+    const ok = await showModal(
+      `<h3>${esc(T('canvasComposeTitle'))}</h3>
+      <p class="cvq-note">${esc(T('canvasComposeTip'))}</p>
+      <div class="cvm-list" id="cvmList">${render()}</div>
+      ${plan.skipped.length ? `<p class="cvq-skip">${esc(T('canvasComposeSkipped'))}${plan.skipped.map((x) => esc(x.title)).join('、')}</p>` : ''}
+      <div class="cvp-grid"><label class="cvp-f"><span>${esc(T('canvasAspect'))}</span><select id="cvmAspect"><option value="16:9">${esc(T('canvasLandscape'))}</option><option value="9:16">${esc(T('canvasPortrait'))}</option><option value="1:1">${esc(T('canvasSquare'))}</option></select></label>
+      <label class="cvp-f"><span>${esc(T('canvasImageSec'))}</span><input id="cvmSec" type="number" min="1" max="60" value="${cv.imageSec}" /></label></div>
+      <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="primary" data-ok>${esc(T('canvasStartCompose'))}</button></div>`,
+      (box) => {
+        const first = shotById(order[0].id);
+        if (first) box.querySelector('#cvmAspect').value = first.video.aspect || '16:9';
+        box.querySelector('#cvmList').onclick = (e) => {
+          const b = e.target.closest('button');
+          if (!b) return;
+          const i = Number(b.closest('.cvm-it').dataset.i);
+          if (b.dataset.rm != null) order.splice(i, 1);
+          else {
+            const j = i + Number(b.dataset.mv);
+            [order[i], order[j]] = [order[j], order[i]];
+          }
+          box.querySelector('#cvmList').innerHTML = render();
+        };
+        return () => ({ aspect: box.querySelector('#cvmAspect').value, sec: Number(box.querySelector('#cvmSec').value) || 3 });
+      },
+    );
+    if (!ok || !order.length) return;
+    cv.imageSec = ok.sec;
+    const r = await call('compose', cv.p.id, { shotIds: order.map((x) => x.id), aspect: ok.aspect, imageSec: ok.sec });
+    if (r?.error) showToast(r.error === 'no_ffmpeg' ? T('canvasNeedFfmpeg') : r.error);
+    else if (r) showToast(T('canvasComposeStarted'), 'info');
+  };
+
+  // ---------- 播放已采用作品 ----------
+  let player = null;
+  function stopPlayer() {
+    if (!player) return;
+    clearTimeout(player.timer);
+    player.el.remove();
+    player = null;
+  }
+  $('cvPlay').onclick = () => {
+    const items = cv.p.shots.map((s) => ({ s, v: verOf(s, 'video') || verOf(s, 'image') })).filter((x) => x.v);
+    if (!items.length) return showToast(T('canvasPlayNone'), 'info');
+    stopPlayer();
+    const el = document.createElement('div');
+    el.className = 'cv-player';
+    el.innerHTML = `<div class="cvpl-box"><div class="cvpl-stage" id="cvplStage"></div><div class="cvpl-bar"><span id="cvplTitle"></span><div class="spacer"></div>
+      <button type="button" class="small" id="cvplPrev">${esc(T('canvasPrev'))}</button><button type="button" class="small" id="cvplNext">${esc(T('canvasNext'))}</button>
+      <button type="button" class="small" id="cvplAgain">${esc(T('canvasReplay'))}</button><button type="button" class="small" id="cvplClose">${esc(T('canvasClosePreview'))}</button></div></div>`;
+    document.body.append(el);
+    player = { el, i: 0, timer: null };
+    const show = (i) => {
+      clearTimeout(player.timer);
+      if (i >= items.length) {
+        $('cvplTitle').textContent = T('canvasPlayEnd');
+        return;
+      }
+      player.i = Math.max(0, i);
+      const { s, v } = items[player.i];
+      $('cvplTitle').textContent = `${player.i + 1}/${items.length} · ${s.title}`;
+      if (v.kind === 'video') {
+        $('cvplStage').innerHTML = `<video src="${fileUrl(v.path)}" autoplay playsinline controls></video>`;
+        $('cvplStage').querySelector('video').onended = () => show(player.i + 1);
+      } else {
+        $('cvplStage').innerHTML = `<img src="${fileUrl(v.path)}" />`;
+        player.timer = setTimeout(() => show(player.i + 1), cv.imageSec * 1000);
+      }
+    };
+    $('cvplPrev').onclick = () => show(player.i - 1);
+    $('cvplNext').onclick = () => show(player.i + 1);
+    $('cvplAgain').onclick = () => show(0);
+    $('cvplClose').onclick = stopPlayer;
+    show(0);
+  };
+
+  // ---------- 弹窗：返回 true / 自定义值 / null ----------
+  function showModal(html, setup) {
+    return new Promise((resolve) => {
+      const m = $('cvModal');
+      const box = $('cvModalBox');
+      box.innerHTML = html;
+      m.classList.remove('hidden');
+      let getter = null;
+      const done = (v) => {
+        m.classList.add('hidden');
+        box.innerHTML = '';
+        resolve(v);
+      };
+      getter = setup ? setup(box, done) : null;
+      if (typeof getter !== 'function') getter = null;
+      for (const b of box.querySelectorAll('[data-close]')) b.onclick = () => done(null);
+      for (const b of box.querySelectorAll('[data-ok]')) b.onclick = () => done(getter ? getter() : true);
+      m.onclick = (e) => e.target === m && done(null);
+    });
+  }
+
+  function renderAll() {
+    if (!cv.p) return;
+    renderTop();
+    renderBoard();
+    renderBar();
+    renderSeq();
+    renderComposes();
+    renderAssets();
+    renderPanel(false);
+  }
+  // 刷新「已保存 x 分钟前」
+  setInterval(() => cv.open && cv.p && ($('cvSaved').textContent = T('canvasSavedAt', { t: ago(cv.p.updatedAt) })), 30000);
+
+  window.canvasUI = { open: openCanvas, close: closeCanvas, state: cv };
+})();

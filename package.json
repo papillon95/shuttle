@@ -1,7 +1,7 @@
 {
   "name": "shuttle",
   "productName": "Shuttle",
-  "version": "0.3.84",
+  "version": "0.4.0",
   "description": "Shuttle（梭子）桌面 AI 助手（Electron）：登录后使用平台大模型操作本地文件和代码，服务端为 mamahug 若依后端的 aidesk 产品线",
   "main": "boot.js",
   "scripts": {
@@ -21,9 +21,9 @@
     "files": [
       "boot.js",
       "src/**/*",
-      "fonts/**/*",
       "package.json"
     ],
+    "npmRebuild": false,
     "mac": {
       "category": "public.app-category.developer-tools",
       "extendInfo": {
@@ -54,7 +54,10 @@
       ],
       "signtoolOptions": {
         "sign": "./scripts/win-sign.js"
-      }
+      },
+      "files": [
+        "fonts/**/*"
+      ]
     },
     "nsis": {
       "oneClick": false,
@@ -69,7 +72,8 @@
     "cos-nodejs-sdk-v5": "^3.0.0",
     "electron": "^33.2.0",
     "electron-builder": "^25.1.8",
-    "mysql2": "^3.11.0"
+    "mysql2": "^3.11.0",
+    "node-pty": "1.1.0"
   },
   "author": "richbrian.site"
 }

@@ -8,6 +8,15 @@ const path = require('path');
 exports.default = async function (context) {
   if (context.electronPlatformName !== 'darwin') return;
   const app = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`);
+  // 终端用的 node-pty 靠 spawn-helper 启动 shell，必须有可执行权限（npm 解压后有时没有）
+  const fs = require('fs');
+  const ptyDir = path.join(app, 'Contents', 'Resources', 'app.asar.unpacked', 'node_modules', 'node-pty', 'prebuilds');
+  if (fs.existsSync(ptyDir)) {
+    for (const d of fs.readdirSync(ptyDir)) {
+      const helper = path.join(ptyDir, d, 'spawn-helper');
+      if (fs.existsSync(helper)) fs.chmodSync(helper, 0o755);
+    }
+  }
   execFileSync('codesign', ['--force', '--deep', '--sign', '-', app], { stdio: 'inherit' });
   execFileSync('codesign', ['--verify', '--deep', '--strict', app], { stdio: 'inherit' });
   console.log('  • ad-hoc signed', app);
