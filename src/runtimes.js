@@ -1,4 +1,4 @@
-// 运行环境一键安装：MCP 服务需要的 Node.js、uv，画布合成视频需要的 ffmpeg，终端面板需要的 node-pty
+// 运行环境一键安装：MCP 服务需要的 Node.js、uv，画布合成视频需要的 ffmpeg，终端面板需要的 node-pty，搜索用的 ripgrep
 //
 // 装在 Shuttle 自己的数据目录（userData/runtimes/），不需要管理员密码，也不改动用户电脑上已有的环境；
 // 启动 MCP 服务时把这里的 bin 目录加进 PATH。
@@ -22,6 +22,24 @@ const nodeDir = () => path.join(baseDir, 'node');
 const uvDir = () => path.join(baseDir, 'uv');
 const ffmpegDir = () => path.join(baseDir, 'ffmpeg');
 const ptyDir = () => path.join(baseDir, 'node-pty');
+const rgDir = () => path.join(baseDir, 'ripgrep');
+// 搜索组件 ripgrep：大项目里搜索快几十倍。官方发布的程序（github.com/BurntSushi/ripgrep，已核对官方 SHA-256）
+// 单独打成小包放在 COS（约 2MB），第一次搜索时在后台自动装好，不弹窗；校验值写死在这里
+const RG = {
+  version: '14.1.1',
+  base: 'https://mamahug-1256157831.cos.ap-guangzhou.myqcloud.com/shuttle/runtimes/',
+  sha256: {
+    'darwin-arm64': '150adcfe87f097c074bc5ec1b99d1ec8bd76bd485b27a1c83312d210dfaf5d2a',
+    'darwin-x64': '0b39005b7befa11506ea9d78c1ab7dab16d68830b64635eee373c1332d366c34',
+    'win32-x64': '86f904a27db00cd37931ddff9a0a23a2e47c1b0354223bb05e2b7f3e1f20d69e',
+  },
+};
+/** 已装好的 rg 程序路径，没装返回 null */
+function rgPath() {
+  const f = path.join(rgDir(), isWin ? 'rg.exe' : 'rg');
+  return fs.existsSync(f) ? f : null;
+}
+const rgInstallable = () => !!RG.sha256[`${process.platform}-${process.arch}`];
 // 终端组件 node-pty：不放进安装包，第一次打开终端时下载。我们自己从 npm 的 node-pty 包里
 // 只挑出本平台的预编译文件（不含调试符号）打成小包放在 COS，校验值写死在这里
 const PTY = {
@@ -56,7 +74,7 @@ function binDirs() {
   return out;
 }
 /** 能自动安装的运行环境（python 系统级安装、docker 需要用户自己装） */
-const canInstall = (rt) => rt === 'node' || rt === 'uv' || rt === 'ffmpeg' || (rt === 'node-pty' && nodePtyInstallable());
+const canInstall = (rt) => rt === 'node' || rt === 'uv' || rt === 'ffmpeg' || (rt === 'node-pty' && nodePtyInstallable()) || (rt === 'ripgrep' && rgInstallable());
 
 // ---------- 下载工具 ----------
 const sha256File = (file) =>
@@ -299,16 +317,43 @@ async function installNodePty(onProgress) {
   }
 }
 
+// ---------- 搜索组件 ripgrep ----------
+async function installRipgrep(onProgress) {
+  const key = `${process.platform}-${process.arch}`;
+  const sha = RG.sha256[key];
+  if (!sha) throw new Error('ripgrep is not available for ' + key);
+  const name = `ripgrep-${RG.version}-${key}.tar.gz`;
+  const tmp = tmpDir('rg');
+  try {
+    const file = path.join(tmp, name);
+    await download(RG.base + name, file, (pct, bytes) => onProgress({ phase: 'download', pct, bytes, version: RG.version }));
+    if ((await sha256File(file)) !== sha) throw new Error('checksum mismatch');
+    const out = path.join(tmp, 'x');
+    await extract(file, out);
+    const bin = path.join(out, isWin ? 'rg.exe' : 'rg');
+    if (!fs.existsSync(bin)) throw new Error('unexpected archive layout');
+    if (!isWin) fs.chmodSync(bin, 0o755);
+    // 能跑起来才算装好（比如被系统拦了就不用它，继续走自带的搜索）
+    await new Promise((resolve, reject) => execFile(bin, ['--version'], { timeout: 20000, windowsHide: true }, (e) => (e ? reject(new Error('rg check failed: ' + e.message)) : resolve())));
+    rm(rgDir());
+    fs.mkdirSync(baseDir, { recursive: true });
+    fs.renameSync(out, rgDir());
+    return { version: RG.version, path: rgPath() };
+  } finally {
+    rm(tmp);
+  }
+}
+
 // 同一个运行环境同时只装一次
 const running = new Map();
 function install(rt, onProgress = () => {}) {
   if (!canInstall(rt)) return Promise.reject(new Error(`cannot auto-install ${rt}`));
   if (running.has(rt)) return running.get(rt);
   fs.mkdirSync(baseDir, { recursive: true });
-  const p = (rt === 'node' ? installNode(onProgress) : rt === 'ffmpeg' ? installFfmpeg(onProgress) : rt === 'node-pty' ? installNodePty(onProgress) : installUv(onProgress)).finally(() => running.delete(rt));
+  const p = (rt === 'node' ? installNode(onProgress) : rt === 'ffmpeg' ? installFfmpeg(onProgress) : rt === 'node-pty' ? installNodePty(onProgress) : rt === 'ripgrep' ? installRipgrep(onProgress) : installUv(onProgress)).finally(() => running.delete(rt));
   running.set(rt, p);
   return p;
 }
 const isInstalling = (rt) => running.has(rt);
 
-module.exports = { init, binDirs, canInstall, install, isInstalling, ffmpegPath, nodePtyPath, nodePtyInstallable };
+module.exports = { init, binDirs, canInstall, install, isInstalling, ffmpegPath, nodePtyPath, nodePtyInstallable, rgPath, rgInstallable };

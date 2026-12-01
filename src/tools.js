@@ -14,7 +14,10 @@ function setLang(l) {
   docs.setLang(l);
 }
 
-const DEFAULT_IGNORE = ['node_modules', '.git', 'dist', 'build', '.next', '__pycache__', '.venv', 'venv', '.idea', '.DS_Store'];
+const DEFAULT_IGNORE = ['node_modules', '.git', 'dist', 'build', '.next', '__pycache__', '.venv', 'venv', '.idea', '.DS_Store',
+  'target', '.gradle', 'Pods', 'DerivedData', 'coverage', '.turbo', '.nuxt', '.svelte-kit', '.parcel-cache', '.pytest_cache', '.mypy_cache', '.tox', 'bower_components'];
+// 老版本存在设置里的默认忽略列表：用户没改过的话升级成上面的新列表
+const OLD_DEFAULT_IGNORE = ['node_modules', '.git', 'dist', 'build', '.next', '__pycache__', '.venv', 'venv', '.idea', '.DS_Store'];
 // 单次读文件最多返回 64KB：读出来的内容之后每一步都要重新发给模型，太大很费 token，大文件让模型分段读
 const MAX_READ = 64 * 1024;
 // PDF / Office 文档体积大但提取出的文字少，上限放宽到 50MB
@@ -187,20 +190,105 @@ function safePath(root, p) {
   return abs;
 }
 
+// ---------- .gitignore：没有 rg 时的自带搜索、找文件、列目录也认，编译产物、依赖目录不会被搜进来 ----------
+const giCache = new Map(); // 目录 -> 规则（没有 .gitignore 为 null）
+function gitGlob(p) {
+  let re = '';
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '*') {
+      if (p[i + 1] === '*') {
+        if (p[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 2;
+        } else {
+          re += '.*';
+          i++;
+        }
+      } else re += '[^/]*';
+    } else if (c === '?') re += '[^/]';
+    else if (c === '[') {
+      const j = p.indexOf(']', i + 1);
+      if (j > i) {
+        re += '[' + p.slice(i + 1, j).replace(/^!/, '^').replace(/\\/g, '\\\\') + ']';
+        i = j;
+      } else re += '\\[';
+    } else re += c.replace(/[.+^${}()|\\]/g, '\\$&');
+  }
+  return new RegExp('^' + re + '$');
+}
+function gitignoreRules(dir) {
+  if (giCache.has(dir)) return giCache.get(dir);
+  let rules = null;
+  try {
+    const txt = fs.readFileSync(path.join(dir, '.gitignore'), 'utf8');
+    rules = [];
+    for (let line of txt.split(/\r?\n/)) {
+      line = line.replace(/\s+$/, '');
+      if (!line || line.startsWith('#')) continue;
+      let neg = false;
+      if (line.startsWith('!')) {
+        neg = true;
+        line = line.slice(1);
+      } else if (line.startsWith('\\')) line = line.slice(1);
+      const dirOnly = line.endsWith('/');
+      if (dirOnly) line = line.slice(0, -1);
+      const anchored = line.includes('/'); // 带斜杠的规则相对 .gitignore 所在目录；不带的匹配任意一层的名字
+      line = line.replace(/^\//, '');
+      if (line) rules.push({ neg, dirOnly, anchored, re: gitGlob(line) });
+    }
+    if (!rules.length) rules = null;
+  } catch {}
+  if (giCache.size > 5000) giCache.clear();
+  giCache.set(dir, rules);
+  return rules;
+}
+// stack：从工作区根到当前目录、各层有 .gitignore 的 { base: 相对根的目录, rules }；后面的规则覆盖前面的
+function gitIgnored(stack, rel, isDir) {
+  let ignored = false;
+  for (const { base, rules } of stack) {
+    if (base && !rel.startsWith(base + '/')) continue;
+    const sub = base ? rel.slice(base.length + 1) : rel;
+    const name = sub.slice(sub.lastIndexOf('/') + 1);
+    for (const r of rules) {
+      if (r.dirOnly && !isDir) continue;
+      if (r.re.test(r.anchored ? sub : name)) ignored = !r.neg;
+    }
+  }
+  return ignored;
+}
+// 从工作区根到 dir（含）各层的 .gitignore
+function gitStackTo(root, dir) {
+  const stack = [];
+  const relDir = path.relative(root, dir).split(path.sep).join('/');
+  const parts = relDir ? relDir.split('/') : [];
+  for (let i = 0; i <= parts.length; i++) {
+    const base = parts.slice(0, i).join('/');
+    const rules = gitignoreRules(path.join(root, ...parts.slice(0, i)));
+    if (rules) stack.push({ base, rules });
+  }
+  return stack;
+}
+const relOf = (root, full) => path.relative(root, full).split(path.sep).join('/');
+
 function listDir(root, p, depth = 2, ignore = DEFAULT_IGNORE) {
   const IGNORE = new Set(ignore);
   const base = safePath(root, p);
   const lines = [];
-  const walk = (dir, level, prefix) => {
+  const walk = (dir, level, prefix, stack) => {
     if (lines.length > 500) return;
+    const own = dir === base ? null : gitignoreRules(dir);
+    if (own) stack = [...stack, { base: relOf(root, dir), rules: own }];
     let entries = fs.readdirSync(dir, { withFileTypes: true });
-    entries = entries.filter((e) => !IGNORE.has(e.name)).sort((a, b) => a.name.localeCompare(b.name));
+    entries = entries
+      .filter((e) => !IGNORE.has(e.name) && !gitIgnored(stack, relOf(root, path.join(dir, e.name)), e.isDirectory()))
+      .sort((a, b) => a.name.localeCompare(b.name));
     for (const e of entries) {
       lines.push(prefix + e.name + (e.isDirectory() ? '/' : ''));
-      if (e.isDirectory() && level < depth) walk(path.join(dir, e.name), level + 1, prefix + '  ');
+      if (e.isDirectory() && level < depth) walk(path.join(dir, e.name), level + 1, prefix + '  ', stack);
     }
   };
-  walk(base, 1, '');
+  walk(base, 1, '', gitStackTo(root, base));
   return lines.join('\n') || T('emptyDir');
 }
 
@@ -220,8 +308,49 @@ function readFileAt(abs, start, end) {
       })
       .then((text) => numberLines(text.split('\n'), start, end));
   }
-  if (stat.size > MAX_READ * 5) throw new Error(T('tooLarge'));
+  // 大文件（日志、导出的 SQL、生成的代码……）不整份读进来：流式只取需要的那几行
+  if (stat.size > MAX_READ * 5) return readBigFile(abs, stat.size, start, end);
   return numberLines(fs.readFileSync(abs, 'utf8').split('\n'), start, end);
+}
+// 流式按行读大文件：只留 start..end 之间的行，凑够 MAX_READ 就停，不管文件多大内存都不涨
+function readBigFile(abs, size, start, end) {
+  const readline = require('readline');
+  const s = Math.max(1, start || 1);
+  const e = end && end >= s ? end : Infinity;
+  const mb = (size / 1048576).toFixed(1);
+  return new Promise((resolve, reject) => {
+    const stream = fs.createReadStream(abs, { encoding: 'utf8', highWaterMark: 256 * 1024 });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    let no = 0;
+    let out = '';
+    let last = 0;
+    let full = false;
+    let finished = false;
+    const finish = (eof) => {
+      if (finished) return;
+      finished = true;
+      if (!out) return resolve(T('bigFileEmpty', { mb, n: no, from: s }));
+      resolve(out + (eof && last >= no ? T('bigFileEnd', { mb, n: no, from: s, to: last }) : T('bigFilePart', { mb, from: s, to: last })));
+    };
+    rl.on('line', (line) => {
+      no++;
+      if (no < s || full) return;
+      if (no > e) {
+        rl.close();
+        stream.destroy();
+        return;
+      }
+      out += `${String(no).padStart(5)}  ${line.length > 2000 ? line.slice(0, 2000) + '…' : line}\n`;
+      last = no;
+      if (out.length > MAX_READ) {
+        full = true;
+        rl.close();
+        stream.destroy();
+      }
+    });
+    rl.on('close', () => finish(!full && e === Infinity));
+    stream.on('error', (err) => (finished ? null : reject(err)));
+  });
 }
 
 // 按 start/end 截取并加行号，总长度受 MAX_READ 限制
@@ -283,42 +412,70 @@ async function walkFiles(root, start, ignore, onFile) {
   const IGNORE = new Set(ignore);
   let count = 0;
   let stop = false;
-  const visit = async (dir) => {
+  let truncated = false;
+  const visit = async (dir, stack) => {
     let entries;
     try {
       entries = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
+    const own = dir === start ? null : gitignoreRules(dir);
+    if (own) stack = [...stack, { base: relOf(root, dir), rules: own }];
     for (const e of entries) {
       if (stop) return;
       if (IGNORE.has(e.name)) continue;
       const full = path.join(dir, e.name);
-      if (e.isDirectory()) await visit(full);
+      const rel = relOf(root, full);
+      if (stack.length && gitIgnored(stack, rel, e.isDirectory())) continue;
+      if (e.isDirectory()) await visit(full, stack);
       else if (e.isFile()) {
-        if (++count > MAX_FILES_SCANNED || (await onFile(full, path.relative(root, full).split(path.sep).join('/'))) === false) stop = true;
+        if (++count > MAX_FILES_SCANNED) {
+          truncated = true;
+          stop = true;
+        } else if ((await onFile(full, rel)) === false) stop = true;
       }
     }
   };
   const st = await fs.promises.stat(start);
-  if (st.isFile()) await onFile(start, path.relative(root, start).split(path.sep).join('/'));
-  else await visit(start);
-  return count;
+  if (st.isFile()) await onFile(start, relOf(root, start));
+  else await visit(start, gitStackTo(root, start));
+  return { count, truncated };
 }
 
-let rgPath; // undefined = 还没找过；null = 没装
+let rgPath; // 系统里的 rg：undefined = 还没找过；null = 没装
+// Shuttle 自己装的 rg（runtimes 目录）优先；都没有时通知一次，由主进程在后台装上，装好后下一次搜索就用上
+let rgProvider = null;
+let rgMissing = null;
+let rgMissingSent = false;
+function setRgProvider(getPath, onMissing) {
+  rgProvider = getPath;
+  rgMissing = onMissing;
+}
 function findRg() {
-  if (rgPath !== undefined) return rgPath;
-  const names = process.platform === 'win32' ? ['rg.exe'] : ['rg'];
-  const dirs = [...(process.env.PATH || '').split(path.delimiter), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'];
-  rgPath = null;
-  for (const d of dirs) {
-    for (const n of names) {
-      const p = path.join(d, n);
-      try {
-        if (fs.statSync(p).isFile()) return (rgPath = p);
-      } catch {}
+  const own = rgProvider?.();
+  if (own) return own;
+  if (rgPath === undefined) {
+    const names = process.platform === 'win32' ? ['rg.exe'] : ['rg'];
+    const dirs = [...(process.env.PATH || '').split(path.delimiter), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'];
+    rgPath = null;
+    outer: for (const d of dirs) {
+      for (const n of names) {
+        const p = path.join(d, n);
+        try {
+          if (fs.statSync(p).isFile()) {
+            rgPath = p;
+            break outer;
+          }
+        } catch {}
+      }
     }
+  }
+  if (!rgPath && !rgMissingSent && rgMissing) {
+    rgMissingSent = true;
+    try {
+      rgMissing();
+    } catch {}
   }
   return rgPath;
 }
@@ -390,7 +547,7 @@ async function search(root, pattern, opts = {}, ignore = DEFAULT_IGNORE) {
   }
   const match = globMatcher(glob);
   const acc = newAcc();
-  await walkFiles(root, start, ignore, async (full, rel) => {
+  const walked = await walkFiles(root, start, ignore, async (full, rel) => {
     if (!match(rel) || BINARY_EXT.test(rel)) return;
     let text;
     try {
@@ -414,12 +571,12 @@ async function search(root, pattern, opts = {}, ignore = DEFAULT_IGNORE) {
       }
     }
   });
-  return formatSearch(acc, ctx);
+  return formatSearch(acc, ctx) + (walked.truncated ? T('scanTruncated', { n: MAX_FILES_SCANNED }) : '');
 }
 
 function searchRg(rg, root, start, pattern, o, ignore) {
   const { spawn } = require('child_process');
-  const args = ['--line-number', '--no-heading', '--color', 'never', '--hidden', '--max-columns', '300', '--max-columns-preview', '--max-filesize', '2M'];
+  const args = ['--line-number', '--no-heading', '--color', 'never', '--hidden', '--no-require-git', '--max-columns', '300', '--max-columns-preview', '--max-filesize', '2M'];
   if (o.ignore_case) args.push('-i');
   if (o.literal) args.push('-F');
   if (o.ctx) args.push('-C', String(o.ctx));
@@ -460,13 +617,64 @@ async function findFiles(root, pattern, sub, ignore = DEFAULT_IGNORE) {
   const wild = /[*?{]/.test(p);
   const needle = p.toLowerCase();
   const match = wild ? globMatcher(p) : (rel) => rel.slice(rel.lastIndexOf('/') + 1).toLowerCase().includes(needle) || (needle.includes('/') && rel.toLowerCase().includes(needle));
-  const found = [];
-  await walkFiles(root, start, ignore, (full, rel) => {
-    if (match(rel)) found.push(rel);
-  });
+  let found = null;
+  let truncated = false;
+  const rg = findRg();
+  if (rg) {
+    try {
+      found = (await rgFiles(rg, root, start, ignore)).filter((rel) => match(rel));
+    } catch {
+      found = null; // rg 出错就用自带遍历
+    }
+  }
+  if (!found) {
+    found = [];
+    truncated = (
+      await walkFiles(root, start, ignore, (full, rel) => {
+        if (match(rel)) found.push(rel);
+      })
+    ).truncated;
+  }
   found.sort();
-  if (!found.length) return T('noFiles');
-  return T('findSummary', { n: found.length }) + (found.length > FIND_MAX ? T('findTruncated', { n: FIND_MAX }) : '') + '\n' + found.slice(0, FIND_MAX).join('\n');
+  if (!found.length) return T('noFiles') + (truncated ? T('scanTruncated', { n: MAX_FILES_SCANNED }) : '');
+  return T('findSummary', { n: found.length }) + (found.length > FIND_MAX ? T('findTruncated', { n: FIND_MAX }) : '') + '\n' + found.slice(0, FIND_MAX).join('\n') + (truncated ? T('scanTruncated', { n: MAX_FILES_SCANNED }) : '');
+}
+// 列出整个工作区的文件（生成项目地图用）：有 rg 就用 rg --files，否则自带遍历；都认 .gitignore
+async function listAllFiles(root, ignore = DEFAULT_IGNORE) {
+  const rg = findRg();
+  if (rg) {
+    try {
+      const files = await rgFiles(rg, root, root, ignore);
+      return { files: files.slice(0, MAX_FILES_SCANNED), truncated: files.length > MAX_FILES_SCANNED };
+    } catch {}
+  }
+  const files = [];
+  const { truncated } = await walkFiles(root, root, ignore, (full, rel) => {
+    files.push(rel);
+  });
+  return { files, truncated };
+}
+// rg --files：列出 start 下所有文件（相对工作区根），认 .gitignore 和忽略目录
+function rgFiles(rg, root, start, ignore) {
+  const { spawn } = require('child_process');
+  const args = ['--files', '--hidden', '--no-require-git', '--color', 'never'];
+  for (const d of ignore) args.push('--glob', '!' + d);
+  args.push('--', path.relative(root, start) || '.');
+  return new Promise((resolve, reject) => {
+    const child = spawn(rg, args, { cwd: root });
+    let buf = '';
+    let err = '';
+    child.stdout.on('data', (d) => {
+      buf += d;
+      if (buf.length > 64 * 1024 * 1024) child.kill();
+    });
+    child.stderr.on('data', (d) => (err += d));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0 && code !== 1) return reject(new Error(err || 'rg --files failed'));
+      resolve(buf.split('\n').filter(Boolean).map((l) => l.replace(/\\/g, '/').replace(/^\.\//, '')));
+    });
+  });
 }
 
 // ---------- 改文件：先精确匹配，匹配不上再宽松匹配，还不行就把最接近的原文给模型 ----------
@@ -793,6 +1001,6 @@ function bgKillAll() {
 }
 
 module.exports = {
-  startBackground, bgOutput, bgStop, bgKillAll, bgList, setSecretEnv,
+  startBackground, bgOutput, bgStop, bgKillAll, bgList, setSecretEnv, setRgProvider,
   lineDiff,
-  diffStats, setLang, DEFAULT_IGNORE, definitions, safePath, listDir, readFile, readFileAt, search, findFiles, globToRegExp, applyEdit, applyEdits, replaceAll, makeEditPreview, backup, runCommand };
+  diffStats, setLang, DEFAULT_IGNORE, OLD_DEFAULT_IGNORE, listAllFiles, definitions, safePath, listDir, readFile, readFileAt, search, findFiles, globToRegExp, applyEdit, applyEdits, replaceAll, makeEditPreview, backup, runCommand };
