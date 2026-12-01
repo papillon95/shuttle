@@ -1345,21 +1345,34 @@ body.has-bg .sidebar .conv .t, body.has-bg .sidebar .folder-group, body.has-bg .
 .qr-zoom-acts .ghost { color: #fff; border-color: rgba(255, 255, 255, .35); }
 
 /* ---------- 任务清单 ---------- */
-.plan-card { border: 1px solid var(--border); border-radius: 12px; background: var(--tool-bg); padding: 10px 14px 8px; margin: 0 0 12px; font-size: 13px; max-width: 560px; }
+/* 任务清单：钉在输入框上方（和输入框一样宽），AI 输出再多也一直看得见 */
+.plan-dock { margin: 0 0 8px; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); box-shadow: var(--shadow); font-size: 13px; overflow: hidden; }
+.plan-dock.hidden { display: none; }
+.plan-dock .plan-head { gap: 8px; margin: 0; padding: 8px 12px 8px 14px; cursor: pointer; user-select: none; -webkit-user-select: none; }
+.plan-dock .plan-head:hover { background: var(--hover); }
+.plan-dock .plan-title { flex: none; color: var(--text); font-weight: 600; font-size: 12.5px; }
+.plan-dock .plan-cur { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.plan-dock:not(.folded):not(.all-done) .plan-cur { visibility: hidden; }
+.plan-dock.all-done .plan-cur { color: var(--accent); }
+.plan-dock .plan-fold { display: inline-flex; color: var(--muted); transition: transform .15s; transform: rotate(180deg); }
+.plan-dock.folded .plan-fold { transform: none; }
+.plan-dock .plan-x { border: none; background: none; color: var(--muted); font-size: 16px; line-height: 1; padding: 0 2px; cursor: pointer; border-radius: 6px; }
+.plan-dock .plan-x:hover { color: var(--text); background: var(--hover); }
 .plan-head { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 12px; margin-bottom: 6px; }
 .plan-count { font-variant-numeric: tabular-nums; }
-.plan-card ul { list-style: none; margin: 0; padding: 0; }
-.plan-card li { display: flex; align-items: flex-start; gap: 9px; padding: 4px 0; line-height: 1.45; color: var(--text); }
-.plan-card li i { flex: none; width: 14px; height: 14px; margin-top: 2px; border-radius: 50%; border: 1.6px solid var(--muted); box-sizing: border-box; position: relative; }
-.plan-card li.completed { color: var(--muted); }
-.plan-card li.completed span { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--muted) 60%, transparent); }
-.plan-card li.completed i { border-color: var(--accent); background: var(--accent); }
-.plan-card li.completed i::after { content: ''; position: absolute; left: 3.6px; top: 1px; width: 3px; height: 6.5px; border: solid #fff; border-width: 0 1.6px 1.6px 0; transform: rotate(45deg); }
-.plan-card li.in_progress { font-weight: 500; }
-.plan-card li.in_progress i { border-color: var(--accent); border-right-color: transparent; }
-body.busy .plan-card:not(.idle) li.in_progress i { animation: plan-spin .8s linear infinite; }
-.plan-card.idle li.in_progress i, body:not(.busy) .plan-card li.in_progress i { border-right-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, transparent); }
-.plan-card.all-done .plan-count { color: var(--accent); }
+.plan-dock ul { list-style: none; margin: 0; padding: 0 14px 8px; max-height: 172px; overflow-y: auto; }
+.plan-dock.folded ul { display: none; }
+.plan-dock li { display: flex; align-items: flex-start; gap: 9px; padding: 4px 0; line-height: 1.45; color: var(--text); }
+.plan-dock li i { flex: none; width: 14px; height: 14px; margin-top: 2px; border-radius: 50%; border: 1.6px solid var(--muted); box-sizing: border-box; position: relative; }
+.plan-dock li.completed { color: var(--muted); }
+.plan-dock li.completed span { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--muted) 60%, transparent); }
+.plan-dock li.completed i { border-color: var(--accent); background: var(--accent); }
+.plan-dock li.completed i::after { content: ''; position: absolute; left: 3.6px; top: 1px; width: 3px; height: 6.5px; border: solid #fff; border-width: 0 1.6px 1.6px 0; transform: rotate(45deg); }
+.plan-dock li.in_progress { font-weight: 500; }
+.plan-dock li.in_progress i { border-color: var(--accent); border-right-color: transparent; }
+body.busy .plan-dock li.in_progress i { animation: plan-spin .8s linear infinite; }
+body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.plan-dock.all-done .plan-count { color: var(--accent); }
 @keyframes plan-spin { to { transform: rotate(360deg); } }
 
 /* ---------- 每日签到 ---------- */

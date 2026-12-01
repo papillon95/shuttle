@@ -77,6 +77,7 @@ document.addEventListener('click', (e) => {
 // ---------- 聊天区 ----------
 function clearLog() {
   currentCpOrdinals = [];
+  clearPlanDock();
   stickBottom = true;
   setSuggestion('');
   hideLongBanner();
@@ -154,7 +155,7 @@ const USER_ACT_ICONS = {
 };
 /** payload：{ text, images: [dataURL], files: [{name, path, size}] } */
 function addUserMsg(html, payload) {
-  planEl = null;
+  if (planAllDone()) clearPlanDock();
   const el = addMsg('user', html);
   const acts = document.createElement('div');
   acts.className = 'user-acts';
@@ -535,23 +536,68 @@ function renderUndoBar(cp) {
   };
   append(bar);
 }
-// ---------- 任务清单（AI 调用 update_plan 时显示，同一轮对话里只有一张，原地更新） ----------
-let planEl = null;
+// ---------- 任务清单：AI 调用 update_plan 时显示，钉在输入框上方，跟着进度原地更新 ----------
+// 对话再长、AI 输出再多也一直看得见；可以收成一行；全部完成后可关掉，下一条消息时自动清掉
+let planItems = null;
 const PLAN_ST = ['pending', 'in_progress', 'completed'];
+const PLAN_CHEVRON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
 function renderPlan(raw) {
   const items = (Array.isArray(raw) ? raw : []).map((x) => ({ content: String(x?.content || '').slice(0, 80), status: PLAN_ST.includes(x?.status) ? x.status : 'pending' })).filter((x) => x.content).slice(0, 12);
   if (!items.length) return;
-  if (!planEl || !planEl.isConnected) {
-    document.querySelectorAll('#log .plan-card').forEach((x) => x.classList.add('idle'));
-    planEl = document.createElement('div');
-    planEl.className = 'plan-card';
+  planItems = items;
+  drawPlanDock();
+}
+function planAllDone() {
+  return !!planItems && planItems.every((x) => x.status === 'completed');
+}
+function clearPlanDock() {
+  planItems = null;
+  drawPlanDock();
+}
+function planFolded() {
+  try {
+    return localStorage.getItem('planDockFolded') === '1';
+  } catch {
+    return false;
   }
-  append(planEl); // 每次更新都挪到最新位置，跟着进度走，不会被滚出屏幕
+}
+function drawPlanDock() {
+  const dock = $('planDock');
+  if (!dock) return;
+  if (!planItems) {
+    dock.classList.add('hidden');
+    dock.innerHTML = '';
+    return;
+  }
+  const items = planItems;
   const done = items.filter((x) => x.status === 'completed').length;
-  planEl.classList.toggle('all-done', done === items.length);
-  planEl.innerHTML = `<div class="plan-head"><span>${esc(T('planTitle'))}</span><span class="plan-count">${done}/${items.length}</span></div><ul>${items
-    .map((x) => `<li class="${x.status}"><i></i><span>${esc(x.content)}</span></li>`)
-    .join('')}</ul>`;
+  const all = done === items.length;
+  const cur = items.find((x) => x.status === 'in_progress') || items.find((x) => x.status === 'pending');
+  const folded = planFolded();
+  dock.className = 'plan-dock' + (all ? ' all-done' : '') + (folded ? ' folded' : '');
+  dock.innerHTML =
+    `<div class="plan-head" role="button" tabindex="0" title="${esc(T(folded ? 'planUnfold' : 'planFold'))}">` +
+    `<span class="plan-title">${esc(T('planTitle'))}</span>` +
+    `<span class="plan-cur">${esc(all ? T('planAllDone') : cur?.content || '')}</span>` +
+    `<span class="plan-count">${done}/${items.length}</span>` +
+    `<span class="plan-fold">${PLAN_CHEVRON}</span>` +
+    (all ? `<button type="button" class="plan-x" title="${esc(T('planClose'))}">×</button>` : '') +
+    `</div><ul>${items.map((x) => `<li class="${x.status}"><i></i><span>${esc(x.content)}</span></li>`).join('')}</ul>`;
+  const head = dock.querySelector('.plan-head');
+  const toggle = () => {
+    try {
+      localStorage.setItem('planDockFolded', planFolded() ? '0' : '1');
+    } catch {}
+    drawPlanDock();
+  };
+  head.onclick = (e) => !e.target.closest('.plan-x') && toggle();
+  head.onkeydown = (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggle());
+  const x = dock.querySelector('.plan-x');
+  if (x) x.onclick = clearPlanDock;
+  // 清单长了在面板里滚动：让正在做的那一步留在视野里
+  const ul = dock.querySelector('ul');
+  const li = ul.querySelector('li.in_progress') || ul.querySelector('li.pending');
+  if (!folded && li && ul.scrollHeight > ul.clientHeight) ul.scrollTop = Math.max(0, li.offsetTop - ul.clientHeight / 2);
 }
 function renderTool(evt) {
   if (evt.name === 'update_plan') return; // 不显示成工具行，由清单卡片显示
@@ -938,6 +984,7 @@ function renderMessages(messages, compact, toolDiffs) {
       }
     }
   }
+  if (planAllDone()) clearPlanDock();
   renderExpertBar();
 }
 
@@ -2178,7 +2225,7 @@ window.api.onEvent((evt) => {
       break;
     }
     case 'done':
-      planEl?.classList.add('idle');
+      drawPlanDock();
       if (evt.checkpoint) {
         setTimeout(() => renderUndoBar(evt.checkpoint), 0);
         if (evt.checkpoint.ordinal >= 0) currentCpOrdinals = [...new Set([...currentCpOrdinals, evt.checkpoint.ordinal])];
