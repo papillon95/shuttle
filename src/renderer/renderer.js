@@ -623,7 +623,8 @@ function renderExpertBar() {
   if (running || !expertsAvail.length || (currentConvId && runningConvs.has(currentConvId))) return;
   // 看界面上最后一条：是一段回答（不是工具、报错、确认框）才显示
   const log = $('log');
-  const lastEl = [...log.children].reverse().find((el) => !el.classList.contains('thinking'));
+  // 回答下面那排「复制 / 重新回答 / 有问题」按钮不算内容，跳过它看真正的最后一条
+  const lastEl = [...log.children].reverse().find((el) => !el.classList.contains('thinking') && !el.classList.contains('reply-acts'));
   if (!lastEl || !lastEl.matches('.msg.assistant') || !log.querySelector('.msg.user, .msg.expert-ask')) return;
   const bar = document.createElement('div');
   bar.id = 'expertBar';

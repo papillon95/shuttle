@@ -777,6 +777,33 @@ body.resizing { cursor: col-resize; user-select: none; }
   .topbar .ws { max-width: 90px; }
   .topbar select, .topbar .pick-btn { max-width: 150px; }
 }
+/* 窄的时候各按钮别被挤没：图标按钮保持原宽，文件夹名和模型名省略号截断；输入框下面一排同理，发送键永远在框里 */
+.topbar .browser-btn { flex-shrink: 0; overflow: visible; }
+.topbar .ws-btn { min-width: 72px; }
+.topbar .ws-btn svg { flex: none; }
+.topbar .sel-label { min-width: 0; }
+.topbar .sel-label > span { white-space: nowrap; }
+.composer-row > * { flex-shrink: 0; }
+.composer-row .perm, .composer-row .usage { flex-shrink: 1; min-width: 0; overflow: hidden; }
+.composer-row .perm .pick-btn { min-width: 0; }
+.composer-row .spacer { flex: 1; min-width: 0; }
+@container main (max-width: 820px) {
+  .topbar .sel-label > span, .topbar .browser-btn span { display: none; }
+  .topbar .browser-btn { padding: 6px 8px; margin-right: 4px; }
+  .topbar .pick-effort .pick-text { flex: none; width: 1.35em; text-overflow: clip; }
+  .topbar .ws-btn { flex-shrink: 0; }
+}
+@container main (max-width: 640px) {
+  .plan-chip > span { display: none; }
+  .plan-chip { padding: 4px 6px; margin-left: 0; }
+}
+/* 很窄（比如开着浏览器面板）：浏览器 / 终端按钮先让位给模型名，AI 需要时会自己打开面板 */
+@container main (max-width: 480px) {
+  .topbar .browser-btn:not(.on) { display: none; }
+  .topbar .ws-btn { min-width: 38px; }
+  .ctx-ring .ctx-pct { display: none; }
+  .composer-row { gap: 2px; }
+}
 
 /* 语音输入按钮 */
 .mic-btn { align-items: center; gap: 4px; }
