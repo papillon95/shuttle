@@ -1,5 +1,6 @@
 const convsync = require('./convsync');
 const attachments = require('./attachments');
+const animate = require('./animate');
 const remote = require('./remote');
 const errlog = require('./errlog');
 const experts = require('./experts');
@@ -3512,6 +3513,44 @@ function shrinkDataUrl(dataUrl, maxSide) {
   }
 }
 
+/** 提交生成视频；返回 { id } 或 { error }（已经是给用户看的文字） */
+async function submitVideo(body) {
+  const r = await api('/aidesk/video/generations', { method: 'POST', token: token(), timeout: 120000, body });
+  if (r.ok) return { id: r.data.id };
+  if (r.error === 'unauthorized') send({ type: 'auth-expired' });
+  const extra = r.error === 'upstream_error' && r.data?.detail ? `（${String(r.data.detail).slice(0, 200)}）` : '';
+  const key = 'err_' + r.error;
+  return { error: (T(key) !== key ? T(key, { limit: r.data?.limit ?? '' }) : T('err_server_error')) + extra, code: r.error };
+}
+/** 每 8 秒查一次进度，好了就下载到 abs。返回 { billed, remaining, mb } 或 { error } */
+async function pollVideo(id, abs, onProgress) {
+  for (let i = 0; i < 120; i++) {
+    await new Promise((ok2) => setTimeout(ok2, 8000));
+    const s = await api(`/aidesk/video/generations/${id}`, { token: token(), timeout: 40000 });
+    if (!s.ok) continue;
+    if (s.data.status === 'failed') return { error: T('videoFailed', { reason: s.data.error || '' }) };
+    if (s.data.status === 'completed') {
+      const base = (loadSettings().serverUrl || '').replace(/\/$/, '');
+      for (let k = 0; k < 4; k++) {
+        try {
+          const res = await fetch(`${base}/aidesk/video/generations/${id}/content`, { headers: { Authorization: `Bearer ${token()}` }, signal: AbortSignal.timeout(300000) });
+          if (res.ok) {
+            const buf = Buffer.from(await res.arrayBuffer());
+            fs.mkdirSync(path.dirname(abs), { recursive: true });
+            if (fs.existsSync(abs)) tools.backup(BACKUP_DIR(), abs);
+            fs.writeFileSync(abs, buf);
+            return { billed: s.data.billed, remaining: s.data.remaining, mb: (buf.length / 1048576).toFixed(1) };
+          }
+        } catch {}
+        await new Promise((ok2) => setTimeout(ok2, 5000));
+      }
+      return { error: T('videoDownloadFailed') };
+    }
+    onProgress?.(Number(s.data.progress || 0));
+  }
+  return { error: T('videoTimeout') };
+}
+
 /** 生成视频：确认 → 提交 → 每 8 秒查进度 → 下载保存 → 对话里播放。用户点停止时不再等，但视频照样生成、完成后自动保存 */
 async function generateVideo(args, root, callId, signal) {
   if (!currentUser) return T('imageNeedsPlatform');
@@ -3528,45 +3567,15 @@ async function generateVideo(args, root, callId, signal) {
   const ok = await askConfirm({ tool: 'generate_video', title: T('confirmVideo', { res: resolution, sec: duration, n: credits.toLocaleString() }) + (refs.length ? T('videoWithRefs', { n: refs.length }) : ''), command: args.prompt });
   if (!ok) return T('rejectedVideo');
   send({ type: 'status', text: T('videoSubmitting') });
-  const r = await api('/aidesk/video/generations', { method: 'POST', token: token(), timeout: 120000, body: { prompt: String(args.prompt || ''), duration, resolution, aspect_ratio: aspect, ...(refs.length ? { images: refs } : {}) } });
-  if (!r.ok) {
-    if (r.error === 'unauthorized') send({ type: 'auth-expired' });
-    const extra = r.error === 'upstream_error' && r.data?.detail ? `（${String(r.data.detail).slice(0, 200)}）` : '';
-    const key = 'err_' + r.error;
-    return T('errorPrefix') + (T(key) !== key ? T(key, { limit: r.data?.limit ?? '' }) : T('err_server_error')) + extra;
-  }
-  const id = r.data.id;
+  const sub = await submitVideo({ prompt: String(args.prompt || ''), duration, resolution, aspect_ratio: aspect, ...(refs.length ? { images: refs } : {}) });
+  if (sub.error) return T('errorPrefix') + sub.error;
   let rel = (args.path || `videos/AI生成-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}.mp4`).replace(/^\/+/, '');
   if (!/\.mp4$/i.test(rel)) rel += '.mp4';
   const abs = tools.safePath(root, rel);
   const t0 = Date.now();
-  const job = (async () => {
-    for (let i = 0; i < 120; i++) {
-      await new Promise((ok2) => setTimeout(ok2, 8000));
-      const s = await api(`/aidesk/video/generations/${id}`, { token: token(), timeout: 40000 });
-      if (!s.ok) continue;
-      if (s.data.status === 'failed') return { error: T('videoFailed', { reason: s.data.error || '' }) };
-      if (s.data.status === 'completed') {
-        const base = (loadSettings().serverUrl || '').replace(/\/$/, '');
-        for (let k = 0; k < 4; k++) {
-          try {
-            const res = await fetch(`${base}/aidesk/video/generations/${id}/content`, { headers: { Authorization: `Bearer ${token()}` }, signal: AbortSignal.timeout(300000) });
-            if (res.ok) {
-              const buf = Buffer.from(await res.arrayBuffer());
-              fs.mkdirSync(path.dirname(abs), { recursive: true });
-              if (fs.existsSync(abs)) tools.backup(BACKUP_DIR(), abs);
-              fs.writeFileSync(abs, buf);
-              return { billed: s.data.billed, remaining: s.data.remaining, mb: (buf.length / 1048576).toFixed(1) };
-            }
-          } catch {}
-          await new Promise((ok2) => setTimeout(ok2, 5000));
-        }
-        return { error: T('videoDownloadFailed') };
-      }
-      if (!signal?.aborted) send({ type: 'status', text: T('videoProgress', { p: Number(s.data.progress || 0), sec: Math.round((Date.now() - t0) / 1000) }) });
-    }
-    return { error: T('videoTimeout') };
-  })();
+  const job = pollVideo(sub.id, abs, (pct) => {
+    if (!signal?.aborted) send({ type: 'status', text: T('videoProgress', { p: pct, sec: Math.round((Date.now() - t0) / 1000) }) });
+  });
   const stopped = new Promise((res2) => signal?.addEventListener('abort', () => res2({ aborted: true }), { once: true }));
   const out = await Promise.race([job, stopped]);
   if (out.aborted) {
@@ -3580,6 +3589,115 @@ async function generateVideo(args, root, callId, signal) {
   // 给完整路径：没关联文件夹时视频存在客户端的「对话文件」目录里，只给相对路径用户找不到
   return T('videoSaved', { path: abs, res: resolution, sec: duration, mb: out.mb, billed: Number(out.billed || 0).toLocaleString() });
 }
+
+// ---------- 让图片动起来：图 → 几秒视频 → （可选）GIF 动图 / 实况照片 ----------
+// 入口在界面上（对话里图片的「动起来」按钮、画布），不经过模型；生成前界面会先把价格给用户看
+const ANIM_DIR = () => path.join(defaultWorkspace(), lang === 'en' ? 'Animations' : '动图');
+// 文件名用本地时间（toISOString 是 UTC，北京时间会差 8 小时）
+const animStamp = () => {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+};
+ipcMain.handle('animate:info', () => {
+  const m = videoModels()[0];
+  return { ok: !!(m && currentUser), perSec: Number(m?.credits?.['480p'] || 0), live: animate.liveSupported(), ffmpeg: !!findFfmpeg() };
+});
+/** 界面给的图片（data URL / shuttle-img 引用 / file:// 地址 / 本地路径）→ data URL；不认的返回 null */
+function animSourceDataUrl(src) {
+  src = String(src || '');
+  if (/^data:image\//.test(src)) return src;
+  if (attachments.isRef(src)) return attachments.toDataUrl(src);
+  let p = src;
+  if (/^file:/i.test(p)) {
+    try {
+      p = require('url').fileURLToPath(p.replace(/[?#].*$/, ''));
+    } catch {
+      return null;
+    }
+  }
+  if (!path.isAbsolute(p) || !/\.(png|jpe?g|webp)$/i.test(p) || !fs.existsSync(p)) return null;
+  const buf = fs.readFileSync(p);
+  if (buf.length > 15 * 1024 * 1024) return null;
+  return `data:${imageMime(p)};base64,${buf.toString('base64')}`;
+}
+ipcMain.handle('animate:start', async (_e, o = {}) => {
+  if (!currentUser) return { ok: false, error: T('imageNeedsPlatform') };
+  const m = videoModels()[0];
+  if (!m) return { ok: false, error: T('err_model_unavailable') };
+  const format = ['mp4', 'gif', 'live'].includes(o.format) ? o.format : 'mp4';
+  if (format === 'live' && !animate.liveSupported()) return { ok: false, error: T('animLiveMacOnly') };
+  if (format !== 'mp4' && !findFfmpeg()) return { ok: false, error: T('animNeedFfmpeg'), needFfmpeg: true };
+  const data = animSourceDataUrl(o.src);
+  if (!data) return { ok: false, error: T('animBadImage') };
+  // 画面比例跟着图片走
+  let aspect = '16:9';
+  try {
+    const { width, height } = nativeImage.createFromDataURL(data).getSize();
+    aspect = height > width * 1.15 ? '9:16' : width > height * 1.15 ? '16:9' : '1:1';
+  } catch {}
+  const duration = [2, 3, 5].includes(Number(o.duration)) ? Number(o.duration) : 3;
+  const prompt = String(o.prompt || '').trim().slice(0, 500) || T('animDefaultPrompt');
+  const rid = String(o.rid || '');
+  const progress = (stage, pct) => send({ type: 'animate-progress', rid, stage, pct });
+  progress('submit', 0);
+  const sub = await submitVideo({ prompt, duration, resolution: '480p', aspect_ratio: aspect, images: [shrinkDataUrl(data, 1536)] });
+  if (sub.error) return { ok: false, error: sub.error, code: sub.code };
+  const base = `${lang === 'en' ? 'animation' : '动图'}-${animStamp()}`;
+  const dir = ANIM_DIR();
+  const mp4 = path.join(dir, base + '.mp4');
+  // 上游报的进度会来回跳（20% → 1% → 20%）：只往前走
+  let best = 0;
+  const out = await pollVideo(sub.id, mp4, (pct) => progress('video', (best = Math.max(best, pct))));
+  if (out.error) return { ok: false, error: out.error };
+  send({ type: 'quota', quota: { billed: out.billed, remaining: out.remaining } });
+  const res = { ok: true, format, video: mp4, billed: out.billed, dir };
+  try {
+    if (format === 'gif') {
+      progress('convert', 100);
+      const g = await animate.toGif(findFfmpeg(), mp4, path.join(dir, base + '.gif'));
+      Object.assign(res, { gif: g.path, bytes: g.bytes });
+    } else if (format === 'live') {
+      progress('convert', 100);
+      const lp = await animate.toLivePhoto(findFfmpeg(), mp4, dir, base, fs.readFileSync(path.join(__dirname, 'livephoto.jxa.js'), 'utf8'));
+      Object.assign(res, { liveJpg: lp.jpg, liveMov: lp.mov });
+    }
+  } catch (e) {
+    // 视频已经生成好、扣过额度了：转换失败也把视频给用户，别白花钱
+    Object.assign(res, { convertError: String(e.message || e).slice(0, 200) });
+  }
+  return res;
+});
+/** 已有视频转 GIF / 实况照片（免费）：生成的视频卡片、画布里的视频用 */
+ipcMain.handle('animate:convert', async (_e, src, format) => {
+  const p = String(src || '').replace(/^file:\/\//, '').replace(/[?#].*$/, '');
+  const abs = /^file:/i.test(String(src)) ? require('url').fileURLToPath(String(src).replace(/[?#].*$/, '')) : p;
+  if (!path.isAbsolute(abs) || !/\.(mp4|mov|webm|m4v)$/i.test(abs) || !fs.existsSync(abs)) return { ok: false, error: T('animBadVideo') };
+  const ff = findFfmpeg();
+  if (!ff) return { ok: false, error: T('animNeedFfmpeg'), needFfmpeg: true };
+  const base = path.basename(abs).replace(/\.[^.]+$/, '');
+  const dir = path.dirname(abs);
+  try {
+    if (format === 'gif') {
+      const g = await animate.toGif(ff, abs, path.join(dir, base + '.gif'));
+      return { ok: true, gif: g.path, bytes: g.bytes, dir };
+    }
+    if (format === 'live') {
+      if (!animate.liveSupported()) return { ok: false, error: T('animLiveMacOnly') };
+      const lp = await animate.toLivePhoto(ff, abs, dir, base + '-live', fs.readFileSync(path.join(__dirname, 'livephoto.jxa.js'), 'utf8'));
+      return { ok: true, liveJpg: lp.jpg, liveMov: lp.mov, dir };
+    }
+  } catch (e) {
+    return { ok: false, error: T('animConvertFail', { msg: String(e.message || e).slice(0, 200) }) };
+  }
+  return { ok: false, error: 'bad format' };
+});
+ipcMain.handle('animate:reveal', (_e, p) => {
+  if (typeof p === 'string' && path.isAbsolute(p) && fs.existsSync(p)) shell.showItemInFolder(p);
+});
+ipcMain.handle('animate:open', (_e, p) => {
+  if (typeof p === 'string' && path.isAbsolute(p) && fs.existsSync(p) && /\.(gif|mp4|mov|jpe?g)$/i.test(p)) shell.openPath(p);
+});
 
 // 画面比例 → 像素尺寸。standard 都在 Seedream 的低价档（≤ 261 万像素），hd 在高价档（≤ 463 万像素）
 const IMAGE_SIZES = {
@@ -5808,6 +5926,7 @@ ipcMain.handle('image:menu', (e, src) => {
   const items = [
     { label: T('imgCopy'), click: () => send({ type: 'image-copied', ok: copyImage(src) }) },
     { label: T('imgSaveAs'), click: () => saveImageAs(src) },
+    { label: T('animMenu'), click: () => send({ type: 'animate-open', src }) },
   ];
   if (it.file) {
     items.push({ type: 'separator' });

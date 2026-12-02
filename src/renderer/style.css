@@ -1541,3 +1541,24 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 .plugin-run-t { font-size: 13px; margin-bottom: 6px; }
 .plugin-run code { display: block; font-size: 12px; padding: 3px 0; word-break: break-all; white-space: pre-wrap; }
 .plugin-run .hint { margin-top: 6px; }
+
+/* 让图片动起来 */
+.img-actions button.ia-anim { width: auto; padding: 0 9px 0 7px; gap: 4px; font-size: 12px; font-weight: 600; }
+.img-actions button.ia-anim svg { width: 13px; height: 13px; fill: currentColor; stroke: none; }
+.anim-card { width: min(640px, calc(100vw - 32px)); }
+.anim-body { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 18px; margin-top: 10px; }
+.anim-src { border-radius: 10px; overflow: hidden; background: var(--bg2, rgba(127,127,127,.08)); display: flex; align-items: center; justify-content: center; max-height: 260px; }
+.anim-src img { display: block; max-width: 100%; max-height: 260px; object-fit: contain; }
+.anim-form { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.anim-l { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.anim-form textarea { width: 100%; resize: vertical; min-height: 64px; }
+.anim-seg { align-self: flex-start; }
+.anim-seg button.off { opacity: .4; cursor: not-allowed; }
+.anim-hint { margin: 4px 0 0; font-size: 12px; line-height: 1.6; }
+.anim-result { margin-top: 10px; }
+.anim-media { border-radius: 10px; overflow: hidden; background: #000; display: flex; justify-content: center; max-height: 360px; }
+.anim-media img, .anim-media video { display: block; max-width: 100%; max-height: 360px; object-fit: contain; }
+.anim-live { position: relative; }
+.anim-badge { position: absolute; left: 10px; top: 10px; font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: rgba(255,255,255,.88); color: #111; }
+.anim-acts { justify-content: flex-start; gap: 8px; }
+@media (max-width: 560px) { .anim-body { grid-template-columns: 1fr; } }

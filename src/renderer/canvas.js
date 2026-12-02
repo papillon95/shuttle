@@ -716,7 +716,8 @@
                 ${v.status === 'done' && !adopted ? `<button type="button" class="small primary" data-a="adopt">${esc(T('canvasAdopt'))}</button>` : ''}
                 ${v.status === 'done' ? `<button type="button" class="small" data-a="open">${esc(T('canvasOpen'))}</button><button type="button" class="small" data-a="reveal">${esc(T('canvasReveal'))}</button>` : ''}
                 ${v.status === 'failed' && v.canRetrySave ? `<button type="button" class="small primary" data-a="retry">${esc(T('canvasRetrySave'))}</button>` : ''}
-                ${v.status === 'done' && kind === 'image' ? `<button type="button" class="small" data-a="toVideo">${esc(T('canvasUseForVideo'))}</button>` : ''}
+                ${v.status === 'done' && kind === 'image' ? `<button type="button" class="small" data-a="toVideo">${esc(T('canvasUseForVideo'))}</button><button type="button" class="small" data-a="anim">${esc(T('animMakeGif'))}</button>` : ''}
+                ${v.status === 'done' && kind === 'video' ? `<button type="button" class="small" data-a="gif">${esc(T('animToGif'))}</button>${/Mac/.test(navigator.platform) ? `<button type="button" class="small" data-a="live">${esc(T('animToLive'))}</button>` : ''}` : ''}
                 ${v.status !== 'running' ? `<button type="button" class="small danger" data-a="del">${esc(T('delete'))}</button>` : ''}
               </div></div></div>`;
         })
@@ -731,6 +732,28 @@
           else if (a === 'open') window.api.canvasOpenPath(v.path);
           else if (a === 'reveal') window.api.canvasReveal(v.path);
           else if (a === 'retry') call('retrySave', cv.p.id, s.id, v.id);
+          else if (a === 'anim') window.openAnimate?.(fileUrl(v.path), 'gif');
+          else if (a === 'gif' || a === 'live') {
+            // 已生成的视频存成 GIF / 实况照片：本机转换，不花额度
+            b.disabled = true;
+            const old = b.textContent;
+            b.textContent = T('animConverting');
+            (async () => {
+              let r = await window.api.animateConvert(v.path, a);
+              if (r?.needFfmpeg) {
+                const ins = await window.api.canvasInstallFfmpeg();
+                if (!ins?.error) r = await window.api.animateConvert(v.path, a);
+              }
+              if (r?.ok) {
+                const f = r.gif || r.liveJpg;
+                showToast(T(a === 'gif' ? 'animSavedGif' : 'animSavedLive', { path: f }), 'ok');
+                window.api.animateReveal(f);
+              } else showToast(r?.error || T('animFail'));
+            })().finally(() => {
+              b.disabled = false;
+              b.textContent = old;
+            });
+          }
           else if (a === 'del') confirmBox(T('canvasDelVersionConfirm')).then((ok) => ok && call('deleteVersion', cv.p.id, s.id, v.id));
           else if (a === 'toVideo') {
             // 用这张图做视频的参考图（首帧），切到视频

@@ -537,7 +537,7 @@ function showToolVideo(callId, absPath) {
   const reveal = document.createElement('button');
   reveal.textContent = T(navigator.platform.startsWith('Mac') ? 'imgReveal' : 'imgRevealWin');
   reveal.onclick = () => window.api.videoReveal(absPath);
-  bar.append(save, reveal);
+  bar.append(save, reveal, ...animConvertButtons(absPath));
   box.append(v, tag, bar);
   el.insertBefore(box, el.querySelector('pre'));
   el.open = true;
@@ -2734,6 +2734,12 @@ window.api.onEvent((evt) => {
       }
       clearTimeout(quotaTimer);
       quotaTimer = setTimeout(refreshQuota, 1500);
+      break;
+    case 'animate-open':
+      openAnimate(evt.src);
+      break;
+    case 'animate-progress':
+      onAnimateProgress(evt);
       break;
     case 'plugins-changed':
       refreshPluginCmds();
@@ -6079,12 +6085,183 @@ function showScreenPermission() {
 $('shotBtn').onclick = () => window.api.captureStart();
 $('shotBtn').title = T('screenshotBtn') + (navigator.platform.startsWith('Mac') ? '（⌘⇧X）' : '（Ctrl+Shift+X）');
 
+// ---------- 让图片动起来：图 → 几秒视频，可以存成 GIF 动图或实况照片 ----------
+// 入口：对话里图片的「动起来」按钮 / 右键菜单、画布里图片版本的「做成动图」。生成前显示要扣多少额度
+const anim = { src: '', dur: 3, fmt: 'gif', info: null, busy: false, rid: '', open: false };
+function animEl() {
+  let m = $('animModal');
+  if (m) return m;
+  m = document.createElement('div');
+  m.className = 'modal hidden';
+  m.id = 'animModal';
+  m.innerHTML = `<div class="card anim-card">
+    <h3>${esc(T('animTitle'))}</h3>
+    <div class="anim-body" id="animBody">
+      <div class="anim-src"><img id="animSrc" alt="" /></div>
+      <div class="anim-form">
+        <label class="anim-l">${esc(T('animHow'))}</label>
+        <textarea id="animPrompt" rows="3" maxlength="500" placeholder="${esc(T('animHowPh'))}"></textarea>
+        <label class="anim-l">${esc(T('animDur'))}</label>
+        <div class="seg anim-seg" id="animDur">${[2, 3, 5].map((d) => `<button type="button" data-v="${d}">${esc(T('animSec', { n: d }))}</button>`).join('')}</div>
+        <label class="anim-l">${esc(T('animFmt'))}</label>
+        <div class="seg anim-seg" id="animFmt"><button type="button" data-v="gif">${esc(T('animGif'))}</button><button type="button" data-v="live">${esc(T('animLive'))}</button><button type="button" data-v="mp4">${esc(T('animMp4'))}</button></div>
+        <p class="hint anim-hint" id="animHint"></p>
+      </div>
+    </div>
+    <div class="anim-result hidden" id="animResult"></div>
+    <div class="form-msg" id="animMsg"></div>
+    <div class="row"><span class="hint" id="animCost"></span><div class="spacer"></div><button type="button" class="ghost" id="animCancel">${esc(T('cancel'))}</button><button type="button" class="primary" id="animGo">${esc(T('animGo'))}</button></div>
+  </div>`;
+  document.body.appendChild(m);
+  m.querySelectorAll('#animDur button').forEach((b) => (b.onclick = () => ((anim.dur = Number(b.dataset.v)), animRender())));
+  m.querySelectorAll('#animFmt button').forEach((b) => (b.onclick = () => {
+    if (b.classList.contains('off')) return;
+    anim.fmt = b.dataset.v;
+    animRender();
+  }));
+  $('animCancel').onclick = () => animClose();
+  $('animGo').onclick = () => animGo();
+  m.addEventListener('keydown', (e) => e.key === 'Escape' && animClose());
+  return m;
+}
+function animClose() {
+  $('animModal')?.classList.add('hidden');
+  anim.open = false;
+}
+function animRender() {
+  const info = anim.info || {};
+  document.querySelectorAll('#animDur button').forEach((b) => b.classList.toggle('active', Number(b.dataset.v) === anim.dur));
+  document.querySelectorAll('#animFmt button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.v === anim.fmt);
+    const off = b.dataset.v === 'live' && !info.live;
+    b.classList.toggle('off', off);
+    b.title = off ? T('animLiveMacOnly') : '';
+  });
+  const hint = [T(anim.fmt === 'gif' ? 'animGifHint' : anim.fmt === 'live' ? 'animLiveHint' : 'animMp4Hint')];
+  if (anim.fmt !== 'mp4' && !info.ffmpeg) hint.push(T('animFfmpegHint'));
+  $('animHint').textContent = hint.join(' ');
+  $('animCost').textContent = info.perSec ? T('animCost', { n: (info.perSec * anim.dur).toLocaleString() }) : '';
+}
+async function openAnimate(src, fmt) {
+  if (!src) return;
+  if (typeof currentUser !== 'undefined' && !currentUser) return showToast(T('needLogin'), 'info');
+  const m = animEl();
+  if (anim.busy) {
+    m.classList.remove('hidden');
+    anim.open = true;
+    return;
+  }
+  anim.src = src;
+  if (fmt) anim.fmt = fmt;
+  anim.info = await window.api.animateInfo();
+  if (!anim.info.live && anim.fmt === 'live') anim.fmt = 'gif';
+  $('animSrc').src = src;
+  $('animPrompt').value = '';
+  $('animBody').classList.remove('hidden');
+  $('animResult').classList.add('hidden');
+  $('animResult').innerHTML = '';
+  $('animMsg').className = 'form-msg';
+  $('animMsg').textContent = '';
+  $('animGo').classList.remove('hidden');
+  $('animGo').disabled = false;
+  $('animCancel').textContent = T('cancel');
+  animRender();
+  m.classList.remove('hidden');
+  anim.open = true;
+  setTimeout(() => $('animPrompt').focus(), 50);
+}
+function onAnimateProgress(e) {
+  if (e.rid !== anim.rid) return;
+  const txt = e.stage === 'submit' ? T('animSubmitting') : e.stage === 'convert' ? T('animConverting') : T('animProgress', { p: e.pct || 0 });
+  $('animMsg').className = 'form-msg';
+  $('animMsg').textContent = txt;
+}
+async function animGo() {
+  if (anim.busy) return;
+  const info = anim.info || {};
+  anim.busy = true;
+  $('animGo').disabled = true;
+  try {
+    // GIF / 实况照片要 ffmpeg：第一次一键装（装在 Shuttle 自己的目录里）
+    if (anim.fmt !== 'mp4' && !info.ffmpeg) {
+      $('animMsg').textContent = T('animInstallingFfmpeg');
+      const r = await window.api.canvasInstallFfmpeg();
+      if (r?.error) throw new Error(T('canvasFfmpegFailed', { e: r.error }));
+      info.ffmpeg = true;
+    }
+    anim.rid = Date.now().toString(36);
+    $('animMsg').textContent = T('animSubmitting');
+    const r = await window.api.animateStart({ src: anim.src, prompt: $('animPrompt').value.trim(), duration: anim.dur, format: anim.fmt, rid: anim.rid });
+    if (!r?.ok) throw new Error(r?.error || T('animFail'));
+    animShowResult(r);
+  } catch (e) {
+    $('animMsg').className = 'form-msg err';
+    $('animMsg').textContent = e.message;
+    $('animGo').disabled = false;
+  } finally {
+    anim.busy = false;
+  }
+}
+function animShowResult(r) {
+  const main = r.gif || r.liveJpg || r.video;
+  const media = r.gif ? `<img src="${fileUrl(r.gif)}" alt="" />` : r.liveJpg ? `<div class="anim-live"><video src="${fileUrl(r.liveMov)}" autoplay muted loop playsinline></video><span class="anim-badge">${esc(T('animLiveBadge'))}</span></div>` : `<video src="${fileUrl(r.video)}" controls autoplay muted loop playsinline></video>`;
+  const note = r.convertError ? T('animConvertFailKept', { msg: r.convertError }) : r.gif ? T('animDoneGif', { mb: (r.bytes / 1048576).toFixed(1) }) : r.liveJpg ? T('animDoneLive') : T('animDoneMp4');
+  $('animBody').classList.add('hidden');
+  const box = $('animResult');
+  box.classList.remove('hidden');
+  box.innerHTML = `<div class="anim-media">${media}</div><p class="hint">${esc(note)}</p>
+    <div class="row anim-acts"><button type="button" class="small" id="animOpenF">${esc(T('animOpen'))}</button><button type="button" class="small" id="animReveal">${esc(T(navigator.platform.startsWith('Mac') ? 'imgReveal' : 'imgRevealWin'))}</button></div>`;
+  $('animOpenF').onclick = () => window.api.animateOpen(main);
+  $('animReveal').onclick = () => window.api.animateReveal(main);
+  $('animMsg').textContent = '';
+  $('animGo').classList.add('hidden');
+  $('animCancel').textContent = T('animDone');
+  if (!anim.open) showToast(T('animDoneToast'), 'ok');
+}
+/** 生成好的视频卡片下面：存为 GIF / 实况照片（本机转换，不花额度） */
+function animConvertButtons(absPath) {
+  const out = [];
+  const mk = (fmt, label) => {
+    const b = document.createElement('button');
+    b.textContent = T(label);
+    b.onclick = async () => {
+      if (b.disabled) return;
+      b.disabled = true;
+      const old = b.textContent;
+      b.textContent = T('animConverting');
+      try {
+        let r = await window.api.animateConvert(absPath, fmt);
+        if (r?.needFfmpeg) {
+          const ins = await window.api.canvasInstallFfmpeg();
+          if (ins?.error) throw new Error(T('canvasFfmpegFailed', { e: ins.error }));
+          r = await window.api.animateConvert(absPath, fmt);
+        }
+        if (!r?.ok) throw new Error(r?.error || T('animFail'));
+        const f = r.gif || r.liveJpg;
+        showToast(T(fmt === 'gif' ? 'animSavedGif' : 'animSavedLive', { path: f }), 'ok');
+        window.api.animateReveal(f);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        b.disabled = false;
+        b.textContent = old;
+      }
+    };
+    out.push(b);
+  };
+  mk('gif', 'animToGif');
+  if (navigator.platform.startsWith('Mac')) mk('live', 'animToLive');
+  return out;
+}
+window.openAnimate = openAnimate;
+window.animConvert = (p, fmt) => window.api.animateConvert(p, fmt);
+
 // ---------- 对话里的图片：悬停显示「复制 / 另存为」，右键弹出菜单 ----------
 {
   const IMG_SEL = '#log img.gen-img, #log .imgs img';
   const bar = document.createElement('div');
   bar.className = 'img-actions hidden';
-  bar.innerHTML = `<button type="button" data-act="copy" title="${esc(T('imgCopy'))}"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button><button type="button" data-act="save" title="${esc(T('imgSaveAs'))}"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></button>`;
+  bar.innerHTML = `<button type="button" data-act="copy" title="${esc(T('imgCopy'))}"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button><button type="button" data-act="save" title="${esc(T('imgSaveAs'))}"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></button><button type="button" data-act="anim" class="ia-anim" title="${esc(T('animBtnTip'))}"><svg viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg><span>${esc(T('animBtn'))}</span></button>`;
   document.body.appendChild(bar);
   let target = null;
   const place = () => {
@@ -6114,7 +6291,10 @@ $('shotBtn').title = T('screenshotBtn') + (navigator.platform.startsWith('Mac') 
   bar.addEventListener('click', async (e) => {
     const b = e.target.closest('button');
     if (!b || !target) return;
-    if (b.dataset.act === 'copy') {
+    if (b.dataset.act === 'anim') {
+      bar.classList.add('hidden');
+      openAnimate(target.src);
+    } else if (b.dataset.act === 'copy') {
       const ok = await window.api.imageCopy(target.src);
       showToast(T(ok ? 'imgCopied' : 'imgCopyFail'), ok ? 'ok' : 'error');
     } else window.api.imageSave(target.src);
