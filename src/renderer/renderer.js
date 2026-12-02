@@ -5839,6 +5839,19 @@ init();
       if (sec >= MAX_SEC) stop();
     }, 250);
   }
+  // 不识别、直接丢掉（误触：按住 Option / Alt 时又按了别的键、切走了窗口）
+  function cancel() {
+    if (!rec) return;
+    const r = rec;
+    rec = null;
+    clearInterval(r.timer);
+    try {
+      r.node.disconnect();
+      r.stream.getTracks().forEach((t) => t.stop());
+      r.ctx.close();
+    } catch {}
+    setUi('idle');
+  }
   async function stop() {
     if (!rec) return;
     const r = rec;
@@ -5878,22 +5891,44 @@ init();
     }
   }
   btn.onclick = () => (rec ? stop() : start());
-  // 按住 Option / Alt 0.4 秒开始录音，松开结束（只在输入框里、且没有按其他键时生效）
+  // 点麦克风不抢输入框的焦点：不然识别失败后焦点留在按钮上，之后按回车 / 空格又会打开麦克风
+  btn.addEventListener('mousedown', (e) => e.preventDefault());
+  // 按住 Option / Alt 0.6 秒开始录音，松开结束。只在输入框里、单独按 Option / Alt 时生效；
+  // 按住期间按了别的键（Option+方向键、Alt+Tab 切窗口）、点了鼠标、窗口失去焦点，都算误触：不录 / 录了也丢掉
   let holdTimer = null;
   let holding = false;
-  $('input').addEventListener('keydown', (e) => {
-    if (e.key !== 'Alt' || e.repeat || rec || busy) {
-      if (e.key !== 'Alt') clearTimeout(holdTimer);
-      return;
+  const abortHold = () => {
+    clearTimeout(holdTimer);
+    holdTimer = null;
+    if (holding) {
+      holding = false;
+      cancel();
     }
+  };
+  $('input').addEventListener('keydown', (e) => {
+    if (e.key !== 'Alt' || e.repeat || e.ctrlKey || e.metaKey || e.shiftKey || rec || busy) return;
+    clearTimeout(holdTimer);
     holdTimer = setTimeout(() => {
+      holdTimer = null;
+      if (!document.hasFocus() || document.activeElement !== $('input')) return;
       holding = true;
-      start();
-    }, 400);
+      start().then(() => !holding && cancel()); // 申请麦克风期间已经松开 / 误触：丢掉
+    }, 600);
   });
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key !== 'Alt' && (holdTimer || holding)) abortHold();
+    },
+    true
+  );
+  window.addEventListener('mousedown', () => (holdTimer || holding) && abortHold(), true);
+  window.addEventListener('blur', abortHold);
+  document.addEventListener('visibilitychange', () => document.hidden && abortHold());
   window.addEventListener('keyup', (e) => {
     if (e.key !== 'Alt') return;
     clearTimeout(holdTimer);
+    holdTimer = null;
     if (holding) {
       holding = false;
       stop();
