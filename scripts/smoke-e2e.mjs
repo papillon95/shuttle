@@ -1,0 +1,183 @@
+// 端到端冒烟测试：启动一个真的 Shuttle（开发代码），用 Chrome 调试协议把关键功能走一遍。发版前跑一次。
+//
+//   node scripts/smoke-e2e.mjs                 # 不调用模型（不花额度）：界面、渲染、设置、画布、快捷键、输入框候选
+//   node scripts/smoke-e2e.mjs --chat          # 再加真实对话：发消息、停止后保留已写内容、插话（会花少量额度）
+//
+// 用的数据目录：环境变量 SHUTTLE_SMOKE_PROFILE（默认 ~/.shuttle-admin-profile，需要已登录）。
+// 测试自己建的对话、画布项目，结束时都会删掉；同一个数据目录的 Shuttle 不能同时开着（会自动关掉再测）。
+import { spawn, execSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PROFILE = process.env.SHUTTLE_SMOKE_PROFILE || path.join(os.homedir(), '.shuttle-admin-profile');
+const PORT = Number(process.env.SHUTTLE_SMOKE_PORT || 9373);
+const WITH_CHAT = process.argv.includes('--chat');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- 启动 ----------
+// 只关本项目开发版的 Electron（node_modules 里那个），不会碰正式安装的 Shuttle
+const DEV_ELECTRON = path.join(ROOT, 'node_modules', 'electron', 'dist');
+function killDev() {
+  if (process.platform === 'win32') return;
+  try {
+    execSync(`pkill -f "${DEV_ELECTRON}"`, { stdio: 'ignore' });
+  } catch {}
+}
+killDev(); // 同一个数据目录的旧实例先关掉（两个实例不能共用一个数据目录）
+await sleep(1500);
+const app = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['electron', '.', `--remote-debugging-port=${PORT}`], {
+  cwd: ROOT,
+  env: { ...process.env, AGENT_USER_DATA: PROFILE },
+  stdio: 'ignore',
+});
+let ws;
+let seq = 0;
+const pending = new Map();
+async function connect() {
+  for (let i = 0; i < 60; i++) {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
+      const t = list.find((x) => x.type === 'page' && /renderer[\\/]index\.html/.test(x.url));
+      if (t) {
+        ws = new WebSocket(t.webSocketDebuggerUrl);
+        await new Promise((r, j) => ((ws.onopen = r), (ws.onerror = j)));
+        ws.onmessage = (e) => {
+          const m = JSON.parse(e.data);
+          pending.get(m.id)?.(m);
+          pending.delete(m.id);
+        };
+        return;
+      }
+    } catch {}
+    await sleep(500);
+  }
+  throw new Error('客户端没有启动起来');
+}
+/** 在界面里执行一段代码（可以 await），返回结果 */
+async function run(js) {
+  const id = ++seq;
+  const p = new Promise((r) => pending.set(id, r));
+  ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression: `(async()=>{${js}})()`, awaitPromise: true, returnByValue: true } }));
+  const m = await p;
+  if (m.result?.exceptionDetails) throw new Error(m.result.exceptionDetails.exception?.description || m.result.exceptionDetails.text);
+  return m.result?.result?.value;
+}
+
+// ---------- 用例 ----------
+let failed = 0;
+const results = [];
+async function check(name, fn) {
+  const t0 = Date.now();
+  try {
+    const r = await fn();
+    if (r !== true) throw new Error(typeof r === 'string' ? r : JSON.stringify(r));
+    results.push(`ok   - ${name} (${Date.now() - t0}ms)`);
+  } catch (e) {
+    failed++;
+    results.push(`FAIL - ${name}: ${String(e.message || e).slice(0, 300)}`);
+  }
+  console.log(results[results.length - 1]);
+}
+const cleanup = { convs: new Set(), projects: new Set() };
+
+try {
+  await connect();
+  // 等界面初始化完（登录信息、对话列表）
+  for (let i = 0; i < 40; i++) {
+    if (await run(`return typeof currentUser !== 'undefined' && !!currentUser && document.querySelectorAll('.conv').length >= 0 && typeof newChatIn === 'function'`).catch(() => false)) break;
+    await sleep(300);
+  }
+  await run(`window.__smokeErrs = []; addEventListener('error', (e) => __smokeErrs.push(e.message)); addEventListener('unhandledrejection', (e) => __smokeErrs.push(String(e.reason))); return true`);
+
+  await check('已登录、界面正常启动', () => run(`return !!currentUser && !!document.getElementById('input') || '没有登录：先在这个数据目录里登录一次'`));
+
+  await check('Markdown：公式、表格、待办、金额不误判、代码块里不渲染', () =>
+    run(`const h = md('面积 $\\\\pi r^2$\\n\\n| a | b |\\n|---|---|\\n| \`x \\\\| y\` | 2 |\\n\\n- [x] 完成\\n\\n苹果 $5，香蕉 $10\\n\\n\`$x$\`');
+      const ok = h.includes('<math') && h.includes('<table') && h.includes('task-item') && h.includes('苹果 $5') && h.includes('<code>$x$</code>') && h.includes('x | y');
+      return ok || h.slice(0, 400);`));
+
+  await check('设置：每个页面都能打开、没有报错', () =>
+    run(`for (const tab of ['account','models','behavior','safety','appearance','mcp','remote','experts','schedules','usage','feedback','data','about']) { openSettings(tab); await new Promise(r => setTimeout(r, 250)); }
+      document.getElementById('settingsModal').classList.add('hidden');
+      return __smokeErrs.length === 0 || __smokeErrs.join(' | ');`));
+
+  await check('输入框：/ 弹出命令列表，Esc 关闭', () =>
+    run(`await newChatIn(''); const ta = $('input'); ta.focus(); ta.value = '/'; ta.selectionStart = ta.selectionEnd = 1; ta.dispatchEvent(new Event('input'));
+      await new Promise(r => setTimeout(r, 120)); const n = document.querySelectorAll('.cmp-sug .pick-item').length;
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); ta.value = '';
+      return (n >= 5 && !document.querySelector('.cmp-sug')) || ('命令数 ' + n);`));
+
+  await check('打开不存在的对话：提示、不报错', () =>
+    run(`const before = __smokeErrs.length; await openConv('zzsmokemissing'); await new Promise(r => setTimeout(r, 200));
+      return (__smokeErrs.length === before && [...document.querySelectorAll('.toast')].some(t => t.textContent.includes(T('convMissing')))) || __smokeErrs.slice(before).join(' | ') || '没有提示';`));
+
+  const pid = await run(`const p = (await window.api.canvasCall('create', '冒烟测试-临时')).data; await window.api.canvasCall('addShot', p.id, { title: '二' }); return p.id`);
+  cleanup.projects.add(pid);
+  await check('画布：打开、卡片、适应全部、快捷键缩放', () =>
+    run(`await canvasUI.open('${pid}'); await new Promise(r => setTimeout(r, 500)); const st = canvasUI.state; document.activeElement?.blur();
+      const K = (key, o = {}) => document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...o }));
+      const cards = document.querySelectorAll('.cv-card[data-id]').length; K('='); const zin = st.zoom; K('0'); const fit = st.zoom;
+      return (cards === 2 && zin > 1 && fit <= 1) || { cards, zin, fit };`));
+  await check('画布：勾选后按 Delete 弹出应用内确认框，Esc 关闭', () =>
+    run(`const cb = document.querySelector('.cv-card[data-id] .cvc-sel input'); cb.focus(); cb.click(); await new Promise(r => setTimeout(r, 120));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })); await new Promise(r => setTimeout(r, 150));
+      const shown = !document.getElementById('cvModal').classList.contains('hidden');
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); await new Promise(r => setTimeout(r, 100));
+      return (shown && document.getElementById('cvModal').classList.contains('hidden') && canvasUI.state.open) || { shown };`));
+  await check('画布：设置盖在上面时 Esc 只关设置', () =>
+    run(`openSettings('about'); await new Promise(r => setTimeout(r, 200)); document.activeElement?.blur();
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); await new Promise(r => setTimeout(r, 150));
+      const ok = document.getElementById('settingsModal').classList.contains('hidden') && canvasUI.state.open; canvasUI.close(); return ok || '画布被一起关了';`));
+
+  await check('侧栏快捷键：Mac 认 ⌘B、不认 Ctrl+B', () =>
+    run(`if (!/Mac/.test(navigator.platform)) return true; const c0 = document.body.classList.contains('side-collapsed');
+      const K = (o) => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', bubbles: true, cancelable: true, ...o }));
+      K({ ctrlKey: true }); const a = document.body.classList.contains('side-collapsed') !== c0; K({ metaKey: true }); const b = document.body.classList.contains('side-collapsed') !== c0; if (b) K({ metaKey: true });
+      return (!a && b) || { ctrlB: a, cmdB: b };`));
+
+  if (WITH_CHAT) {
+    const wait = `const tw = Date.now(); await new Promise(r => setTimeout(r, 1500)); while (running && Date.now() - tw < 120000) await new Promise(r => setTimeout(r, 300));`;
+    await check('对话：发消息能收到回复', async () => {
+      const r = await run(`await newChatIn(''); $('input').value = '只回复两个字：正常'; await submit(); ${wait} return { id: currentConvId, text: [...document.querySelectorAll('.msg.assistant')].pop()?.textContent || '' }`);
+      cleanup.convs.add(r.id);
+      return r.text.includes('正常') || r.text.slice(0, 80) || '没有回复';
+    });
+    await check('对话：停止后保留已写内容（标记已停止）', async () => {
+      const r = await run(`await newChatIn(''); $('input').value = '按顺序列出中国历史朝代，每个写两句话'; await submit();
+        const t0 = Date.now(); while (([...document.querySelectorAll('.msg.assistant')].pop()?.textContent.length || 0) < 120 && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 100));
+        window.api.stop(currentConvId); await new Promise(r => setTimeout(r, 1500));
+        const c = await window.api.openConv(currentConvId); return { id: currentConvId, last: c.messages[c.messages.length - 1] };`);
+      cleanup.convs.add(r.id);
+      return (r.last?.role === 'assistant' && r.last.stopped === true && r.last.content.length > 50) || JSON.stringify(r.last || {}).slice(0, 200);
+    });
+    await check('对话：回答中途插话，马上按新要求重来', async () => {
+      const r = await run(`await newChatIn(''); $('input').value = '用 5 段话介绍咖啡的历史，每段 100 字'; await submit();
+        const t0 = Date.now(); while (([...document.querySelectorAll('.msg.assistant')].pop()?.textContent.length || 0) < 120 && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 100));
+        $('input').value = '改成只要 1 句英文'; await submit(); ${wait}
+        const c = await window.api.openConv(currentConvId); return { id: currentConvId, roles: c.messages.map(m => m.role + (m.stopped ? '!' : '') + (m.steer ? '^' : '')) };`);
+      cleanup.convs.add(r.id);
+      return r.roles.join(',') === 'system,user,assistant!,user^,assistant' || r.roles.join(',');
+    });
+  }
+
+  await check('全程没有界面报错', () => run(`return __smokeErrs.length === 0 || __smokeErrs.join(' | ')`));
+} catch (e) {
+  failed++;
+  console.log('FAIL - 运行出错：' + e.message);
+} finally {
+  // ---------- 清理测试数据 ----------
+  try {
+    for (const id of cleanup.projects) await run(`await window.api.canvasCall('remove', '${id}'); return true`);
+    for (const id of cleanup.convs) await run(`await window.api.deleteConv('${id}'); return true`);
+    await run(`canvasUI.close(); await newChatIn(''); return true`);
+  } catch {}
+  try {
+    ws?.close();
+  } catch {}
+  app.kill();
+  killDev();
+}
+console.log(failed ? `\n${failed} 项失败` : '\n全部通过');
+process.exit(failed ? 1 : 0);

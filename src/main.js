@@ -1207,13 +1207,19 @@ const EXPECTED_PLATFORM_ERRORS = /quota|balance|insufficient|plan|level|unauthor
 function reportRunError(e, settings) {
   if (e instanceof PlatformError && EXPECTED_PLATFORM_ERRORS.test(e.code || '')) return;
   const model = settings?.useOwnKey ? `own:${settings.provider}/${settings.models?.[settings.provider] || ''}` : `platform:${effectivePlatformModel(settings) || ''}`;
-  errlog.report('agent', e, { model, code: e.code || undefined });
+  errlog.report('agent', e, { model, code: e.code || undefined, ...(e.raw ? { raw: e.raw } : {}) });
 }
 class PlatformError extends Error {
   constructor(code, data) {
-    super(T('err_' + code) !== 'err_' + code ? T('err_' + code) : code);
-    this.code = code;
+    // 服务器的业务错误码都是 snake_case（quota_exceeded 这种）；不是的话是服务器内部异常的原文（比如 Java 报错），
+    // 不给用户看原文，按「服务器出错」处理（会自动重试），原文留着写日志
+    const raw = String(code ?? '');
+    // 中文的是写给用户看的提示，照常显示
+    const c = /^[a-z][a-z0-9_]*$/.test(raw) || /[\u4e00-\u9fa5]/.test(raw) ? raw : 'server_error';
+    super(T('err_' + c) !== 'err_' + c ? T('err_' + c) : c);
+    this.code = c;
     this.data = data;
+    if (c !== raw) this.raw = raw.slice(0, 300);
   }
 }
 
@@ -4458,11 +4464,14 @@ async function runLoop(settings, c, msgs, userText, signal) {
             send({ type: 'catalog-changed', convId: null });
             continue;
           }
-          // 网络断了、流中途断开、厂商临时出错：等一会儿自动重试，最多 RETRY_TRANSIENT 次；额度、会员、登录这类不重试
-          if (attempt >= RETRY_TRANSIENT || !transientError(e)) throw e;
+          // 网络断了、流中途断开、厂商临时出错：等一会儿自动重试，最多 RETRY_TRANSIENT 次；额度、会员、登录这类不重试。
+          // 我们自己的服务器回 502 / 503 / 504：多半是正在重启（部署要半分钟左右），多等几次，总共约 45 秒
+          const restarting = !settings.useOwnKey && /\b50[234]\b/.test(String(e.message || ''));
+          const waits = restarting ? [3000, 8000, 15000, 20000] : [3000, 8000];
+          if (attempt >= waits.length || !transientError(e)) throw e;
           send({ type: 'assistant-discard' });
           send({ type: 'status', text: T('autoRetry', { n: attempt + 1 }) });
-          await new Promise((r) => setTimeout(r, [3000, 8000][attempt] || 8000));
+          await new Promise((r) => setTimeout(r, waits[attempt]));
           if (signal.aborted) throw new DOMException('aborted', 'AbortError');
         } finally {
           signal.removeEventListener('abort', onStop);
@@ -5014,7 +5023,13 @@ ipcMain.handle('conv:open', (_e, id) => {
   // 正在运行的对话用内存里的（文件可能还没写到最新），并带上正在生成的文字
   const r = runs.get(id);
   if (!r) flushConvs(id);
-  const c = r ? r.conv : JSON.parse(fs.readFileSync(path.join(CONV_DIR(), String(id).replace(/[^a-z0-9]/gi, '') + '.json'), 'utf8'));
+  let c;
+  try {
+    c = r ? r.conv : JSON.parse(fs.readFileSync(path.join(CONV_DIR(), String(id).replace(/[^a-z0-9]/gi, '') + '.json'), 'utf8'));
+  } catch {
+    // 文件不在了（别的设备上删了又同步过来、被手动删掉）或者坏了：告诉界面，别抛错
+    return { missing: true, id };
+  }
   conv = c;
   browser.refresh(); // 浏览器面板换成这个对话自己的页面（没开过就收起来）
   if (r) return { ...c, cpOrdinals: cpVisList(c), running: true, partial: r.partial, partialThink: r.partialThink || '', thinkAt: r.thinkAt || 0, pendingConfirms: [...confirmConv].filter(([, cid]) => cid === id).map(([cid]) => cid) };

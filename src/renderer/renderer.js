@@ -1474,6 +1474,12 @@ $('archBack').onclick = () => {
 async function openConv(id) {
   const c = await window.api.openConv(id);
   if (!c) return;
+  if (c.missing) {
+    showToast(T('convMissing'), 'info');
+    if (currentConvId === id) clearLog();
+    refreshConvs();
+    return;
+  }
   currentConvId = c.id;
   unreadConvs.delete(c.id);
   if (c.workspaceMissing) {
