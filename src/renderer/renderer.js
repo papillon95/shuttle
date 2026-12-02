@@ -1716,6 +1716,14 @@ try {
 }
 $('sideToggle').onclick = () => setSideCollapsed(!document.body.classList.contains('side-collapsed'));
 $('sideNew').onclick = () => $('newBtn').click();
+// Ctrl+`：打开 / 收起终端（两个系统都是 Ctrl，和 VS Code 一样；按钮平时隐藏着，这是不用找按钮的入口）
+document.addEventListener('keydown', (e) => {
+  if (!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || (e.key !== '`' && e.code !== 'Backquote')) return;
+  if (document.querySelector('.modal:not(.hidden)')) return;
+  if (e.target?.closest?.('.xterm')) return; // 终端里按的：终端自己已经处理了，别再切换一次
+  e.preventDefault();
+  $('termBtn').click();
+});
 // 收起 / 展开侧栏：Mac 上 ⌘B，Windows 上 Ctrl+B。焦点在终端里时不拦（Ctrl+B 是命令行常用键：光标左移、tmux 前缀）
 document.addEventListener('keydown', (e) => {
   const isMac = /Mac/.test(navigator.platform);
@@ -2192,9 +2200,28 @@ const SLASH_CMDS = [
   { k: 'compact', run: () => compactNowCmd() },
   { k: 'export', run: () => currentConvId ? exportConvCmd(currentConvId) : showToast(T('exportEmpty'), 'info') },
   { k: 'folder', run: () => $('wsBtn').click() },
+  { k: 'browser', run: () => openBrowserPane() },
+  { k: 'terminal', run: () => $('termBtn').click() },
   { k: 'attach', run: () => $('attachBtn').click() },
   { k: 'settings', run: () => openSettings() },
 ];
+let pluginCmds = [];
+async function refreshPluginCmds() {
+  try {
+    pluginCmds = (await window.api.pluginsCommands()) || [];
+  } catch {
+    pluginCmds = [];
+  }
+}
+refreshPluginCmds();
+function insertSlashCmd(name) {
+  const ta = $('input');
+  ta.value = '/' + name + ' ' + ta.value.replace(/^\s+/, '');
+  ta.selectionStart = ta.selectionEnd = name.length + 2;
+  autosizeInput();
+  updateSendBtn();
+  ta.focus();
+}
 async function compactNowCmd() {
   if (running) return showToast(T('ctxBusy'));
   showToast(T('ctxCompacting'), 'info');
@@ -2295,6 +2322,12 @@ async function updateCmpSug() {
     cmpSug.items = SLASH_CMDS.filter((c) => !c.ws || settings.workspace)
       .map((c) => ({ c, main: '/' + c.k + '  ' + T('slash_' + c.k), sub: T('slashD_' + c.k) }))
       .filter((x) => !q || x.c.k.startsWith(q) || T('slash_' + x.c.k).toLowerCase().includes(q));
+    // 插件的快捷命令：选中后把「/命令 」放进输入框，接着打参数，回车发送
+    for (const pc of pluginCmds) {
+      const full = pluginCmds.filter((x) => x.name === pc.name).length > 1 ? pc.plugin + ':' + pc.name : pc.name;
+      if (q && !full.startsWith(q) && !pc.pluginName.toLowerCase().includes(q)) continue;
+      cmpSug.items.push({ c: { k: full, run: () => insertSlashCmd(full) }, main: '/' + full + '  ' + pc.pluginName, sub: pc.description || T('pluginCmdHint') });
+    }
     cmpSug.cur = 0;
     cmpSug.nav = false;
     return drawCmpSug();
@@ -2702,6 +2735,12 @@ window.api.onEvent((evt) => {
       clearTimeout(quotaTimer);
       quotaTimer = setTimeout(refreshQuota, 1500);
       break;
+    case 'plugins-changed':
+      refreshPluginCmds();
+      break;
+    case 'plugin-progress':
+      if (!$('pluginModal').classList.contains('hidden')) $('pluginMsg').textContent = T('skillProgress', { done: evt.done, total: evt.total });
+      break;
     case 'skill-progress':
       if ($('skillMsg') && !$('skillModal').classList.contains('hidden')) $('skillMsg').textContent = T('skillProgress', { done: evt.done, total: evt.total });
       break;
@@ -2890,11 +2929,18 @@ function renderSide() {
   for (const t of terms.values()) termRenderTab(t);
   $('browserBtn').classList.toggle('on', sideOpen && sideView === 'browser');
   $('termBtn').classList.toggle('on', sideOpen && sideView === 'term');
+  updatePaneButtons();
   applyBrowserSuspend();
   requestAnimationFrame(() => {
     syncBrowserBounds();
     if (sideView === 'term') termFitActive();
   });
+}
+// 顶栏的「浏览器」「终端」按钮：用到时才显示（和 Claude 一样）。
+// 浏览器：这个对话开着网页时；终端：有终端标签时。没用到时可以用 /browser、/terminal 或 Ctrl+` 打开
+function updatePaneButtons() {
+  $('browserBtn').classList.toggle('hidden', !browserOpen);
+  $('termBtn').classList.toggle('hidden', !terms.size);
 }
 function showSide(view) {
   sideOpen = true;
@@ -3090,6 +3136,12 @@ function termAdd(tab, buffer) {
   });
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== 'keydown' || !(e.metaKey || e.ctrlKey)) return true;
+    // Ctrl+`：在终端里也能收起终端（不然会被终端当成控制字符吃掉）
+    if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '`' || e.code === 'Backquote')) {
+      e.preventDefault();
+      $('termBtn').click();
+      return false;
+    }
     // 有选中文字时 Cmd/Ctrl+C 复制，没选中时照常发给终端（中断程序）
     if (e.key === 'c' && term.hasSelection()) {
       navigator.clipboard.writeText(term.getSelection()).catch(() => {});
@@ -3141,6 +3193,7 @@ function termAdd(tab, buffer) {
   const t = { term, fit, search, el, tabEl, tab };
   terms.set(tab.id, t);
   termRenderTab(t);
+  updatePaneButtons();
   return t;
 }
 function termStartRename(id) {
@@ -3182,6 +3235,7 @@ function termRemove(id) {
   t.el.remove();
   t.tabEl.remove();
   terms.delete(id);
+  updatePaneButtons();
   if (termActive !== id) return;
   termActive = null;
   termHideQuote();
@@ -5001,6 +5055,7 @@ function installRuntime(rt) {
 }
 function onRuntimeInstall(evt) {
   installProgress[evt.runtime] = evt;
+  if (evt.phase === 'done' && connMode === 'plugin') refreshPlugins().then(renderConnectors); // 装好后自动检查的命令就有了
   renderConnectors();
   renderMcpList();
   renderMcpBanners();
@@ -5222,7 +5277,7 @@ async function confirmSendSecret(text) {
 let connList = [];
 let connConfig = {};
 let connTab = 'discover';
-let connMode = 'mcp'; // mcp 连接器 / skill 技能
+let connMode = 'mcp'; // mcp 连接器 / skill 技能 / plugin 插件
 let skillList = [];
 const skillBusy = new Set();
 let connCat = 'all';
@@ -5246,6 +5301,7 @@ async function openConnectors(tab) {
   connTab = tab || connTab;
   $('connModal').classList.remove('hidden');
   refreshSkills().then(() => connMode === 'skill' && renderConnectors());
+  if (connMode === 'plugin') refreshPlugins().then(renderConnectors);
   const r = await window.api.connectorList(false);
   applyConnData(r);
   renderConnectors();
@@ -5273,9 +5329,11 @@ function renderConnectors() {
   document.querySelectorAll('#connModes button').forEach((b) => b.classList.toggle('active', b.dataset.mode === connMode));
   $('connCustom').classList.toggle('hidden', connMode !== 'mcp');
   $('skillInstallBtn').classList.toggle('hidden', connMode !== 'skill');
-  $('connSearch').placeholder = T(connMode === 'skill' ? 'skillSearch' : 'connSearch');
-  document.querySelector('#connTabs [data-ctab=mine]').textContent = T(connMode === 'skill' ? 'skillMine' : 'connMine');
+  $('pluginInstallBtn').classList.toggle('hidden', connMode !== 'plugin');
+  $('connSearch').placeholder = T(connMode === 'skill' ? 'skillSearch' : connMode === 'plugin' ? 'pluginSearch' : 'connSearch');
+  document.querySelector('#connTabs [data-ctab=mine]').textContent = T(connMode === 'skill' ? 'skillMine' : connMode === 'plugin' ? 'pluginMine' : 'connMine');
   if (connMode === 'skill') return renderSkills();
+  if (connMode === 'plugin') return renderPlugins();
   document.querySelectorAll('#connTabs button').forEach((b) => b.classList.toggle('active', b.dataset.ctab === connTab));
   $('connCats').classList.toggle('hidden', connTab !== 'discover');
   $('connCats').innerHTML = CONN_CATS.filter((c) => c === 'all' || c === 'featured' || connList.some((x) => x.category === c))
@@ -5412,7 +5470,7 @@ function renderSkills() {
     el.className = 'conn-item';
     el.innerHTML = `${connIcon(cat ? { ...cat, name: s.title } : { name: s.title, color: '#64748B' })}
       <div class="conn-body">
-        <div class="conn-name">${esc(s.title)} <span class="conn-tag">${esc(T(s.source === 'shuttle' ? 'skillSourceShuttle' : 'skillSourceExternal'))}</span>${s.enabled ? '' : ` <span class="conn-tag">${esc(T('skillDisabled'))}</span>`}</div>
+        <div class="conn-name">${esc(s.title)} <span class="conn-tag">${esc(s.source === 'plugin' ? T('skillFromPlugin', { name: s.plugin || '' }) : T(s.source === 'shuttle' ? 'skillSourceShuttle' : 'skillSourceExternal'))}</span>${s.enabled ? '' : ` <span class="conn-tag">${esc(T('skillDisabled'))}</span>`}</div>
         <div class="conn-desc" title="${esc(s.description)}">${esc(s.description)}</div>
         <div class="conn-meta"><a class="c-open">${esc(T('skillOpen'))}</a></div>
       </div>
@@ -5453,6 +5511,7 @@ document.querySelectorAll('#connModes button').forEach((b) => (b.onclick = async
   connTab = 'discover';
   connCat = 'all';
   if (connMode === 'skill') await refreshSkills();
+  if (connMode === 'plugin') await refreshPlugins();
   renderConnectors();
 }));
 $('skillInstallBtn').onclick = () => {
@@ -5481,6 +5540,214 @@ $('skillGo').onclick = async () => {
   } else {
     $('skillMsg').className = 'form-msg err';
     $('skillMsg').textContent = T('skillInstallFail', { msg: r?.error || '' });
+  }
+};
+
+// ---------- 插件 ----------
+let pluginList = [];
+let pluginMarket = [];
+let pluginMarketFailed = false;
+const pluginBusy = new Set();
+async function refreshPlugins() {
+  const [mine, market] = await Promise.all([window.api.pluginsList(), window.api.pluginsMarket()]);
+  pluginList = mine.plugins || [];
+  pluginMarket = market.plugins || [];
+  pluginMarketFailed = !!market.loadFailed;
+}
+const plName = (p) => (lang() === 'en' && p.displayNameEn) || p.displayName || p.name;
+const plDesc = (p) => (lang() === 'en' && p.descriptionEn) || p.description || '';
+// 插件里有什么：连接器 / 技能 / 命令 / 自动检查
+function pluginParts(p) {
+  const out = [];
+  if (p.mcp?.length) out.push(T('pluginPartMcp', { n: p.mcp.length }));
+  if (p.skills?.length) out.push(T('pluginPartSkill', { n: p.skills.length }));
+  if (p.commands?.length) out.push(p.commands.map((c) => '/' + c.name).join(' '));
+  if (p.hooks) out.push(T('pluginPartHook'));
+  if (p.instructions) out.push(T('pluginPartInstr'));
+  return out;
+}
+// 插件是不是真的在起作用：连接器的状态（实时，跟着 mcp-status 更新）+ 自动检查要用的命令在不在
+function pluginHealth(p) {
+  if (!p.enabled) return null;
+  const sts = (p.mcp || []).map((n) => mcpStatus.find((s) => s.name === n)).filter(Boolean);
+  const miss = sts.find((s) => s.status === 'missing' || s.status === 'installing') || (p.hooksMissing || [])[0];
+  if (miss) {
+    const rt = miss.missing || miss.runtime;
+    const busy = miss.status === 'installing' || (installProgress[rt] && !['done', 'error'].includes(installProgress[rt].phase));
+    return { cls: 'warn', text: busy ? T('pluginInstallingRt', { runtime: miss.runtimeName }) : T('pluginNeedRt', { runtime: miss.runtimeName }), install: !busy && miss.canInstall ? rt : null };
+  }
+  const bad = sts.find((s) => s.status === 'error');
+  if (bad) return { cls: 'err', text: T('pluginMcpError', { msg: String(bad.error || '').split('\n')[0].slice(0, 120) }), retry: bad.name };
+  if (sts.some((s) => s.status === 'starting')) return { cls: 'starting', text: T('pluginStarting') };
+  if (sts.length < (p.mcp || []).length) return { cls: 'starting', text: T('pluginStarting') };
+  return { cls: 'ok', text: T('pluginRunning') };
+}
+function renderPlugins() {
+  document.querySelectorAll('#connTabs button').forEach((b) => b.classList.toggle('active', b.dataset.ctab === connTab));
+  $('connCats').classList.add('hidden');
+  const q = $('connSearch').value.trim().toLowerCase();
+  const match = (...vals) => !q || vals.some((v) => (v || '').toLowerCase().includes(q));
+  const grid = $('connGrid');
+  if (connTab === 'discover') {
+    if (pluginMarketFailed && !pluginMarket.length) {
+      grid.innerHTML = `<div class="conn-empty">${esc(T('connLoadFailed'))}</div>`;
+      return;
+    }
+    const items = pluginMarket.filter((p) => match(p.name, p.displayName, p.displayNameEn, p.description, p.descriptionEn, p.author));
+    grid.innerHTML = items.length ? '' : `<div class="conn-empty">${esc(T('connEmpty'))}</div>`;
+    for (const p of items) {
+      const mine = pluginList.find((x) => x.name === p.name);
+      const canUpdate = mine && p.version && mine.version && p.version !== mine.version;
+      const el = document.createElement('div');
+      el.className = 'conn-item';
+      const busy = pluginBusy.has(p.source);
+      el.innerHTML = `${connIcon({ ...p, name: plName(p) })}
+        <div class="conn-body">
+          <div class="conn-name">${esc(plName(p))} ${mine ? `<span class="conn-tag ok">${esc(T('skillInstalledTag'))}</span>` : ''}</div>
+          ${busy ? `<div class="conn-state"><span class="dot starting"></span>${esc(T('skillDownloading'))}</div>` : ''}
+          <div class="conn-desc" title="${esc(plDesc(p))}">${esc(plDesc(p))}</div>
+          <div class="conn-meta">${p.author ? esc(T('connBy', { who: p.author })) : ''}${p.version ? ' · v' + esc(p.version) : ''}</div>
+        </div>
+        <div class="conn-act">${busy ? '' : !mine ? `<button class="primary conn-plus" title="${esc(T('connAdd'))}">+</button>` : canUpdate ? `<button class="ghost small p-up">${esc(T('pluginUpdate'))}</button>` : ''}</div>`;
+      el.querySelector('.conn-plus')?.addEventListener('click', () => startPluginInstall(p.source));
+      el.querySelector('.p-up')?.addEventListener('click', () => startPluginInstall(p.source));
+      grid.appendChild(el);
+    }
+    return;
+  }
+  const items = pluginList.filter((p) => match(p.name, plName(p), p.description));
+  grid.innerHTML = items.length ? '' : `<div class="conn-empty">${esc(T(q ? 'connEmpty' : 'pluginMineEmpty'))}</div>`;
+  for (const p of items) {
+    const m = pluginMarket.find((x) => x.name === p.name);
+    const el = document.createElement('div');
+    el.className = 'conn-item';
+    el.innerHTML = `${connIcon(m ? { ...m, name: plName(p) } : { name: plName(p), color: '#7C3AED' })}
+      <div class="conn-body">
+        <div class="conn-name">${esc(plName(p))}${p.version ? ` <span class="conn-tag">v${esc(p.version)}</span>` : ''}${p.enabled ? '' : ` <span class="conn-tag">${esc(T('skillDisabled'))}</span>`}</div>
+        ${(() => {
+          const h = pluginHealth(p);
+          if (!h) return '';
+          return `<div class="conn-state"><span class="dot ${h.cls === 'ok' ? 'ready' : h.cls === 'err' ? 'error' : h.cls === 'warn' ? 'missing' : 'starting'}"></span>${esc(h.text)}${h.install ? ` <a class="p-rt" data-rt="${esc(h.install)}">${esc(T('mcpOneClick'))}</a>` : ''}${h.retry ? ` <a class="p-retry" data-n="${esc(h.retry)}">${esc(T('pluginRetry'))}</a>` : ''}</div>`;
+        })()}
+        <div class="conn-desc" title="${esc(plDesc(p))}">${esc(plDesc(p))}</div>
+        <div class="conn-meta">${esc(pluginParts(p).join(' · '))}</div>
+        <div class="conn-meta">${p.origin ? `<a class="p-up">${esc(T('pluginUpdate'))}</a> · ` : ''}<a class="c-open">${esc(T('skillOpen'))}</a></div>
+      </div>
+      <div class="conn-act">
+        <button class="ghost small s-tg">${esc(T(p.enabled ? 'skillDisable' : 'skillEnable'))}</button>
+        <button class="ghost small s-rm">${esc(T('skillRemove'))}</button>
+      </div>`;
+    el.querySelector('.c-open').onclick = () => window.api.pluginsOpen(p.name);
+    el.querySelector('.p-rt')?.addEventListener('click', (e) => installRuntime(e.target.dataset.rt));
+    el.querySelector('.p-retry')?.addEventListener('click', async (e) => {
+      mcpStatus = await window.api.mcpRestart(e.target.dataset.n);
+      renderConnectors();
+    });
+    el.querySelector('.p-up')?.addEventListener('click', () => startPluginInstall(p.origin));
+    el.querySelector('.s-tg').onclick = async () => {
+      const r = await window.api.pluginsToggle(p.name, !p.enabled);
+      if (r.ok === false) showToast(r.error);
+      else pluginList = r.plugins;
+      refreshSkills();
+      renderConnectors();
+    };
+    el.querySelector('.s-rm').onclick = async () => {
+      if (!confirm(T('pluginRemoveConfirm', { name: plName(p) }))) return;
+      const r = await window.api.pluginsRemove(p.name);
+      if (r.ok === false) showToast(r.error);
+      else pluginList = r.plugins;
+      refreshSkills();
+      renderConnectors();
+    };
+    grid.appendChild(el);
+  }
+}
+// 安装 / 更新：先下载读清单，把「里面有什么、会在电脑上运行哪些命令」给用户看，确认后才装
+let pluginPending = null; // { id }
+function pluginModalReset() {
+  if (pluginPending) window.api.pluginsCancel(pluginPending.id);
+  pluginPending = null;
+  $('pluginStep1').classList.remove('hidden');
+  $('pluginStep2').classList.add('hidden');
+  $('pluginPick').classList.remove('hidden');
+  $('pluginGo').textContent = T('pluginNext');
+  $('pluginGo').disabled = false;
+  $('pluginMsg').className = 'form-msg';
+  $('pluginMsg').textContent = '';
+}
+function startPluginInstall(source) {
+  pluginModalReset();
+  $('pluginSource').value = source || '';
+  $('pluginModal').classList.remove('hidden');
+  if (source) $('pluginGo').click();
+  else setTimeout(() => $('pluginSource').focus(), 50);
+}
+function showPluginReview(r) {
+  const p = r.plugin;
+  const parts = pluginParts(p);
+  const runs = r.run || [];
+  $('pluginStep1').classList.add('hidden');
+  $('pluginPick').classList.add('hidden');
+  const box = $('pluginStep2');
+  box.classList.remove('hidden');
+  box.innerHTML = `<h3>${esc(T(r.update ? 'pluginReviewUpdate' : 'pluginReviewTitle', { name: plName(p) }))}</h3>
+    <p class="hint">${esc(plDesc(p))}</p>
+    <div class="plugin-kv">${p.author ? `<div><b>${esc(T('pluginAuthor'))}</b>${esc(p.author)}</div>` : ''}${p.version ? `<div><b>${esc(T('pluginVersion'))}</b>${esc(p.version)}</div>` : ''}
+    <div><b>${esc(T('pluginContains'))}</b>${esc(parts.join(' · ') || T('pluginNothing'))}</div></div>
+    ${runs.length ? `<div class="plugin-run"><div class="plugin-run-t">${esc(T('pluginWillRun'))}</div>${runs.map((x) => `<code>${esc(x.line)}</code>`).join('')}<div class="hint">${esc(T('pluginTrustHint'))}</div></div>` : ''}
+    ${p.warnings?.length ? `<div class="hint">${esc(T('pluginUnsupported', { what: p.warnings.join(', ') }))}</div>` : ''}`;
+  $('pluginGo').textContent = T(r.update ? 'pluginUpdate' : 'skillInstallBtn');
+  $('pluginMsg').textContent = '';
+}
+$('pluginInstallBtn').onclick = () => startPluginInstall('');
+$('pluginCancel').onclick = () => {
+  pluginModalReset();
+  $('pluginModal').classList.add('hidden');
+};
+$('pluginPick').onclick = async () => {
+  const dir = await window.api.pluginsPickLocal();
+  if (dir) $('pluginSource').value = dir;
+};
+$('pluginGo').onclick = async () => {
+  const go = $('pluginGo');
+  if (go.disabled) return;
+  go.disabled = true;
+  try {
+    if (!pluginPending) {
+      const src = $('pluginSource').value.trim();
+      if (!src) return;
+      $('pluginMsg').className = 'form-msg';
+      $('pluginMsg').textContent = T('skillDownloading');
+      pluginBusy.add(src);
+      renderConnectors();
+      const r = await window.api.pluginsPrepare(src).finally(() => (pluginBusy.delete(src), renderConnectors()));
+      if ($('pluginModal').classList.contains('hidden')) return r.ok && window.api.pluginsCancel(r.id);
+      if (!r.ok) {
+        $('pluginMsg').className = 'form-msg err';
+        $('pluginMsg').textContent = T('pluginInstallFail', { msg: r.error || '' });
+        return;
+      }
+      pluginPending = { id: r.id };
+      showPluginReview(r);
+      return;
+    }
+    const r = await window.api.pluginsInstall(pluginPending.id);
+    pluginPending = null;
+    if (!r.ok) {
+      $('pluginMsg').className = 'form-msg err';
+      $('pluginMsg').textContent = T('pluginInstallFail', { msg: r.error || '' });
+      return;
+    }
+    pluginList = r.plugins;
+    $('pluginModal').classList.add('hidden');
+    pluginModalReset();
+    showToast(T('pluginInstalled', { name: plName(pluginList.find((x) => x.name === r.name) || { name: r.name }) }), 'ok');
+    refreshSkills();
+    connMode = 'plugin';
+    connTab = 'mine';
+    renderConnectors();
+  } finally {
+    go.disabled = false;
   }
 };
 

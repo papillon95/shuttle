@@ -26,12 +26,12 @@ const id = process.env.COS_SECRET_ID || yamlValue(cfg, ['tencent', 'cos'], 'secr
 const key = process.env.COS_SECRET_KEY || yamlValue(cfg, ['tencent', 'cos'], 'secret-key');
 if (!id || !key) throw new Error('缺少 COS 密钥');
 const cos = new COS({ SecretId: id, SecretKey: key });
-const TYPES = { gz: 'application/gzip', mp4: 'video/mp4', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
+const TYPES = { zip: 'application/zip', json: 'application/json', gz: 'application/gzip', mp4: 'video/mp4', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
 const args = process.argv.slice(2);
 if (!args.length || args.length % 2) throw new Error('用法：node scripts/upload-site-asset.mjs <本地文件> <COS 路径> ...');
 for (let i = 0; i < args.length; i += 2) {
   const [file, rel] = [args[i], args[i + 1].replace(/^\/+/, '')];
   const k = `${(process.env.COS_PREFIX || 'shuttle/site/').replace(/\/?$/, '/')}${rel}`;
-  await cos.uploadFile({ Bucket: BUCKET, Region: REGION, Key: k, FilePath: file, SliceSize: 8 * 1024 * 1024, ContentType: TYPES[file.split('.').pop().toLowerCase()] || 'application/octet-stream', CacheControl: 'public, max-age=2592000' });
+  await cos.uploadFile({ Bucket: BUCKET, Region: REGION, Key: k, FilePath: file, SliceSize: 8 * 1024 * 1024, ContentType: TYPES[file.split('.').pop().toLowerCase()] || 'application/octet-stream', CacheControl: process.env.COS_CACHE || 'public, max-age=2592000' });
   console.log(`已上传 ${(fs.statSync(file).size / 1048576).toFixed(1)} MB → ${BASE}${k}`);
 }

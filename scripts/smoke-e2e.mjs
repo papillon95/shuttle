@@ -110,6 +110,13 @@ try {
       ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); ta.value = '';
       return (n >= 5 && !document.querySelector('.cmp-sug')) || ('命令数 ' + n);`));
 
+  await check('插件：页面能打开，已装插件的命令出现在 / 列表、状态不报错', () =>
+    run(`const before = __smokeErrs.length; connMode = 'plugin'; await openConnectors('mine'); await new Promise(r => setTimeout(r, 800));
+      const list = (await window.api.pluginsList()).plugins || []; const cmds = await window.api.pluginsCommands();
+      const cards = document.querySelectorAll('#connGrid .conn-item').length; $('connModal').classList.add('hidden'); connMode = 'mcp';
+      const bad = list.filter((p) => p.enabled && pluginHealth(p)?.cls === 'err').map((p) => p.name);
+      return (__smokeErrs.length === before && cards === list.length && cmds.length === list.filter((p) => p.enabled).reduce((n, p) => n + p.commands.length, 0) && !bad.length) || JSON.stringify({ errs: __smokeErrs.slice(before), cards, n: list.length, bad });`));
+
   await check('打开不存在的对话：提示、不报错', () =>
     run(`const before = __smokeErrs.length; await openConv('zzsmokemissing'); await new Promise(r => setTimeout(r, 200));
       return (__smokeErrs.length === before && [...document.querySelectorAll('.toast')].some(t => t.textContent.includes(T('convMissing')))) || __smokeErrs.slice(before).join(' | ') || '没有提示';`));

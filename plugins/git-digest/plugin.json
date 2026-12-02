@@ -1,0 +1,12 @@
+{
+  "name": "git-digest",
+  "displayName": "Git 改动小结",
+  "displayNameEn": "Git Digest",
+  "version": "1.0.0",
+  "description": "看看项目最近改了什么：提交记录、改动最多的文件、待办（TODO / FIXME）分布，一句 /digest 就生成改动小结。只读，不会改你的仓库。",
+  "descriptionEn": "See what changed in the project lately: commits, the most-changed files, TODO / FIXME spots. Type /digest for a change summary. Read-only.",
+  "author": "Shuttle",
+  "mcpServers": {
+    "git": { "command": "node", "args": ["${PLUGIN_DIR}/server.js"] }
+  }
+}

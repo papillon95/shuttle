@@ -17,8 +17,10 @@ const { execFile } = require('child_process');
 const isWin = process.platform === 'win32';
 let managedDir = path.join(os.homedir(), '.shuttle-skills');
 
-function init({ dir }) {
+let extraDirs = () => []; // 插件带的技能目录：[{ dir, plugin }]（main.js 注入）
+function init({ dir, extra }) {
   if (dir) managedDir = dir;
+  if (extra) extraDirs = extra;
 }
 
 // ---------- SKILL.md 解析 ----------
@@ -86,13 +88,17 @@ function readSkillMeta(dir, source) {
 // 每一步都会问好几次有哪些技能：5 秒内直接用上次扫描的结果（安装、删除技能时清掉）
 let listCache = null;
 function list(disabled = []) {
-  const key = disabled.join('\n');
+  let extra = [];
+  try {
+    extra = extraDirs();
+  } catch {}
+  const key = disabled.join('\n') + '|' + extra.map((x) => x.dir).join('|');
   if (listCache && listCache.key === key && Date.now() - listCache.at < 5000) return listCache.out.map((x) => ({ ...x }));
-  const out = scanList(disabled);
+  const out = scanList(disabled, extra);
   listCache = { key, at: Date.now(), out };
   return out.map((x) => ({ ...x }));
 }
-function scanList(disabled) {
+function scanList(disabled, extra = []) {
   const seen = new Set();
   const out = [];
   const add = (dir, source) => {
@@ -102,7 +108,17 @@ function scanList(disabled) {
     out.push({ ...s, enabled: !disabled.includes(s.name) });
   };
   for (const d of findSkillDirs(managedDir)) add(d, 'shuttle');
+  // 插件带的技能：跟着插件启停，在技能列表里也能单独停用，但不能单独删除
+  for (const x of extra) for (const d of findSkillDirs(x.dir)) {
+    const before = out.length;
+    add(d, 'plugin');
+    if (out.length > before) out[out.length - 1].plugin = x.plugin;
+  }
   return out;
+}
+/** 扫一个目录里的技能（插件用来列出自己带了哪些技能） */
+function scanDir(root) {
+  return findSkillDirs(root).map((d) => readSkillMeta(d, 'plugin')).filter(Boolean);
 }
 
 /** 读取技能：默认读 SKILL.md；file 是技能目录里的相对路径 */
@@ -171,13 +187,17 @@ async function download(u, dest) {
   return buf.length;
 }
 // 只下载 SKILL.md 所在目录的文件（不拉整个仓库）
-async function fetchGithub(g, tmp, onProgress) {
+function fetchGithub(g, tmp, onProgress) {
+  return fetchGithubDir(g, tmp, onProgress, (paths) => paths.some((p) => /(^|\/)SKILL\.md$/i.test(p)), 'no SKILL.md found at this location');
+}
+// 下载 GitHub 仓库里某个目录的文件；check(相对仓库根目录的路径列表) 不通过就不下载
+async function fetchGithubDir(g, tmp, onProgress, check, notFound = 'nothing to install at this location') {
   const info = g.branch ? null : await getJson(`https://api.github.com/repos/${g.owner}/${g.repo}`);
   const branch = g.branch || info.default_branch;
   const tree = await getJson(`https://api.github.com/repos/${g.owner}/${g.repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`);
   const prefix = g.path ? g.path + '/' : '';
   const blobs = (tree.tree || []).filter((t) => t.type === 'blob' && (prefix ? t.path.startsWith(prefix) : true));
-  if (!blobs.some((b) => /(^|\/)SKILL\.md$/i.test(b.path))) throw new Error('no SKILL.md found at this location');
+  if (check && !check(blobs.map((b) => b.path))) throw new Error(notFound);
   if (blobs.length > MAX_FILES) throw new Error(`too many files (${blobs.length})`);
   let total = 0;
   for (let i = 0; i < blobs.length; i++) {
@@ -256,9 +276,9 @@ async function installInner(source, onProgress) {
 function remove(name) {
   listCache = null;
   const s = list().find((x) => x.name === name && x.source === 'shuttle');
-  if (!s) return false;
+  if (!s || !s.dir.startsWith(managedDir + path.sep)) return false;
   fs.rmSync(s.dir, { recursive: true, force: true });
   return true;
 }
 
-module.exports = { init, list, read, files, install, remove, parseFrontmatter, parseGithub };
+module.exports = { init, list, read, files, install, remove, parseFrontmatter, parseGithub, download, extractZip, fetchGithubDir, scanDir, clearCache: () => (listCache = null) };

@@ -249,6 +249,8 @@ async function openStdio(s, gen) {
   proc.stdout.setEncoding('utf8');
   proc.stdout.on('data', (chunk) => {
     buf += chunk;
+    // 一直不换行的输出（服务出了问题在狂打日志）：别让它把内存吃光
+    if (buf.length > 8 * 1024 * 1024 && buf.indexOf('\n') < 0) buf = '';
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, i).trim();
@@ -269,10 +271,12 @@ async function openStdio(s, gen) {
   proc.on('exit', (code) => {
     if (gen !== s.gen) return;
     s.transport = null;
+    const wasReady = s.status === 'ready';
     const tail = (s.stderr || '').trim().split('\n').slice(-6).join('\n');
     // 127（shell）/ 9009（cmd）= 找不到命令，多半是 npx 里又调用了没装的东西
     if ((code === 127 || code === 9009) && runtime) return setStatus(s, 'missing', tail, runtime);
     setStatus(s, 'error', `exited (${code})${tail ? '\n' + tail : ''}`);
+    if (wasReady) revive(s);
   });
   s.transport = {
     kind: 'stdio',
@@ -340,6 +344,22 @@ function openRemote(s, gen) {
   return true;
 }
 
+// 用着用着崩了的本地服务：自动重启（10 分钟内最多 3 次，间隔越来越长），免得一个偶发崩溃让连接器 / 插件一直不能用
+function revive(s) {
+  const now = Date.now();
+  s.crashes = (s.crashes || []).filter((t) => now - t < 600000);
+  if (s.crashes.length >= 3) return;
+  s.crashes.push(now);
+  const gen = s.gen;
+  setTimeout(() => {
+    if (servers.get(s.name) === s && s.gen === gen && s.status === 'error') start(s);
+  }, 1500 * s.crashes.length).unref?.();
+}
+/** 找命令：和启动本地服务时一样的 PATH（Shuttle 装的运行环境 + 用户 shell 里的 PATH）。插件的自动检查也用这个 */
+async function resolveCommand(command) {
+  const PATH = await fullPath();
+  return { exe: which(expandHome(command), PATH), PATH, runtime: runtimeOf(command) };
+}
 async function start(s) {
   const cfg = s.config;
   s.tools = [];
@@ -634,4 +654,4 @@ function init(opts = {}) {
 }
 const setLang = (l) => (lang = l === 'en' ? 'en' : 'zh');
 
-module.exports = { init, setLang, waitSettled, lazyServers, findTools, callByName, apply, restart, restartMissing, markInstalling, stopAll, login, logout, status, toolDefinitions, isMcpTool, lookup, call, RUNTIMES };
+module.exports = { resolveCommand, init, setLang, waitSettled, lazyServers, findTools, callByName, apply, restart, restartMissing, markInstalling, stopAll, login, logout, status, toolDefinitions, isMcpTool, lookup, call, RUNTIMES };

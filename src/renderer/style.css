@@ -1532,3 +1532,12 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 .empty-feats .ef { border: 1px dashed var(--border); background: transparent; color: var(--text-soft); border-radius: 999px; padding: 5px 12px; font-size: 12.5px; cursor: pointer; }
 .empty-feats .ef:hover { border-style: solid; border-color: var(--accent); color: var(--accent); }
 .onboard-card:has(.ob-grid3) { width: min(820px, calc(100vw - 48px)); max-width: none; }
+
+/* 安装插件：确认页 */
+.plugin-card { width: min(560px, calc(100vw - 32px)); }
+.plugin-kv { display: grid; gap: 4px; font-size: 13px; margin: 8px 0; }
+.plugin-kv b { display: inline-block; min-width: 48px; color: var(--muted); font-weight: 400; margin-right: 8px; }
+.plugin-run { margin: 10px 0; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg2, rgba(127,127,127,.06)); }
+.plugin-run-t { font-size: 13px; margin-bottom: 6px; }
+.plugin-run code { display: block; font-size: 12px; padding: 3px 0; word-break: break-all; white-space: pre-wrap; }
+.plugin-run .hint { margin-top: 6px; }
