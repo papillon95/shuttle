@@ -1345,6 +1345,8 @@ async function callModel(settings, signal, c) {
   // 思考档位：平台模式交给服务端翻译（x_effort）；自己的 Key 直连厂商，这里按厂商翻译，不认的话去掉重试并记住
   const effortKey = `${baseUrl}|${model}`;
   let effort = settings.useOwnKey ? (effortOff.has(effortKey) ? {} : effortParams(settings.effort, baseUrl, model)) : { x_effort: settings.effort || 'standard' };
+  // 这个对话刚从第三方线路收到过乱码：一段时间内让服务器直接走自有线路
+  if (!settings.useOwnKey && c && (noThirdConv.get(c.id) || 0) > Date.now()) effort = { ...effort, x_no_third: true };
   // 请求流式返回时顺便要 token 用量（stream_options）；个别厂商不认这个参数，就去掉重试一次并记住
   const post = (withUsage) =>
     fetch(`${baseUrl}/chat/completions`, {
@@ -4677,6 +4679,16 @@ function abortPromise(signal) {
 }
 // ---------- 不卡壳：临时故障自动重试、说了要做却停下时提醒继续 ----------
 const RETRY_TRANSIENT = 2;
+/**
+ * 模型把工具调用记录当文字写出来了（不是在回答，也没真正调用工具）：第三方中转把工具历史转成纯文本时，模型会照着学，
+ * 输出「The assistant previously attempted action 41 for this user task with arguments {...}」这样的句子
+ */
+const LEAKED_TOOL_TEXT = /\bThe assistant previously attempted action \d+\b|^\s*<(function_calls|tool_call|invoke)\b|^\s*\[TOOL_CALLS\]/i;
+function looksLikeLeakedToolText(text) {
+  return LEAKED_TOOL_TEXT.test(String(text || '').slice(0, 2000));
+}
+// 对话 id → 到期时间：这段时间里这个对话走自有线路（第三方刚回过乱码）
+const noThirdConv = new Map();
 /** 值得自动重试的错误：网络、超时、流中断、厂商临时出错、空回复；额度、会员、登录、参数错误不重试 */
 function transientError(e) {
   if (!e || e.name === 'AbortError') return false;
@@ -4750,6 +4762,15 @@ async function runLoop(settings, c, msgs, userText, signal) {
         if (rr) rr.callAbort = callAbort;
         try {
           called = await callModel(settings, callAbort.signal, c);
+          // 线路把工具调用记录当文字写了出来（比如「The assistant previously attempted action 41 ...」）、没真正调用工具：
+          // 丢掉这次回复，换自有线路（不走第三方中转）重来一次
+          if (!called.msg.tool_calls?.length && looksLikeLeakedToolText(called.msg.content) && attempt < 2) {
+            errlog.report('agent', { message: 'leaked tool text' }, { model: settings.useOwnKey ? settings.provider : effectivePlatformModel(settings), head: String(called.msg.content).slice(0, 120) });
+            if (!settings.useOwnKey) noThirdConv.set(c.id, Date.now() + 15 * 60000);
+            send({ type: 'assistant-discard' });
+            send({ type: 'status', text: T('autoRetry', { n: attempt + 1 }) });
+            continue;
+          }
           // 空回复（没文字也没工具调用）：多半是厂商偶发抽风，重来一次通常就好，别让用户对着空白重问
           if (!called.msg.tool_calls?.length && !String(called.msg.content || '').trim() && attempt < RETRY_TRANSIENT) {
             send({ type: 'assistant-discard' });
