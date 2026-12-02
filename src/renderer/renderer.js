@@ -105,6 +105,10 @@ function clearLog() {
   $('emptyWsChange').onclick = () => $('wsBtn').click();
   toolEls = {};
   thinkingEl = null;
+  hiddenUsers = 0;
+  renderedConv = null;
+  clearInterval(thinkTimer);
+  thinkEl = null;
   $('usage').textContent = '';
   renderCtx(null);
 }
@@ -138,8 +142,9 @@ function append(el) {
   $('emptyHint')?.remove();
   const log = $('log');
   log.insertBefore(el, thinkingEl && thinkingEl.parentNode ? thinkingEl : null);
-  scrollToEnd();
+  if (!bulkRender) scrollToEnd(); // 一次画很多条时（打开对话）每加一条都去读高度会反复强制排版，最后统一滚一次
 }
+var bulkRender = false;
 function addMsg(cls, html) {
   const d = document.createElement('div');
   d.className = 'msg ' + cls;
@@ -151,6 +156,8 @@ function addMsg(cls, html) {
 const USER_ACT_ICONS = {
   copy: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
   resend: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 21v-5h5"/></svg>',
+  fork: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10"/><path d="M18 9c0 5-6 4-12 8"/></svg>',
+  swap: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M21 3l-7 7"/><path d="M8 21H3v-5"/><path d="M3 21l7-7"/></svg>',
   edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
 };
 /** payload：{ text, images: [dataURL], files: [{name, path, size}] } */
@@ -172,18 +179,108 @@ function addUserMsg(html, payload) {
 }
 // 助手回复下面的「复制」「有问题」：回答不对、没做完、报错时点一下，带上对话发给我们
 const BAD_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 14V2"/><path d="M9 18.1 10 14H4.2a2 2 0 0 1-1.9-2.6l2.3-7A2 2 0 0 1 6.5 3H17v11l-4.3 6.5a1.5 1.5 0 0 1-2.7-.9z"/></svg>';
+// ---------- 通用弹出菜单（样式沿用下拉框的 .pick-pop）：items = [{ group } | { label, value, on, disabled, title }] ----------
+let popMenuClose = null;
+function popMenu(anchor, items, onPick, { up = false } = {}) {
+  popMenuClose?.();
+  const pop = document.createElement('div');
+  pop.className = 'pick-pop';
+  for (const it of items) {
+    const d = document.createElement('div');
+    if (it.group) {
+      d.className = 'pick-group';
+      d.textContent = it.group;
+    } else {
+      d.className = 'pick-item' + (it.on ? ' on' : '') + (it.disabled ? ' disabled' : '');
+      d.innerHTML = '<span class="pick-label"></span>';
+      d.querySelector('.pick-label').textContent = it.label;
+      if (it.title) d.title = it.title;
+      d.onmouseenter = () => d.classList.add('kb');
+      d.onmouseleave = () => d.classList.remove('kb');
+      if (!it.disabled) d.onclick = () => (close(), onPick(it.value));
+    }
+    pop.appendChild(d);
+  }
+  document.body.appendChild(pop);
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - pop.offsetWidth - 8)) + 'px';
+  const below = window.innerHeight - r.bottom - 12;
+  const above = r.top - 12;
+  const goUp = up ? above > 160 || above > below : below < 240 && above > below;
+  pop.style.maxHeight = Math.min(420, goUp ? above : below) + 'px';
+  if (goUp) pop.style.bottom = window.innerHeight - r.top + 6 + 'px';
+  else pop.style.top = r.bottom + 6 + 'px';
+  pop.classList.add(goUp ? 'up' : 'down');
+  const onDown = (e) => !pop.contains(e.target) && !anchor.contains(e.target) && close();
+  const onKey = (e) => e.key === 'Escape' && (e.preventDefault(), close());
+  let closed = false;
+  setTimeout(() => !closed && document.addEventListener('mousedown', onDown, true), 0);
+  document.addEventListener('keydown', onKey, true);
+  function close() {
+    closed = true;
+    pop.remove();
+    document.removeEventListener('mousedown', onDown, true);
+    document.removeEventListener('keydown', onKey, true);
+    if (popMenuClose === close) popMenuClose = null;
+  }
+  popMenuClose = close;
+  return close;
+}
+/** 分叉：从这条回复所在的那一轮往前的内容复制成新对话并打开（原对话不变） */
+async function forkAt(replyEl) {
+  if (!currentConvId) return;
+  if (runningConvs.has(currentConvId)) return showToast(T('forkBusy'), 'info');
+  let u = replyEl.previousElementSibling;
+  while (u && !u.classList.contains('user')) u = u.previousElementSibling;
+  const ord = u ? userOrdinal(u) : -1;
+  if (ord < 0) return;
+  const r = await window.api.forkConv(currentConvId, ord);
+  if (!r?.ok) return showToast(T('forkFail'), 'error');
+  await openConv(r.id);
+  refreshConvs();
+  showToast(T('forkDone'), 'ok');
+}
+/** 「换个模型重答」：列出顶部下拉框里的所有模型（含本机 AI 工具），选中后切过去并重新回答最后一个问题 */
+function openRegenModelMenu(btn) {
+  if (running) return showToast(T('editBusy'), 'info');
+  const sel = $('modelSel');
+  const cur = currentModelValue();
+  const items = [];
+  for (const g of sel.children) {
+    if (g.tagName !== 'OPTGROUP') continue;
+    items.push({ group: g.label });
+    for (const o of g.children) items.push({ label: o.textContent, value: o.value, on: o.value === cur, title: o.title });
+  }
+  popMenu(btn, items, async (v) => {
+    if (v !== cur) {
+      sel.value = v;
+      if (!(await pickModel(v))) return;
+    }
+    // 本机 AI 工具：先确认能用（装了、登录了），不能用就不发
+    if (v.startsWith('X::')) {
+      const id = v.slice(3);
+      await checkChatExpert(id, false);
+      if (expertHealth[id] && !expertHealth[id].ok) return;
+    }
+    const users = $('log').querySelectorAll('.msg.user');
+    const last = users[users.length - 1];
+    if (last?._payload) rewindAndSend(last, last._payload);
+  });
+}
 function addReplyActs(el, text) {
   if (!el || !String(text || '').trim()) return;
   if (el.nextElementSibling?.classList.contains('reply-acts')) el.nextElementSibling.remove();
   const acts = document.createElement('div');
   acts.className = 'reply-acts';
-  acts.innerHTML = `<button type="button" class="ra-copy" title="${esc(T('copy'))}">${USER_ACT_ICONS.copy}</button><button type="button" class="ra-regen" title="${esc(T('regenTip'))}">${USER_ACT_ICONS.resend}</button><button type="button" class="ra-bad" title="${esc(T('fbReplyTip'))}">${BAD_ICON}<span>${esc(T('fbReplyBtn'))}</span></button>`;
+  acts.innerHTML = `<button type="button" class="ra-copy" title="${esc(T('copy'))}">${USER_ACT_ICONS.copy}</button><button type="button" class="ra-regen" title="${esc(T('regenTip'))}">${USER_ACT_ICONS.resend}</button><button type="button" class="ra-model" title="${esc(T('regenModelTip'))}">${USER_ACT_ICONS.swap}<span>${esc(T('regenModelBtn'))}</span></button><button type="button" class="ra-fork" title="${esc(T('forkTip'))}">${USER_ACT_ICONS.fork}</button><button type="button" class="ra-bad" title="${esc(T('fbReplyTip'))}">${BAD_ICON}<span>${esc(T('fbReplyBtn'))}</span></button>`;
   acts.querySelector('.ra-copy').onclick = () => navigator.clipboard.writeText(text).then(() => showToast(T('copied'), 'info'));
   acts.querySelector('.ra-regen').onclick = () => {
     const users = $('log').querySelectorAll('.msg.user');
     const last = users[users.length - 1];
     if (last?._payload) rewindAndSend(last, last._payload);
   };
+  acts.querySelector('.ra-fork').onclick = () => forkAt(el);
+  acts.querySelector('.ra-model').onclick = (e) => openRegenModelMenu(e.currentTarget);
   acts.querySelector('.ra-bad').onclick = () => openReplyFeedback(text);
   document.querySelectorAll('.reply-acts.latest').forEach((x) => x.classList.remove('latest'));
   acts.classList.add('latest');
@@ -226,7 +323,8 @@ function resendUser(payload) {
 }
 /** 这条用户消息是对话里的第几条（从 0 数，和主进程的计数一致） */
 function userOrdinal(el) {
-  return [...$('log').querySelectorAll('.msg.user')].indexOf(el);
+  const i = [...$('log').querySelectorAll('.msg.user')].indexOf(el);
+  return i < 0 ? -1 : i + hiddenUsers;
 }
 /** 改写提问 / 重新回答：对话退回到这条消息之前，再把（改过的）内容发出去 */
 async function rewindAndSend(el, payload, restoreFiles) {
@@ -322,16 +420,23 @@ function fmtSizeShort(n) {
   n = Number(n) || 0;
   return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
 }
+/** 用户消息文字：开头「> 」引用的几行（引用追问）显示成引用块 */
+function userTextHtml(t) {
+  const m = /^((?:> ?[^\n]*(?:\n|$))+)\s*/.exec(String(t || ''));
+  if (!m) return esc(t);
+  const q = m[1].replace(/\n$/, '').split('\n').map((l) => l.replace(/^> ?/, '')).join('\n');
+  return `<div class="uq">${esc(q)}</div>` + esc(String(t).slice(m[0].length));
+}
 function userHtml(content, files) {
   if (files?.length) {
-    if (typeof content === 'string') return esc(content) + fileChips(files);
+    if (typeof content === 'string') return userTextHtml(content) + fileChips(files);
     return userHtml(content) + fileChips(files);
   }
-  if (typeof content === 'string') return esc(content);
+  if (typeof content === 'string') return userTextHtml(content);
   const text = content.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
   const imgs = content.filter((p) => p.type === 'image_url' && /^data:image\//.test(p.image_url?.url || ''));
   return (
-    esc(text) +
+    userTextHtml(text) +
     (imgs.length ? `<div class="imgs">${imgs.map((p) => `<img src="${esc(p.image_url.url)}" alt="">`).join('')}</div>` : '')
   );
 }
@@ -614,7 +719,17 @@ function renderTool(evt) {
   if (evt.status === 'done') {
     const failed = /^(错误|用户拒绝|已中断|Error|User rejected|Interrupted)/.test(evt.result);
     el.querySelector('.st').textContent = failed ? '⚠️' : '✓';
-    el.querySelector('pre').textContent = evt.result;
+    // 结果全文等展开时再放进去：长对话里几百个折叠着的工具结果，一次全塞进页面很占内存、打开也慢
+    const pre = el.querySelector('pre');
+    pre.textContent = '';
+    el._result = evt.result;
+    const fill = () => {
+      if (el._result == null) return;
+      pre.textContent = el._result;
+      el._result = null;
+    };
+    if (el.open) fill();
+    else el.addEventListener('toggle', fill, { once: true });
     // 改了文件：标题后面显示 +几 -几，展开就是逐行对比（改动不多时默认展开）
     if (evt.diff && evt.diff.rows?.length && !failed && !el.querySelector('.diff')) {
       el.querySelector('summary').insertAdjacentHTML('beforeend', `<span class="dstat"><b class="a">+${evt.diff.add}</b> <b class="d">-${evt.diff.del}</b></span>`);
@@ -934,13 +1049,94 @@ $('expertAllowEdits').onchange = async (e) => {
 
 // 把保存的消息历史重新渲染出来
 let toolDiffsOf = null; // 当前对话里改文件的逐行对比（callId -> {rows, add, del}），渲染历史时用
+// 长对话：打开时只画最后一段（按用户消息切开），更早的点顶部按钮再画，避免几百个工具卡片一次全画出来卡住
+const RENDER_TAIL = 80;
+let renderedConv = null; // { messages, start, calls }
+let hiddenUsers = 0; // 没画出来的那段里有几条（会显示成气泡的）用户消息：算消息序号时补上
+const visibleUser = (m) => m.role === 'user' && !m.expertAsk && !m.autoContinue;
 function renderMessages(messages, compact, toolDiffs) {
   toolDiffsOf = toolDiffs || null;
   setSuggestion('');
   hideLongBanner();
   clearLog();
+  let start = 0;
+  if (messages.length > RENDER_TAIL * 1.5) {
+    for (let i = messages.length - RENDER_TAIL; i > 1; i--) if (visibleUser(messages[i])) {
+      start = i;
+      break;
+    }
+  }
   const calls = {};
-  for (let i = 0; i < messages.length; i++) {
+  renderedConv = { messages, compact, start, calls };
+  hiddenUsers = 0;
+  if (start > 0) {
+    let lastPlan = null;
+    for (let i = 0; i < start; i++) {
+      const m = messages[i];
+      if (visibleUser(m)) hiddenUsers++;
+      for (const c of m.tool_calls || []) if (c.function?.name === 'update_plan') lastPlan = c;
+    }
+    if (lastPlan) {
+      try {
+        renderPlan(JSON.parse(lastPlan.function.arguments || '{}').items);
+      } catch {}
+    }
+    addLoadEarlier();
+  }
+  renderRange(messages, start, messages.length, compact, calls, false);
+  if (planAllDone()) clearPlanDock();
+  renderExpertBar();
+}
+function addLoadEarlier() {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.id = 'loadEarlier';
+  b.className = 'load-earlier';
+  b.textContent = T('loadEarlier', { n: renderedConv.start });
+  b.onclick = showEarlier;
+  $('log').prepend(b);
+}
+/** 把更早的一段画出来：先照常追加到末尾，再整体挪到最前面；滚动位置保持不动 */
+function showEarlier() {
+  const rc = renderedConv;
+  if (!rc || rc.start <= 0) return;
+  const log = $('log');
+  let from = 0;
+  for (let i = rc.start - RENDER_TAIL * 2; i > 1; i--) if (visibleUser(rc.messages[i])) {
+    from = i;
+    break;
+  }
+  const keepFromBottom = log.scrollHeight - log.scrollTop;
+  const before = new Set(log.children);
+  const stick = stickBottom;
+  stickBottom = false;
+  // 画旧消息时 addUserMsg / addReplyActs 会把「最新」标记挪到旧消息上：记下来，画完还原
+  const latest = [...log.querySelectorAll('.user-acts.latest, .reply-acts.latest')];
+  renderRange(rc.messages, from, rc.start, rc.compact, rc.calls, true);
+  log.querySelectorAll('.user-acts.latest, .reply-acts.latest').forEach((x) => x.classList.remove('latest'));
+  latest.forEach((x) => x.classList.add('latest'));
+  const added = [...log.children].filter((x) => !before.has(x));
+  const btn = $('loadEarlier');
+  const anchor = btn ? btn.nextSibling : log.firstChild;
+  for (const el of added) log.insertBefore(el, anchor);
+  for (let i = from; i < rc.start; i++) if (visibleUser(rc.messages[i])) hiddenUsers--;
+  rc.start = from;
+  if (from <= 0) btn?.remove();
+  else if (btn) btn.textContent = T('loadEarlier', { n: from });
+  log.scrollTop = log.scrollHeight - keepFromBottom;
+  stickBottom = stick;
+}
+function renderRange(messages, from, to, compact, calls, noPlan) {
+  bulkRender = true;
+  try {
+    renderRangeInner(messages, from, to, compact, calls, noPlan);
+  } finally {
+    bulkRender = false;
+  }
+  if (!noPlan) scrollToEnd();
+}
+function renderRangeInner(messages, from, to, compact, calls, noPlan) {
+  for (let i = from; i < to; i++) {
     const m = messages[i];
     if (compact?.upto === i) addCompactDivider();
     if (m.role === 'user' && m.expertAsk) addMsg('expert-ask', esc(T('expertAskMsg', { name: expertName(m.expertAsk) })));
@@ -953,14 +1149,23 @@ function renderMessages(messages, compact, toolDiffs) {
     } else if (m.role === 'user') addUserMsg(m.attachments ? userHtml(m.userText ?? '', m.attachments) + imgOnly(m.content) : userHtml(m.content), userPayload(m));
     else if (m.role === 'assistant' && m.undoNote) addMsg('note undo-note', esc(m.content));
     else if (m.role === 'assistant') {
+      const think = m.thinking || m.reasoning_content;
+      if (think && String(think).trim()) append(thinkBlock(think, m.thinkSecs ? T('thinkDone', { n: m.thinkSecs }) : T('thinkDoneNoTime'), false));
       if (m.content) addReplyActs(addMsg('assistant' + (m.expert ? ' from-expert' : ''), (m.expert ? expertTag(expertName(m.expert) + (m.expertModel ? `（${m.expertModel}）` : '')) : '') + md(m.content)), typeof m.content === 'string' ? m.content : '');
+      if (m.stopped) {
+        // 回答写到一半停止了：下面标一行，用户知道这段不完整（可以说「继续」接着写）
+        const n = document.createElement('div');
+        n.className = 'notice-line';
+        n.textContent = T('stopped');
+        append(n);
+      }
       for (const c of m.tool_calls || []) {
         let args = {};
         try {
           args = JSON.parse(c.function.arguments || '{}');
         } catch {}
         calls[c.id] = { name: c.function.name, args };
-        if (c.function.name === 'update_plan') renderPlan(args.items);
+        if (c.function.name === 'update_plan') noPlan || renderPlan(args.items);
         else renderTool({ id: c.id, ...calls[c.id], status: 'running' });
       }
     } else if (m.role === 'tool') {
@@ -984,8 +1189,6 @@ function renderMessages(messages, compact, toolDiffs) {
       }
     }
   }
-  if (planAllDone()) clearPlanDock();
-  renderExpertBar();
 }
 
 // ---------- 侧边栏：历史对话 ----------
@@ -1059,6 +1262,11 @@ function convItem(c, { flat, needConfirm }) {
   el.querySelector('.c-ren').onclick = (e) => {
     e.stopPropagation();
     startRename(el, c);
+  };
+  el.oncontextmenu = (e) => {
+    e.preventDefault();
+    const at = { getBoundingClientRect: () => ({ left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY }), contains: () => false };
+    popMenu(at, [{ label: T('rename'), value: 'ren' }, { label: T('exportMd'), value: 'export' }], (v) => (v === 'export' ? exportConvCmd(c.id) : startRename(el, c)));
   };
   el.querySelector('.t').ondblclick = (e) => {
     e.stopPropagation();
@@ -1282,13 +1490,16 @@ async function openConv(id) {
   thinkingEl = null;
   if (c.running) {
     runningConvs.add(c.id);
+    if (c.partialThink && !c.partial) {
+      addThinkDelta(c.partialThink, c.thinkAt);
+    }
     if (c.partial) {
       streamText = c.partial;
       streamEl = document.createElement('div');
       streamEl.className = 'msg assistant';
       append(streamEl);
       renderStream(false);
-    } else showThinking(T('thinking'));
+    } else if (!c.partialThink) showThinking(T('thinking'));
   }
   setRunning(runningConvs.has(c.id));
   if (confirmQueue.has(c.id)) {
@@ -1388,31 +1599,35 @@ $('effortSel').onchange = async (e) => {
 };
 enhanceSelect($('approvalSel'), { up: true, className: 'pick-perm' });
 for (const id of ['approvalSel2', 'fontFamily', 'language', 'sfType', 'fbType', 'expertDefault', 'remoteBrowseScope']) enhanceSelect($(id), { className: 'pick-field' });
-$('modelSel').onchange = async (e) => {
-  if (e.target.value.startsWith('X::')) {
-    const id = e.target.value.slice(3);
+$('modelSel').onchange = (e) => pickModel(e.target.value);
+/** 切换模型（顶部下拉框、「换个模型重答」共用）。返回 false：没切成（比如需要更高会员） */
+async function pickModel(v) {
+  if (v.startsWith('X::')) {
+    const id = v.slice(3);
     settings = await window.api.saveSettings({ chatExpert: id });
     applyModelMode();
     showToast(T('chatExpertPicked', { name: expertName(id) }), 'info');
     checkChatExpert(id, false);
-    return;
+    return true;
   }
-  if (e.target.value.startsWith('P::')) {
-    const m = settings.platformModels.find((x) => x.value === e.target.value.slice(3));
+  if (v.startsWith('P::')) {
+    const m = settings.platformModels.find((x) => x.value === v.slice(3));
     if (m && m.minPlanLevel > userLevel()) {
       sel_revert();
-      return openPlans('plan_required', m.minPlanLevel);
+      openPlans('plan_required', m.minPlanLevel);
+      return false;
     }
-    settings = await window.api.saveSettings({ platformModel: e.target.value.slice(3), useOwnKey: false, chatExpert: '' });
+    settings = await window.api.saveSettings({ platformModel: v.slice(3), useOwnKey: false, chatExpert: '' });
     applyModelMode();
     renderQuota();
-    return;
+    return true;
   }
-  const [, provider, model] = e.target.value.split('::');
+  const [, provider, model] = v.split('::');
   settings = await window.api.saveSettings({ useOwnKey: true, provider, models: { [provider]: model }, chatExpert: '' });
   applyModelMode();
   renderQuota();
-};
+  return true;
+}
 // 切到「全部自动执行」先确认风险；取消就退回原来的选项
 function confirmApprovalAll(sel, prev) {
   if (sel.value !== 'all' || prev === 'all') return true;
@@ -1481,11 +1696,14 @@ try {
 }
 $('sideToggle').onclick = () => setSideCollapsed(!document.body.classList.contains('side-collapsed'));
 $('sideNew').onclick = () => $('newBtn').click();
+// 收起 / 展开侧栏：Mac 上 ⌘B，Windows 上 Ctrl+B。焦点在终端里时不拦（Ctrl+B 是命令行常用键：光标左移、tmux 前缀）
 document.addEventListener('keydown', (e) => {
-  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
-    e.preventDefault();
-    $('sideToggle').click();
-  }
+  const isMac = /Mac/.test(navigator.platform);
+  const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  if (!mod || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'b') return;
+  if (e.target?.closest?.('.xterm')) return;
+  e.preventDefault();
+  $('sideToggle').click();
 });
 
 // ---------- 上下文用量：输入框旁的小圆圈，点开看明细、手动整理 ----------
@@ -1824,6 +2042,10 @@ async function addAnyFiles(files) {
     else showToast(T('fileNoPath', { name: f.name }));
   }
   if (!paths.length) return;
+  await addPathFiles(paths);
+}
+/** 按完整路径加附件（拖进来的文件、@ 选中的文件） */
+async function addPathFiles(paths) {
   for (const info of await window.api.attachInfo(paths)) {
     if (info.error) {
       showToast(T({ folder: 'fileFolder', unsupported: 'fileUnsupported', too_large: 'fileTooLarge' }[info.error] || 'fileMissing', { name: info.name }));
@@ -1904,7 +2126,237 @@ $('input').addEventListener('paste', (e) => {
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', (e) => e.preventDefault());
 $('sendBtn').onclick = submit;
+// ---------- 选中回复里的一段文字：浮出「引用追问」，点了把这段作为引用放进输入框 ----------
+let quoteBtn = null;
+function hideQuoteBtn() {
+  quoteBtn?.remove();
+  quoteBtn = null;
+}
+$('log').addEventListener('mouseup', () => setTimeout(() => {
+  const sel = window.getSelection();
+  const text = sel && !sel.isCollapsed ? sel.toString().trim() : '';
+  if (!text || !sel.rangeCount) return hideQuoteBtn();
+  const node = sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
+  if (!node?.closest('.msg.assistant, .think-block')) return hideQuoteBtn();
+  const r = sel.getRangeAt(0).getBoundingClientRect();
+  hideQuoteBtn();
+  quoteBtn = document.createElement('button');
+  quoteBtn.type = 'button';
+  quoteBtn.className = 'quote-btn';
+  quoteBtn.textContent = T('quoteAsk');
+  quoteBtn.style.left = Math.max(8, Math.min(r.left + r.width / 2 - 40, window.innerWidth - 120)) + 'px';
+  quoteBtn.style.top = Math.max(8, r.top - 36) + 'px';
+  quoteBtn.onmousedown = (e) => e.preventDefault();
+  quoteBtn.onclick = () => {
+    const q = text.length > 1500 ? text.slice(0, 1500) + '…' : text;
+    const quoted = q.split('\n').map((l) => '> ' + l).join('\n') + '\n\n';
+    const ta = $('input');
+    ta.value = quoted + ta.value.replace(/^\s+/, '');
+    hideQuoteBtn();
+    window.getSelection()?.removeAllRanges();
+    autosizeInput();
+    updateSendBtn();
+    ta.focus();
+    ta.selectionStart = ta.selectionEnd = ta.value.length;
+  };
+  document.body.appendChild(quoteBtn);
+}, 0));
+$('log').addEventListener('scroll', hideQuoteBtn, { passive: true });
+document.addEventListener('mousedown', (e) => e.target !== quoteBtn && hideQuoteBtn(), true);
+// ---------- 输入框里的 @ 引用文件、/ 命令：在输入框上方弹出候选，上下键选、回车或 Tab 确定、Esc 关 ----------
+const SLASH_CMDS = [
+  { k: 'new', run: () => $('newBtn').click() },
+  { k: 'model', run: () => document.querySelector('.pick-model')?.click() },
+  { k: 'effort', run: () => document.querySelector('.pick-effort')?.click() },
+  { k: 'plan', ws: true, run: () => $('planModeBtn').click() },
+  { k: 'compact', run: () => compactNowCmd() },
+  { k: 'export', run: () => currentConvId ? exportConvCmd(currentConvId) : showToast(T('exportEmpty'), 'info') },
+  { k: 'folder', run: () => $('wsBtn').click() },
+  { k: 'attach', run: () => $('attachBtn').click() },
+  { k: 'settings', run: () => openSettings() },
+];
+async function compactNowCmd() {
+  if (running) return showToast(T('ctxBusy'));
+  showToast(T('ctxCompacting'), 'info');
+  const r = await window.api.compactConv();
+  showToast(r?.ok ? T('ctxCompactOk') : T(r?.reason === 'short' ? 'ctxShort' : r?.reason === 'busy' ? 'ctxBusy' : 'ctxCompactFail'), r?.ok ? 'info' : undefined);
+}
+async function exportConvCmd(id) {
+  const r = await window.api.exportConv(id);
+  if (r?.ok) showToast(T('exportDone', { path: r.path }), 'ok');
+  else if (!r?.canceled) showToast(T('exportFail'), 'error');
+}
+let wsFileList = null; // { ws, at, files }
+async function wsFilesFor(ws) {
+  if (wsFileList && wsFileList.ws === ws && Date.now() - wsFileList.at < 60000) return wsFileList.files;
+  const r = await window.api.wsFiles(ws);
+  wsFileList = { ws, at: Date.now(), files: r.files || [] };
+  return wsFileList.files;
+}
+function rankFiles(files, q) {
+  q = q.toLowerCase();
+  const out = [];
+  for (const f of files) {
+    const lf = f.toLowerCase();
+    const base = lf.slice(lf.lastIndexOf('/') + 1);
+    let score;
+    if (!q) score = 10 + f.split('/').length; // 没输入：浅层的文件在前
+    else if (base.startsWith(q)) score = 0;
+    else if (base.includes(q)) score = 1;
+    else if (lf.includes(q)) score = 2;
+    else {
+      // 依次出现的字母（比如 rendjs 匹配 renderer.js）：文件名里就能对上的排前面，字母挨得越紧越靠前
+      const sub = (str) => {
+        let i = 0;
+        let first = -1;
+        let last = -1;
+        for (let k = 0; k < str.length && i < q.length; k++) if (str[k] === q[i]) {
+          if (first < 0) first = k;
+          last = k;
+          i++;
+        }
+        return i < q.length ? -1 : (last - first + 1) / str.length;
+      };
+      const b = sub(base);
+      if (b >= 0) score = 3 + b;
+      else {
+        const p = sub(lf);
+        if (p < 0) continue;
+        score = 5 + p;
+      }
+    }
+    out.push([score, f.length, f, score < 3]);
+    if (!q && out.length > 400) break;
+  }
+  out.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return out.slice(0, 12).map((x) => ({ f: x[2], strong: x[3] }));
+}
+// nav：用户按过上下键；ws：列文件时用的文件夹
+const cmpSug = { el: null, items: [], cur: 0, kind: '', start: 0, seq: 0, nav: false, ws: '' };
+function closeCmpSug() {
+  cmpSug.el?.remove();
+  cmpSug.el = null;
+  cmpSug.items = [];
+  cmpSug.kind = '';
+}
+function drawCmpSug() {
+  if (!cmpSug.items.length) return closeCmpSug();
+  popMenuClose?.(); // 别的弹出菜单（换模型、右键菜单）先关掉，免得叠在一起
+  if (!cmpSug.el) {
+    cmpSug.el = document.createElement('div');
+    cmpSug.el.className = 'pick-pop up cmp-sug';
+    document.body.appendChild(cmpSug.el);
+  }
+  const box = document.querySelector('.composer-box').getBoundingClientRect();
+  Object.assign(cmpSug.el.style, { left: box.left + 'px', width: Math.min(520, box.width) + 'px', bottom: window.innerHeight - box.top + 6 + 'px', maxHeight: Math.min(360, box.top - 16) + 'px' });
+  cmpSug.el.innerHTML = cmpSug.items.map((it, i) => `<div class="pick-item${i === cmpSug.cur ? ' kb' : ''}" data-i="${i}"><span class="pick-label"><b>${esc(it.main)}</b>${it.sub ? `<span class="cs-sub">${esc(it.sub)}</span>` : ''}</span></div>`).join('');
+  cmpSug.el.querySelectorAll('.pick-item').forEach((d) => {
+    d.onmousedown = (e) => {
+      e.preventDefault();
+      pickCmpSug(Number(d.dataset.i));
+    };
+    d.onmousemove = () => {
+      if (cmpSug.cur === Number(d.dataset.i)) return;
+      cmpSug.cur = Number(d.dataset.i);
+      cmpSug.el.querySelectorAll('.pick-item').forEach((x, j) => x.classList.toggle('kb', j === cmpSug.cur));
+    };
+  });
+  cmpSug.el.querySelector('.kb')?.scrollIntoView({ block: 'nearest' });
+}
+async function updateCmpSug() {
+  const ta = $('input');
+  const before = ta.value.slice(0, ta.selectionStart);
+  const seq = ++cmpSug.seq;
+  const slash = /^\/(\S*)$/.exec(before);
+  if (slash) {
+    const q = slash[1].toLowerCase();
+    cmpSug.kind = 'slash';
+    cmpSug.start = 0;
+    cmpSug.items = SLASH_CMDS.filter((c) => !c.ws || settings.workspace)
+      .map((c) => ({ c, main: '/' + c.k + '  ' + T('slash_' + c.k), sub: T('slashD_' + c.k) }))
+      .filter((x) => !q || x.c.k.startsWith(q) || T('slash_' + x.c.k).toLowerCase().includes(q));
+    cmpSug.cur = 0;
+    cmpSug.nav = false;
+    return drawCmpSug();
+  }
+  const at = settings.workspace && /(^|\s)@([^\s@]*)$/.exec(before);
+  if (at) {
+    const ws = settings.workspace;
+    const files = await wsFilesFor(ws);
+    if (seq !== cmpSug.seq || document.activeElement !== ta) return; // 期间又打了字 / 输入框已失焦：作废
+    cmpSug.kind = 'file';
+    cmpSug.ws = ws;
+    cmpSug.start = before.length - at[2].length - 1;
+    // 没有匹配就不弹（不挡住回车发送，比如消息里本来就有 @Override、@某人）
+    cmpSug.items = rankFiles(files, at[2]).map(({ f, strong }) => {
+      const k = f.lastIndexOf('/');
+      return { f, strong, main: f.slice(k + 1), sub: k > 0 ? f.slice(0, k) : '' };
+    });
+    cmpSug.cur = 0;
+    cmpSug.nav = false;
+    return drawCmpSug();
+  }
+  closeCmpSug();
+}
+function pickCmpSug(i) {
+  const it = cmpSug.items[i];
+  const ta = $('input');
+  const kind = cmpSug.kind;
+  const start = cmpSug.start;
+  const ws = cmpSug.ws;
+  closeCmpSug();
+  if (!it) return;
+  // 光标挪过（点了别处、按了左右键）：@xxx / /xxx 已经不在光标前面了，只关候选，不改文字
+  const end = ta.selectionStart;
+  const typed = ta.value.slice(start, end);
+  if (end < start || (kind === 'slash' ? !/^\/\S*$/.test(typed) || start !== 0 : !/^@[^\s@]*$/.test(typed))) return;
+  // 把 @xxx / /xxx 这段打的字去掉
+  ta.value = ta.value.slice(0, start) + ta.value.slice(end);
+  ta.selectionStart = ta.selectionEnd = start;
+  autosizeInput();
+  updateSendBtn();
+  if (kind === 'slash') setTimeout(() => it.c.run(), 0); // 等这次鼠标按下的事件走完，不然刚打开的下拉框会被它当成「点了外面」关掉
+  else if (kind === 'file') {
+    const sep = /^[A-Za-z]:\\/.test(ws) ? '\\' : '/';
+    addPathFiles([ws.replace(/[\\/]+$/, '') + sep + it.f.split('/').join(sep)]);
+  }
+  ta.focus();
+}
+$('input').addEventListener('input', updateCmpSug);
+// 光标挪动（点击、左右键、Home/End）也重新判断；上下键 / 回车 / Tab / Esc 是在操作候选，不算
+$('input').addEventListener('click', () => (cmpSug.el || /[@/]/.test($('input').value)) && updateCmpSug());
+$('input').addEventListener('keyup', (e) => {
+  if (['ArrowUp', 'ArrowDown', 'Enter', 'Tab', 'Escape', 'Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+  if (cmpSug.el && !e.isComposing) updateCmpSug();
+});
+$('input').addEventListener('blur', () => {
+  cmpSug.seq++; // 还在等文件列表的请求作废
+  setTimeout(closeCmpSug, 120);
+});
 $('input').addEventListener('keydown', (e) => {
+  if (!cmpSug.el || e.isComposing) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const n = cmpSug.items.length;
+    cmpSug.cur = (cmpSug.cur + (e.key === 'ArrowDown' ? 1 : -1) + n) % n;
+    cmpSug.nav = true;
+    drawCmpSug();
+  } else if (e.key === 'Enter' && !e.shiftKey && cmpSug.kind === 'file' && !cmpSug.nav && !cmpSug.items[cmpSug.cur]?.strong) {
+    // @ 后面的词只是模糊对上了某个文件（比如消息里写的 @property）：回车照常发送；要选文件就按上下键或 Tab
+    closeCmpSug();
+  } else if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    pickCmpSug(cmpSug.cur);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeCmpSug();
+  }
+}, true);
+$('input').addEventListener('keydown', (e) => {
+  if (e.defaultPrevented) return; // 已被别处处理（下拉框选中、@ / 候选）：别再当成发送
   if (e.key === 'Tab' && !e.shiftKey && suggestion && !$('input').value && !e.isComposing) {
     e.preventDefault();
     $('input').value = suggestion;
@@ -1937,15 +2389,109 @@ let streamEl = null;
 let streamText = '';
 let streamExpert = ''; // 正在显示的是外援（Claude Code / Codex）的回答
 let renderQueued = false;
+// 已经写完的段落（空行结束、且不在代码块里）只渲染一次固定下来，每帧只重画最后没写完的那段：长回答不会越写越卡
+function streamCut(text, from) {
+  let cut = from;
+  let fences = 0;
+  let i = from;
+  for (;;) {
+    const nl = text.indexOf('\n\n', i);
+    const fence = text.indexOf('```', i);
+    if (fence >= 0 && (nl < 0 || fence < nl)) {
+      fences++;
+      i = fence + 3;
+      continue;
+    }
+    if (nl < 0) break;
+    if (fences % 2 === 0) cut = nl + 2;
+    i = nl + 2;
+  }
+  return cut;
+}
 function renderStream(final) {
   renderQueued = false;
   if (!streamEl) return;
-  streamEl.innerHTML = (streamExpert ? expertTag(streamExpert) : '') + md(streamText) + (final ? '' : '<span class="cursor"></span>');
+  const tag = streamExpert ? expertTag(streamExpert) : '';
+  if (final) {
+    // 写完了整段重画一次，保证列表编号、跨段落的格式都正确
+    streamEl.innerHTML = tag + md(streamText);
+    streamEl._sf = null;
+    scrollToEnd();
+    return;
+  }
+  if (!streamEl._sf || streamEl._sn > streamText.length) {
+    streamEl.innerHTML = tag + '<div class="s-done"></div><div class="s-tail"></div>';
+    streamEl._sf = streamEl.querySelector('.s-done');
+    streamEl._st = streamEl.querySelector('.s-tail');
+    streamEl._sn = 0;
+  }
+  const cut = streamCut(streamText, streamEl._sn);
+  if (cut > streamEl._sn) {
+    streamEl._sf.insertAdjacentHTML('beforeend', md(streamText.slice(streamEl._sn, cut)));
+    streamEl._sn = cut;
+  }
+  streamEl._st.innerHTML = md(streamText.slice(streamEl._sn)) + '<span class="cursor"></span>';
   scrollToEnd();
 }
 
+// ---------- 思考过程：边想边显示在一个可折叠的灰色区块里，开始回答后自动收起 ----------
+var thinkEl = null; // var：clearLog 可能在脚本初始化早期就被调用
+var thinkText = '';
+var thinkT0 = 0;
+var thinkTimer = null;
+var thinkQueued = false;
+function thinkBlock(text, label, open) {
+  const d = document.createElement('details');
+  d.className = 'think-block';
+  d.open = !!open;
+  d.innerHTML = `<summary><span class="tb-label"></span></summary><div class="tb-body"></div>`;
+  d.querySelector('.tb-label').textContent = label;
+  d.querySelector('.tb-body').textContent = text;
+  return d;
+}
+function thinkLabel() {
+  return T('thinkLive', { n: Math.max(1, Math.round((Date.now() - thinkT0) / 1000)) });
+}
+function addThinkDelta(text, startedAt) {
+  if (!thinkEl) {
+    hideThinking();
+    thinkText = '';
+    thinkT0 = startedAt || Date.now();
+    thinkEl = thinkBlock('', thinkLabel(), true);
+    thinkEl.classList.add('live');
+    append(thinkEl);
+    clearInterval(thinkTimer);
+    thinkTimer = setInterval(() => thinkEl && (thinkEl.querySelector('.tb-label').textContent = thinkLabel()), 1000);
+  }
+  thinkText += text;
+  if (thinkQueued) return;
+  thinkQueued = true;
+  requestAnimationFrame(() => {
+    thinkQueued = false;
+    if (!thinkEl) return;
+    const body = thinkEl.querySelector('.tb-body');
+    const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 30;
+    body.textContent = thinkText;
+    if (atEnd) body.scrollTop = body.scrollHeight;
+    scrollToEnd();
+  });
+}
+function endThink(discard) {
+  clearInterval(thinkTimer);
+  thinkTimer = null;
+  if (!thinkEl) return;
+  if (discard) thinkEl.remove();
+  else {
+    thinkEl.querySelector('.tb-body').textContent = thinkText;
+    thinkEl.querySelector('.tb-label').textContent = T('thinkDone', { n: Math.max(1, Math.round((Date.now() - thinkT0) / 1000)) });
+    thinkEl.classList.remove('live');
+    thinkEl.open = false;
+  }
+  thinkEl = null;
+}
+
 // ---------- 后台运行：多个对话可以同时跑，界面只显示当前对话的输出 ----------
-const CONV_EVENTS = new Set(['steer-applied', 'steer-left', 'context', 'compacted', 'notice', 'expert-start', 'thinking', 'status', 'assistant-start', 'assistant-delta', 'assistant-end', 'tool', 'plan', 'image', 'audio', 'confirm', 'confirm-timeout', 'usage', 'error', 'platform-error', 'done', 'suggestion']);
+const CONV_EVENTS = new Set(['steer-applied', 'steer-left', 'context', 'compacted', 'notice', 'expert-start', 'thinking', 'status', 'assistant-start', 'assistant-delta', 'assistant-end', 'reasoning-delta', 'reasoning-end', 'tool', 'plan', 'image', 'audio', 'confirm', 'confirm-timeout', 'usage', 'error', 'platform-error', 'done', 'suggestion']);
 const runningConvs = new Set(); // 正在运行的对话
 const unreadConvs = new Set(); // 在后台跑完、用户还没看的对话
 const confirmQueue = new Map(); // convId -> 等用户确认的事件（后台对话的确认，打开对话时再弹）
@@ -2036,7 +2582,13 @@ window.api.onEvent((evt) => {
       showThinking(T('thinking'));
       break;
     case 'status':
-      if (!streamEl) showThinking(evt.text);
+      if (!streamEl && !thinkEl) showThinking(evt.text);
+      break;
+    case 'reasoning-delta':
+      addThinkDelta(evt.text);
+      break;
+    case 'reasoning-end':
+      endThink();
       break;
     case 'expert-start':
       hideExpertBar();
@@ -2045,6 +2597,7 @@ window.api.onEvent((evt) => {
       showThinking(T('expertWorking', { name: evt.name }));
       break;
     case 'assistant-start':
+      endThink();
       hideThinking();
       hideExpertBar();
       streamText = '';
@@ -2062,6 +2615,7 @@ window.api.onEvent((evt) => {
       break;
     case 'assistant-discard':
       // 这次回复中途出错 / 是空的，马上会自动重试：把没写完的那段去掉，免得重试后出现两遍
+      endThink(true);
       if (streamEl) {
         streamEl.remove();
         streamEl = null;
@@ -2069,11 +2623,13 @@ window.api.onEvent((evt) => {
       }
       break;
     case 'assistant-end':
+      endThink();
       renderStream(true);
       addReplyActs(streamEl, streamText);
       streamEl = null;
       break;
     case 'tool':
+      endThink();
       renderTool(evt);
       break;
     case 'plan':
@@ -2145,6 +2701,7 @@ window.api.onEvent((evt) => {
       showPatchBanner(evt);
       break;
     case 'platform-error':
+      endThink();
       showPlatformError(evt);
       break;
     case 'usage':
@@ -2200,6 +2757,7 @@ window.api.onEvent((evt) => {
       if (!running) setSuggestion(evt.text);
       break;
     case 'error': {
+      endThink();
       const el = addMsg('error', esc(evt.text));
       // 出错了给一个「重试」按钮：接着刚才的任务做，不用用户把问题再打一遍
       if (el && evt.text !== T('stopped')) {
@@ -2225,6 +2783,7 @@ window.api.onEvent((evt) => {
       break;
     }
     case 'done':
+      endThink();
       drawPlanDock();
       if (evt.checkpoint) {
         setTimeout(() => renderUndoBar(evt.checkpoint), 0);
@@ -2518,6 +3077,20 @@ function termAdd(tab, buffer) {
     }
     // 搜索：Mac 上 Cmd+F；Windows 上 Ctrl+Shift+F（Ctrl+F 留给 shell）
     const isMac = /Mac/.test(navigator.platform);
+    // Windows / Linux：Ctrl+V、Ctrl+Shift+V 粘贴，Ctrl+Shift+C 复制（和系统自带终端一样；不处理的话 Ctrl+V 会变成控制字符发给命令行）
+    if (!isMac && e.ctrlKey && !e.altKey && !e.metaKey) {
+      const k = e.key.toLowerCase();
+      if (k === 'v') {
+        e.preventDefault();
+        navigator.clipboard.readText().then((t) => t && term.paste(t)).catch(() => {});
+        return false;
+      }
+      if (k === 'c' && e.shiftKey) {
+        e.preventDefault();
+        if (term.hasSelection()) navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+        return false;
+      }
+    }
     if (e.key.toLowerCase() === 'f' && !e.altKey && (isMac ? e.metaKey && !e.shiftKey : e.ctrlKey && e.shiftKey)) {
       e.preventDefault();
       termOpenSearch();
@@ -2988,7 +3561,11 @@ if (!document.documentElement.classList.contains('os-mac')) {
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => setTimeout(tick, 50));
   addEventListener('resize', tick);
   addEventListener('focus', tick);
-  new MutationObserver(tick).observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-palette'], subtree: true });
+  // 对话内容、终端（光标每秒闪烁都会改 class）、输入框里的变化不影响标题栏颜色：跳过，免得一直在算样式
+  const IGNORE_IN = '#log, .xterm, #termPane, .composer-box, #convList, .pick-pop';
+  new MutationObserver((recs) => {
+    if (recs.some((r) => !(r.target.closest && r.target.closest(IGNORE_IN)))) tick();
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-palette'], subtree: true });
   setInterval(tick, 5000); // 兜底
   tick();
   window.__captionSample = sample;
@@ -3723,9 +4300,29 @@ async function loadUsage() {
   $('usageDaily').innerHTML = days
     .map((d) => `<div class="b" title="${d.key}: ${fmtNum(d.tokens)}"><span>${d.tokens ? fmtNum(d.tokens) : ''}</span><i style="height:${(d.tokens / max) * 80}%"></i><span>${d.key.slice(5)}</span></div>`)
     .join('');
-  $('usageByModel').innerHTML = u.byModel.length
+  // 模型名：服务器记的是厂商的模型编号（claude-sonnet-5-5、anthropic/claude-sonnet-5.5 这种），换成界面上的名字，同一个模型的几行合并
+  const normId = (x) => String(x || '').toLowerCase().split(/[:/]/).pop().replace(/@.*$/, '').replace(/[._]/g, '-');
+  const labelOf = (id) => {
+    const n = normId(id);
+    const list = settings.platformModels || [];
+    // 平台登记的编号常带版本后缀（deepseek-v4-1-flash-economy-261017），服务器记的不带：先找完全一样的，再按前缀找
+    const pm = list.find((m) => normId(m.value) === n) || list.find((m) => normId(m.value).startsWith(n + '-'));
+    return pm ? ((lang() === 'en' && pm.labelEn) || pm.label).replace(/\s*[（(][^）)]*[）)]\s*$/, '').trim() : id;
+  };
+  const rows = [];
+  for (const m of u.byModel) {
+    const name = labelOf(m.model);
+    const hit = rows.find((r) => r.name === name);
+    if (hit) {
+      hit.tokens += Number(m.tokens) || 0;
+      hit.billed += Number(m.billed ?? m.tokens) || 0;
+      hit.calls += Number(m.calls) || 0;
+    } else rows.push({ name, tokens: Number(m.tokens) || 0, billed: Number(m.billed ?? m.tokens) || 0, calls: Number(m.calls) || 0 });
+  }
+  rows.sort((a, b) => b.billed - a.billed);
+  $('usageByModel').innerHTML = rows.length
     ? `<tr><th>${esc(T('colModel'))}</th><th class="num">${esc(T('colTokens'))}</th><th class="num">${esc(T('colBilled'))}</th><th class="num">${esc(T('colCalls'))}</th></tr>` +
-      u.byModel.map((m) => `<tr><td>${esc(m.model)}</td><td class="num">${fmtNum(m.tokens)}</td><td class="num">${fmtNum(m.billed ?? m.tokens)}</td><td class="num">${fmtNum(m.calls)}</td></tr>`).join('')
+      rows.map((m) => `<tr><td>${esc(m.name)}</td><td class="num">${fmtNum(m.tokens)}</td><td class="num">${fmtNum(m.billed)}</td><td class="num">${fmtNum(m.calls)}</td></tr>`).join('')
     : `<tr><td class="hint">${esc(T('noData'))}</td></tr>`;
 }
 
@@ -5092,6 +5689,15 @@ init();
 
 // 设置 → 行为：快捷小窗的快捷键说明和「试一下」
 $('quickKbd').textContent = navigator.platform.startsWith('Mac') ? '⌘ ⇧ Space' : 'Ctrl + Shift + Space';
+// 全局快捷键被别的软件占用了：在说明和按钮提示里标出来（不然用户按了没反应也不知道为什么）
+window.api.shortcutsStatus?.().then((st) => {
+  if (!st) return;
+  if (!st.quick) {
+    $('quickKbd').textContent += ' · ' + T('shortcutTaken');
+    $('quickKbd').classList.add('kbd-taken');
+  }
+  if (!st.shot) $('shotBtn').title += ' · ' + T('shortcutTaken');
+}).catch(() => {});
 $('quickTry').onclick = () => {
   $('settingsModal').classList.add('hidden');
   window.api.quickToggle();

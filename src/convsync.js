@@ -86,14 +86,45 @@ async function pushOne(id, st) {
 }
 
 // ---------- 下载 ----------
+// 云端来的对话只当作聊天记录：不信任里面会放宽权限的字段（附件路径允许读工作文件夹外的文件、手机远程标记），
+// 工作文件夹是根目录、用户主目录这类过大的范围也去掉（打开时让用户自己选文件夹）
+function sanitizePulled(c, id) {
+  const out = { ...c, id };
+  delete out.attachedFiles;
+  delete out.remote;
+  delete out.scheduleId;
+  const ws = typeof out.workspace === 'string' ? out.workspace : '';
+  const norm = ws.replace(/[\\/]+$/, '');
+  const home = require('os').homedir().replace(/[\\/]+$/, '');
+  if (!ws || !path.isAbsolute(ws) || !norm || norm === home || /^[A-Za-z]:$/.test(norm) || path.dirname(norm) === norm || /^\/(etc|usr|bin|sbin|var|System|Library|private|Applications|opt)(\/|$)/.test(norm) || /^[A-Za-z]:[\\/](Windows|Program Files)/i.test(norm)) out.workspace = '';
+  return out;
+}
 async function pullOne(id, ver, st) {
   if (o.busy(id)) return false;
   const r = await o.api('/aidesk/conv-sync/download?id=' + id);
   if (!r.ok) return false;
   const res = await fetch(r.data.url, { signal: AbortSignal.timeout(120000) });
   if (!res.ok) throw new Error('cos_' + res.status);
-  const text = await res.text();
-  JSON.parse(text); // 内容坏了就不写
+  let c;
+  try {
+    c = JSON.parse(await res.text());
+  } catch {
+    return false; // 内容坏了就不写
+  }
+  if (!c || typeof c !== 'object' || !Array.isArray(c.messages)) return false;
+  // 本机原本就有这个对话（在别的设备上改过又同步回来）：本机自己的附件权限、定时任务关联、工作文件夹照旧
+  let local = null;
+  try {
+    local = JSON.parse(fs.readFileSync(fileOf(id), 'utf8'));
+  } catch {}
+  const clean = sanitizePulled(c, id);
+  if (local) {
+    for (const k of ['attachedFiles', 'scheduleId', 'workspace']) {
+      if (local[k] !== undefined) clean[k] = local[k];
+      else delete clean[k];
+    }
+  }
+  const text = JSON.stringify(clean);
   if (o.busy(id)) return false;
   fs.mkdirSync(o.dir(), { recursive: true });
   const file = fileOf(id);

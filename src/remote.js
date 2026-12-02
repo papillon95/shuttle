@@ -115,15 +115,44 @@ function reply(c, ok, data, error) {
   push({ type: 'reply', id: c.id, ok, data, error }, [c.sid]);
 }
 
-/** 这个网页是否已授权；同一部手机换了登录会话（重新登录）时，把记录的会话更新成新的 */
-function findTrusted(sid, wid) {
+// 配对密钥：配对成功时电脑生成一把随机密钥交给手机（手机存在浏览器里），电脑只存它的哈希。
+// 之后每条命令都要带上它：光有账号密码、或者猜到设备号，冒充不了已配对的手机。
+// 老版本网页不认密钥：它不声明支持（_pkv）就不发密钥，旧的授权记录照常可用。
+const hashPk = (pk) => require('crypto').createHash('sha256').update(String(pk || '')).digest('hex');
+const newPk = () => require('crypto').randomBytes(24).toString('base64url');
+function trustedEntry(sid, wid) {
   const list = o.trusted();
-  const t = list.find((x) => x.sid === sid) || (wid ? list.find((x) => x.wid === wid) : null);
-  if (t && t.sid !== sid) {
-    lastSeen.delete(t.sid);
-    o.setTrusted(list.map((x) => (x === t ? { ...x, sid } : x)));
+  return list.find((x) => x.sid === sid) || (wid ? list.find((x) => x.wid === wid) : null) || null;
+}
+/** 这个网页是否已授权；同一部手机换了登录会话（重新登录）时，把记录的会话更新成新的 */
+// 新发的密钥先记成「待生效」（pkhPending）：手机第一次带着它来之前，不带密钥的请求照常放行
+// （手机同时发的几条请求、或者带密钥的那条回复丢了，都不会把已配对的手机锁在外面）；带对了就正式生效
+function findTrusted(sid, wid, pk) {
+  const list = o.trusted();
+  const t = trustedEntry(sid, wid);
+  if (!t) return false;
+  const h = pk ? hashPk(pk) : '';
+  let next = t;
+  if (t.pkh) {
+    if (h !== t.pkh) return false; // 设了密钥的必须对得上
+  } else if (t.pkhPending && h === t.pkhPending) {
+    next = { ...t, pkh: h };
+    delete next.pkhPending;
+  } // 待生效期间带了别的密钥（同时 ping 了两次、拿到的是前一把）：先放行，下次 ping 再补发
+  if (t.sid !== sid) next = { ...next, sid };
+  if (next !== t) {
+    if (t.sid !== sid) lastSeen.delete(t.sid);
+    o.setTrusted(list.map((x) => (x === t ? next : x)));
   }
-  return !!t;
+  return true;
+}
+/** 给已授权、但还没有密钥的记录补一把（网页支持时），返回明文交给手机 */
+function issuePk(sid, wid) {
+  const pk = newPk();
+  const t = trustedEntry(sid, wid);
+  if (!t) return '';
+  o.setTrusted(o.trusted().map((x) => (x === t ? { ...x, pkhPending: hashPk(pk) } : x)));
+  return pk;
 }
 
 async function handle(c) {
@@ -135,11 +164,21 @@ async function handle(c) {
     lastSeen.delete(sid);
     return setStatus({});
   }
-  const isTrusted = findTrusted(sid, wid);
+  const payload = c.payload && typeof c.payload === 'object' ? { ...c.payload } : {};
+  const pk = typeof payload._pk === 'string' ? payload._pk : '';
+  const pkv = !!payload._pkv;
+  delete payload._pk;
+  delete payload._pkv;
+  c = { ...c, payload };
+  const isTrusted = findTrusted(sid, wid, pk);
   lastSeen.set(sid, Date.now());
   if (activeSids().join(',') !== lastActiveKey) setStatus({}); // 手机刚连上（或回来了）：马上显示「手机已连接」
-  if (c.type === 'ping') return reply(c, true, { paired: isTrusted, ...(isTrusted ? await o.handlers.ping() : {}) });
-  if (c.type === 'pair') return pair(c, sid, isTrusted);
+  if (c.type === 'ping') {
+    // 已授权但还没密钥（升级前配对的）、网页又支持：顺便补一把
+    const pkNew = isTrusted && pkv && !trustedEntry(sid, wid)?.pkh ? issuePk(sid, wid) : '';
+    return reply(c, true, { paired: isTrusted, ...(pkNew ? { pk: pkNew } : {}), ...(isTrusted ? await o.handlers.ping() : {}) });
+  }
+  if (c.type === 'pair') return pair(c, sid, isTrusted, pkv);
   if (!isTrusted) return reply(c, false, null, 'not_paired');
   if (c.type === 'unpair') {
     o.setTrusted(o.trusted().filter((t) => t.sid !== sid && !(wid && t.wid === wid)));
@@ -157,7 +196,7 @@ async function handle(c) {
   }
 }
 
-async function pair(c, sid, isTrusted) {
+async function pair(c, sid, isTrusted, pkv) {
   if (isTrusted) return reply(c, true, { paired: true });
   if (pairing.has(sid)) return reply(c, false, null, 'pairing');
   const code = String(c.payload?.code || '').replace(/\D/g, '').slice(0, 6);
@@ -168,10 +207,12 @@ async function pair(c, sid, isTrusted) {
     if (ok) {
       const wid = String(c.from?.wid || '');
       const list = o.trusted().filter((t) => t.sid !== sid && !(wid && t.wid === wid));
-      list.push({ sid, wid, name: c.from?.name || '', ip: c.from?.ip || '', at: Date.now() });
+      const pk = pkv ? newPk() : '';
+      list.push({ sid, wid, name: c.from?.name || '', ip: c.from?.ip || '', at: Date.now(), ...(pk ? { pkhPending: hashPk(pk) } : {}) });
       o.setTrusted(list.slice(-10));
       lastSeen.set(sid, Date.now());
       setStatus({});
+      return reply(c, true, { paired: true, ...(pk ? { pk } : {}) });
     }
     reply(c, ok, { paired: ok }, ok ? undefined : 'rejected');
   } finally {
@@ -196,6 +237,7 @@ function slim(evt) {
 /** main.js 的 send() 每个事件都调一下：有活跃的已配对网页时，把对话相关的事件发过去 */
 function forward(evt) {
   if (!running || !evt || !evt.convId) return;
+  if (evt.type === 'reasoning-delta' || evt.type === 'reasoning-end') return; // 思考过程片段很碎，手机端不需要
   const to = activeSids();
   if (!to.length) return;
   const e = slim(evt);
@@ -242,4 +284,4 @@ function notifyWeb(e) {
 const isActive = () => running && activeSids().length > 0;
 const pairCode = () => String(crypto.randomInt(0, 1e6)).padStart(6, '0');
 
-module.exports = { init, start, stop, forward, notifyWeb, getStatus, isActive, pairCode };
+module.exports = { init, start, stop, forward, notifyWeb, getStatus, isActive, pairCode, _handleForTest: (c) => handle(c) };

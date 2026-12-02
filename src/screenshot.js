@@ -40,7 +40,8 @@ function init(opts) {
   onCaptured = opts.onCaptured || onCaptured;
   onDenied = opts.onDenied || onDenied;
   try {
-    if (!globalShortcut.register(SHORTCUT, start)) console.warn('[screenshot] 快捷键被占用：' + SHORTCUT);
+    shortcutOk = globalShortcut.register(SHORTCUT, start);
+    if (!shortcutOk) console.warn('[screenshot] 快捷键被占用：' + SHORTCUT);
   } catch (e) {
     console.warn('[screenshot] 注册快捷键失败', e.message);
   }
@@ -179,4 +180,5 @@ function dispose() {
   } catch {}
 }
 
-module.exports = { SHORTCUT, init, start, dispose, cropRect };
+let shortcutOk = false;
+module.exports = { SHORTCUT, init, start, dispose, cropRect, shortcutOk: () => shortcutOk };

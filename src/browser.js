@@ -3,7 +3,10 @@
 // 用 Electron 的 WebContentsView 叠在主窗口上，位置由界面里的占位元素决定（界面把它的位置大小发过来）。
 // 登录状态等数据存在单独的 persist:shuttle-browser 分区，和 Shuttle 自己的界面、用户的 Chrome 都分开。
 // 网页内容永远只是数据：这里不执行网页给的任何「指令」，只按 AI 的工具调用操作。
-const { WebContentsView } = require('electron');
+const { WebContentsView, net } = require('electron');
+const nodeUrl = require('url');
+const fs = require('fs');
+const path = require('path');
 
 // 每个对话有自己的浏览器页面（切换对话时页面跟着切换，A 对话打开的网页不会出现在 B 对话里）。
 // 所有页面共用同一个登录分区，所以在一个对话里登录过的网站，其他对话也是登录状态。
@@ -106,6 +109,106 @@ function evict(keep) {
   if (old) destroyView(old);
 }
 
+// 内置浏览器打开的是不可信网页：麦克风、摄像头、定位、通知、拉起外部程序（ms-msdt:、vscode: 这类协议）一律拒绝，
+// 只放行复制到剪贴板、全屏这类无害的权限。Electron 默认是全部批准，所以必须显式设置
+const SAFE_WEB_PERMS = new Set(['clipboard-sanitized-write', 'fullscreen', 'pointerLock']);
+const lockedSessions = new WeakSet();
+function lockDownSession(ses) {
+  if (!ses || lockedSessions.has(ses)) return;
+  lockedSessions.add(ses);
+  ses.setPermissionRequestHandler((_wc, permission, callback) => callback(SAFE_WEB_PERMS.has(permission)));
+  ses.setPermissionCheckHandler((_wc, permission) => SAFE_WEB_PERMS.has(permission));
+  // 本地网页（file://）默认能读整台电脑的文件：只放行工作文件夹和当前打开的网页所在文件夹里的，其他一律拒绝
+  ses.protocol.handle('file', (req) => {
+    let p;
+    try {
+      p = nodeUrl.fileURLToPath(req.url);
+    } catch {
+      return new Response('Bad request', { status: 400 });
+    }
+    if (!fileAllowed(p)) return new Response('Blocked: outside the working folder', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+    // 文件夹：浏览器自带的目录列表经过这里会失败，自己生成一个简单的
+    try {
+      if (fs.statSync(p).isDirectory()) return new Response(dirListing(p), { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    } catch {}
+    // 分段读取（视频、音频拖进度条）：自己按范围读，返回 206，不然播放器没法跳到中间
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.get('range') || '');
+    if (range) {
+      try {
+        const size = fs.statSync(p).size;
+        let start = range[1] === '' ? Math.max(0, size - Number(range[2] || 0)) : Number(range[1]);
+        let end = range[1] === '' || range[2] === '' ? size - 1 : Math.min(Number(range[2]), size - 1);
+        if (start >= size || start > end) return new Response(null, { status: 416, headers: { 'content-range': `bytes */${size}` } });
+        const len = end - start + 1;
+        const buf = Buffer.alloc(len);
+        const fd = fs.openSync(p, 'r');
+        try {
+          fs.readSync(fd, buf, 0, len, start);
+        } finally {
+          fs.closeSync(fd);
+        }
+        return new Response(buf, { status: 206, headers: { 'content-type': MEDIA_TYPES[path.extname(p).toLowerCase()] || 'application/octet-stream', 'content-range': `bytes ${start}-${end}/${size}`, 'accept-ranges': 'bytes', 'content-length': String(len) } });
+      } catch {}
+    }
+    return net.fetch(req, { bypassCustomProtocolHandlers: true });
+  });
+}
+const MEDIA_TYPES = { '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.ogv': 'video/ogg', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.flac': 'audio/flac', '.aac': 'audio/aac', '.pdf': 'application/pdf' };
+function dirListing(dir) {
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  let items = [];
+  try {
+    items = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => !d.name.startsWith('.'));
+  } catch {}
+  items.sort((a, b) => (b.isDirectory() - a.isDirectory()) || a.name.localeCompare(b.name));
+  const href = (name, isDir) => encodeURIComponent(name) + (isDir ? '/' : '');
+  const rows = items.slice(0, 2000).map((d) => `<li><a href="${href(d.name, d.isDirectory())}">${esc(d.name)}${d.isDirectory() ? '/' : ''}</a></li>`).join('');
+  return `<!doctype html><meta charset="utf-8"><title>${esc(path.basename(dir) || dir)}</title><style>body{font:14px/1.6 -apple-system,system-ui,sans-serif;margin:24px}a{text-decoration:none}li{list-style:none}</style><h3>${esc(dir)}</h3><ul><li><a href="../">../</a></li>${rows}</ul>`;
+}
+const fileRoots = new Set(); // 允许本地网页读取的文件夹（真实路径），按加入先后排列，最多留 20 个
+const fileExact = new Set(); // 只允许读这一个文件（打开的网页就在根目录、用户主目录这种大范围里时）
+const realOf = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+};
+// 太大的范围不放开：磁盘根目录、用户主目录、用户目录的上一级
+function tooBroad(dir) {
+  const d = realOf(dir);
+  const home = realOf(require('os').homedir());
+  return path.dirname(d) === d || d === home || d === path.dirname(home) || /^[A-Za-z]:[\\/]?$/.test(d);
+}
+function allowFileRoot(dir) {
+  if (!dir || tooBroad(dir)) return;
+  const r = realOf(dir);
+  fileRoots.delete(r);
+  fileRoots.add(r);
+  while (fileRoots.size > 20) fileRoots.delete(fileRoots.values().next().value);
+}
+/** 用户或 AI 打开的本地地址：是文件就放开它所在的文件夹，是文件夹就只放开它自己；范围太大时只放行这一个地址 */
+function allowOpened(p) {
+  let isDir = false;
+  try {
+    isDir = fs.statSync(p).isDirectory();
+  } catch {}
+  const dir = isDir ? p : path.dirname(p);
+  if (tooBroad(dir)) {
+    fileExact.add(realOf(p));
+    while (fileExact.size > 50) fileExact.delete(fileExact.values().next().value);
+  }
+  else allowFileRoot(dir);
+}
+function fileAllowed(p) {
+  const real = realOf(p);
+  if (fileExact.has(real)) return true;
+  for (const r of fileRoots) {
+    const rel = path.relative(r, real);
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) return true;
+  }
+  return false;
+}
 function ensureView(s = S()) {
   if (s.view) return s.view;
   evict(s);
@@ -114,6 +217,7 @@ function ensureView(s = S()) {
   });
   s.view = view;
   const wc = view.webContents;
+  lockDownSession(wc.session);
   // 去掉 UA 里的 Electron / Shuttle 字样，有些网站会把它当成异常浏览器
   wc.setUserAgent(wc.getUserAgent().replace(/\s*(Electron|Shuttle|shuttle)\/[\d.]+/g, ''));
   // 新窗口（target=_blank）在当前视图里打开
@@ -267,6 +371,12 @@ async function navigate(input, lang, site) {
   show();
   const s = S();
   const url = normalizeUrl(input, lang, site);
+  // 用户或 AI 主动打开的本地网页：它所在的文件夹允许读取（页面里的图片、样式、脚本）
+  if (/^file:/i.test(url)) {
+    try {
+      allowOpened(nodeUrl.fileURLToPath(url));
+    } catch {}
+  }
   try {
     await s.view.webContents.loadURL(url);
   } catch (e) {
@@ -548,4 +658,4 @@ async function capture({ pdf = false } = {}) {
   }
 }
 
-module.exports = { capture, SEARCH_SITES, normalizeUrl, refresh, rekey, drop, hasPage, currentFile, init, show, hide, isOpen, setBounds, setSuspended, navigate, back, forward, reload, snapshot, elementInfo, click, type, press, scroll, screenshot, state };
+module.exports = { allowFileRoot, capture, SEARCH_SITES, normalizeUrl, refresh, rekey, drop, hasPage, currentFile, init, show, hide, isOpen, setBounds, setSuspended, navigate, back, forward, reload, snapshot, elementInfo, click, type, press, scroll, screenshot, state };

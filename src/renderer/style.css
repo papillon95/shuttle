@@ -190,6 +190,16 @@ input, select { background: var(--panel); border: 1px solid var(--border); borde
 .thinking { color: var(--muted); font-size: 13px; margin: 0 0 14px; display: flex; align-items: center; gap: 8px; }
 .thinking::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 10px 0 0 var(--accent), 20px 0 0 var(--accent); margin-right: 22px; animation: pulse 1.2s infinite ease-in-out; }
 @keyframes pulse { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
+/* 思考过程：灰色可折叠区块，想的时候展开、开始回答后收起 */
+.think-block { margin: 0 0 10px; font-size: 12.5px; color: var(--muted); max-width: 100%; }
+.think-block summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; user-select: none; }
+.think-block summary::-webkit-details-marker { display: none; }
+.think-block summary::before { content: ""; width: 0; height: 0; border-left: 5px solid currentColor; border-top: 4px solid transparent; border-bottom: 4px solid transparent; transition: transform .15s; }
+.think-block[open] summary::before { transform: rotate(90deg); }
+.think-block summary:hover { color: var(--text-soft); }
+.think-block.live .tb-label { animation: pulse 1.6s infinite ease-in-out; }
+.think-block .tb-body { margin: 6px 0 2px; padding: 2px 0 2px 12px; border-left: 2px solid var(--border); white-space: pre-wrap; line-height: 1.65; max-height: 240px; overflow-y: auto; overflow-wrap: anywhere; }
+
 @keyframes blink { 50% { opacity: 0.2; } }
 
 /* 工具调用：收起时是紧凑的小标签，展开看详情 */
@@ -1432,7 +1442,7 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 /* 回答中途插话：还没被 AI 看到时淡一点 */
 .msg.user.steer-pending { opacity: .55; }
 /* 重新回答只在最新一条回复上；运行中不显示编辑 / 重新回答 */
-.reply-acts:not(.latest) .ra-regen, body.busy .ra-regen, body.busy .ua-edit { display: none; }
+.reply-acts:not(.latest) .ra-regen, .reply-acts:not(.latest) .ra-model, body.busy .ra-regen, body.busy .ra-model, body.busy .ua-edit { display: none; }
 /* 在气泡里改写提问 */
 .msg.user.editing { width: min(100%, 640px); max-width: 100%; }
 .msg.user .edit-ta { width: 100%; box-sizing: border-box; resize: none; border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font: inherit; color: var(--text); background: var(--bg); outline: none; line-height: 1.6; }
@@ -1482,3 +1492,30 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 .gen-video-bar button { padding: 3px 10px; font-size: 12px; border: 1px solid var(--border, #ddd); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
 .gen-video-bar button:hover { background: rgba(127,127,127,.12); }
 .gen-video .ai-tag { position: absolute; left: 8px; top: 8px; padding: 1px 7px; border-radius: 6px; font-size: 11px; color: #fff; background: rgba(0,0,0,.55); pointer-events: none; }
+
+/* 长对话：顶部「显示更早的对话」 */
+.load-earlier { display: block; margin: 0 auto 16px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); border-radius: 999px; padding: 5px 14px; font-size: 12.5px; cursor: pointer; }
+.load-earlier:hover { color: var(--text); background: var(--hover); }
+.reply-acts .ra-model span { display: none; }
+.reply-acts .ra-model:hover span, .reply-acts.latest .ra-model span { display: inline; }
+/* 输入框的 @ / 候选 */
+.cmp-sug .pick-label { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.cmp-sug .pick-label b { font-weight: 550; flex: none; }
+.cmp-sug .cs-sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+/* 选中文字后的「引用追问」 */
+.quote-btn { position: fixed; z-index: 1001; border: 1px solid var(--border); background: var(--panel); color: var(--text); border-radius: 8px; padding: 4px 10px; font-size: 12.5px; cursor: pointer; box-shadow: 0 6px 18px rgba(20, 20, 15, 0.14); animation: pick-in .12s ease-out; }
+.quote-btn:hover { border-color: var(--accent); color: var(--accent); }
+.msg.user .uq { border-left: 2px solid var(--border); padding-left: 8px; margin-bottom: 6px; color: var(--muted); font-size: .92em; white-space: pre-wrap; }
+/* 流式输出时分成「已写完」和「正在写」两段，不额外占位 */
+.s-done, .s-tail { display: contents; }
+
+/* 数学公式（KaTeX 输出的 MathML，浏览器自己排版） */
+.msg math { font-family: 'STIX Two Math', 'Cambria Math', 'Latin Modern Math', math; font-size: 1.08em; }
+.msg .math-block { margin: 10px 0; overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
+.msg .math-block math { display: block; }
+/* 待办列表 */
+.msg li.task-item { list-style: none; margin-left: -1.1em; }
+.msg .task-box { color: var(--muted); }
+.msg .task-box.done { color: var(--accent); }
+.msg .katex-error { color: var(--muted) !important; }
+.kbd-taken { color: var(--danger, #d64545); }

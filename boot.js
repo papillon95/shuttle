@@ -11,6 +11,23 @@
 const { app } = require('electron');
 const path = require('path');
 const ofs = require('original-fs'); // 直接读写 .asar 文件本身，不让 Electron 把它当目录处理
+const crypto = require('crypto');
+
+// 和 src/updater.js 里的公钥相同。每次启动加载补丁前都重新校验：用户数据目录里的文件可能被别的程序改过，
+// 只在下载时校验一次不够（改掉 current.json 指向别的代码包，就能让任意代码以 Shuttle 的身份运行）
+const PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAF0njHy8YgYQlz1n6y8K/B32kQ9CJrJ2pu3ooi/Z+Cqo=
+-----END PUBLIC KEY-----`;
+function patchVerified(s) {
+  try {
+    if (!s.signature || !s.sha256) return false;
+    const sha256 = crypto.createHash('sha256').update(ofs.readFileSync(s.file)).digest('hex');
+    if (sha256 !== s.sha256) return false;
+    return crypto.verify(null, Buffer.from(`${s.version}\n${sha256}`), PUBLIC_KEY, Buffer.from(s.signature, 'base64'));
+  } catch {
+    return false;
+  }
+}
 
 if (process.env.AGENT_USER_DATA) app.setPath('userData', process.env.AGENT_USER_DATA);
 
@@ -42,6 +59,8 @@ let patch = null;
 if (state && !state.bad && state.file && newer(state.version, BUNDLED_VERSION) && ofs.existsSync(state.file)) {
   if ((state.pendingBoot || 0) >= 2) {
     writeState({ ...state, bad: true, badReason: 'startup failed twice' });
+  } else if (!patchVerified(state)) {
+    writeState({ ...state, bad: true, badReason: 'signature check failed' });
   } else {
     writeState({ ...state, pendingBoot: (state.pendingBoot || 0) + 1 });
     patch = state;

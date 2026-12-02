@@ -83,7 +83,16 @@ function readSkillMeta(dir, source) {
 }
 
 /** 所有技能（只含 Shuttle 安装的）。disabled：被停用的名字列表 */
+// 每一步都会问好几次有哪些技能：5 秒内直接用上次扫描的结果（安装、删除技能时清掉）
+let listCache = null;
 function list(disabled = []) {
+  const key = disabled.join('\n');
+  if (listCache && listCache.key === key && Date.now() - listCache.at < 5000) return listCache.out.map((x) => ({ ...x }));
+  const out = scanList(disabled);
+  listCache = { key, at: Date.now(), out };
+  return out.map((x) => ({ ...x }));
+}
+function scanList(disabled) {
   const seen = new Set();
   const out = [];
   const add = (dir, source) => {
@@ -102,6 +111,14 @@ function read(name, file, disabled = []) {
   if (!s) return null;
   const target = file ? path.resolve(s.dir, file) : skillFile(s.dir);
   if (!target || (target !== s.dir && !target.startsWith(s.dir + path.sep))) throw new Error('path outside the skill folder');
+  // 按真实路径再判断一次：技能包里的符号链接可能指向技能目录外（比如 notes -> ~/.ssh）
+  let realDir = s.dir;
+  let realTarget = target;
+  try {
+    realDir = fs.realpathSync(s.dir);
+    realTarget = fs.realpathSync(target);
+  } catch {}
+  if (realTarget !== realDir && !realTarget.startsWith(realDir + path.sep)) throw new Error('path outside the skill folder');
   const st = fs.statSync(target);
   if (st.isDirectory()) {
     return { skill: s, path: target, text: fs.readdirSync(target).slice(0, 200).join('\n') };
@@ -185,6 +202,14 @@ function extractZip(file, dest) {
  * 一个来源里有多个技能（多个 SKILL.md）会全部安装。返回装好的技能名列表。
  */
 async function install(source, onProgress) {
+  listCache = null;
+  try {
+    return await installInner(source, onProgress);
+  } finally {
+    listCache = null;
+  }
+}
+async function installInner(source, onProgress) {
   const src = String(source || '').trim();
   if (!src) throw new Error('empty source');
   fs.mkdirSync(managedDir, { recursive: true });
@@ -229,6 +254,7 @@ async function install(source, onProgress) {
 
 /** 删除 Shuttle 安装的技能（外部目录里的不动） */
 function remove(name) {
+  listCache = null;
   const s = list().find((x) => x.name === name && x.source === 'shuttle');
   if (!s) return false;
   fs.rmSync(s.dir, { recursive: true, force: true });

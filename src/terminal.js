@@ -114,7 +114,8 @@ function create({ cwd, cols = lastSize.cols, rows = lastSize.rows, title, byAi =
   sessions.set(id, s);
   proc.onData((d) => {
     s.buf += d;
-    if (s.buf.length > KEEP) {
+    // 超出一截再统一裁掉（每来一块都裁会反复复制整段 256KB，刷屏时很费）
+    if (s.buf.length > KEEP * 1.5) {
       const cut = s.buf.length - KEEP;
       s.buf = s.buf.slice(cut);
       s.dropped += cut;

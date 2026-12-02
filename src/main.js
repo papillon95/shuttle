@@ -368,7 +368,7 @@ function flushConvs(id) {
     pendingSaves.delete(file);
     try {
       writeConvFile(file, c);
-      convsync.changed(c.id);
+      if (!runs.has(c.id)) convsync.changed(c.id); // 正在运行的对话每步都会存：等运行结束再同步一次，不用每步都触发
     } catch (e) {
       console.warn('[conv save]', e.message);
     }
@@ -416,7 +416,7 @@ function scanConvs() {
       convIndex.files[f] = e;
       convIndex.dirty = true;
     }
-    if (e.meta) out.push({ file: f, ...e.meta });
+    if (e.meta) out.push({ file: f, ...e.meta, _v: e.mtime + ':' + e.size });
   }
   for (const f of Object.keys(convIndex.files)) if (!seen.has(f)) (delete convIndex.files[f], (convIndex.dirty = true));
   if (convIndex.dirty) {
@@ -434,24 +434,44 @@ function convText(c) {
     .map((m) => (typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? m.content.map((x) => x.text || '').join(' ') : ''))
     .join('\n');
 }
-function listConvs(archived = false, q = '') {
+// 搜索用的对话文字（小写，每个对话最多 10 万字）：按文件的修改时间和大小缓存，搜索时每按一个键不用再把所有对话文件读一遍
+const convTextCache = new Map(); // file -> { v, text }
+const CONV_TEXT_MAX = 100000;
+let convTextTotal = 0;
+const CONV_TEXT_TOTAL_MAX = 30 * 1000 * 1000; // 所有对话的搜索文字加起来最多这么多，超了先丢最早缓存的
+function convSearchText(m) {
+  const hit = convTextCache.get(m.file);
+  if (hit && hit.v === m._v) return hit.text;
+  if (hit) convTextTotal -= hit.text.length;
+  let text = '';
+  try {
+    text = convText(JSON.parse(fs.readFileSync(path.join(CONV_DIR(), m.file), 'utf8'))).slice(0, CONV_TEXT_MAX).toLowerCase();
+  } catch {}
+  convTextCache.delete(m.file);
+  convTextCache.set(m.file, { v: m._v, text });
+  convTextTotal += text.length;
+  for (const [f, e] of convTextCache) {
+    if (convTextTotal <= CONV_TEXT_TOTAL_MAX) break;
+    convTextCache.delete(f);
+    convTextTotal -= e.text.length;
+  }
+  return text;
+}
+function listConvs(archived = false, q = '', scanned) {
   const needle = String(q || '').trim().toLowerCase();
-  return scanConvs()
+  const all = scanned || scanConvs();
+  if (convTextCache.size > all.length + 50) {
+    const live = new Set(all.map((m) => m.file));
+    for (const [f, e] of convTextCache) if (!live.has(f)) (convTextCache.delete(f), (convTextTotal -= e.text.length));
+  }
+  return all
     .filter((m) => m.archived === archived)
-    .filter((m) => {
-      if (!needle || String(m.title || '').toLowerCase().includes(needle)) return true;
-      // 搜对话内容：标题没命中的才需要读文件
-      try {
-        return convText(JSON.parse(fs.readFileSync(path.join(CONV_DIR(), m.file), 'utf8'))).toLowerCase().includes(needle);
-      } catch {
-        return false;
-      }
-    })
-    .map(({ file, ...m }) => m)
+    .filter((m) => !needle || String(m.title || '').toLowerCase().includes(needle) || convSearchText(m).includes(needle))
+    .map(({ file, _v, ...m }) => m)
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
-function countArchived() {
-  return scanConvs().filter((m) => m.archived).length;
+function countArchived(scanned) {
+  return (scanned || scanConvs()).filter((m) => m.archived).length;
 }
 
 // 告诉模型当前系统，Windows 下要用 cmd 语法（dir、type、copy…），否则它会写出 ls、cat 这类 Unix 命令
@@ -796,35 +816,43 @@ function gitRoot(dir) {
   }
   return '';
 }
-const gitCache = new Map(); // 文件夹 -> { at, info }，15 秒内不重复查
+// Git 状态：后台异步查（大仓库里 git status 可能要好几秒，同步查会让整个程序卡住），每一步直接用缓存
+const gitCache = new Map(); // 文件夹 -> { at, info, p }
+function refreshGit(ws) {
+  if (!ws) return Promise.resolve();
+  const hit = gitCache.get(ws);
+  if (hit?.p) return hit.p;
+  if (!gitRoot(ws)) {
+    gitCache.set(ws, { at: Date.now(), info: null });
+    return Promise.resolve();
+  }
+  const { execFile } = require('child_process');
+  const run = (a) => new Promise((res) => execFile('git', a, { cwd: ws, timeout: 5000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (e, out) => res(e ? null : String(out).trim())));
+  const p = (async () => {
+    const branch = (await run(['branch', '--show-current'])) || (await run(['rev-parse', '--short', 'HEAD'])) || '';
+    // -uno：不扫未跟踪的文件（大仓库里最慢的部分）；只关心「有没有未提交的改动」，不报具体数量，系统提示更稳定、缓存更容易命中
+    const st = await run(['status', '--porcelain', '-uno']);
+    gitCache.set(ws, { at: Date.now(), info: { branch, dirty: st === null ? -1 : st ? 1 : 0 } });
+  })().catch(() => gitCache.set(ws, { at: Date.now(), info: { branch: '', dirty: -1 } }));
+  gitCache.set(ws, { at: hit?.at || 0, info: hit?.info, p });
+  return p;
+}
 function gitInfo(ws) {
   if (!ws) return null;
   const hit = gitCache.get(ws);
-  if (hit && Date.now() - hit.at < 15000) return hit.info;
-  let info = null;
-  if (gitRoot(ws)) {
-    try {
-      const run = (a) => require('child_process').execFileSync('git', a, { cwd: ws, timeout: 2500, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-      const branch = run(['branch', '--show-current']) || run(['rev-parse', '--short', 'HEAD']);
-      const dirty = run(['status', '--porcelain']).split('\n').filter(Boolean).length;
-      info = { branch, dirty };
-    } catch {
-      info = { branch: '', dirty: -1 };
-    }
-  }
-  gitCache.set(ws, { at: Date.now(), info });
-  return info;
+  if (!hit || Date.now() - hit.at > 15000) refreshGit(ws);
+  return hit?.info ?? null;
 }
 function gitSection(ws) {
   const g = gitInfo(ws);
   if (!g) return '';
   if (lang === 'en') {
-    const st = [g.branch && `current branch ${g.branch}`, g.dirty > 0 ? `${g.dirty} uncommitted files` : g.dirty === 0 ? 'working tree clean' : ''].filter(Boolean).join(', ');
+    const st = [g.branch && `current branch ${g.branch}`, g.dirty > 0 ? 'has uncommitted changes' : ''].filter(Boolean).join(', ');
     return `
 
 Git: this folder is a Git repository${st ? ` (${st})` : ''}. Do not commit, push, switch branches, reset, stash or rewrite history unless the user asks. When asked to commit, check git status and git diff first, commit only the files related to this work, and write a one-line message that says what changed (match the repo's existing style). Ask before pushing. Before a large change while there are uncommitted changes, suggest committing or creating a branch first.`;
   }
-  const st = [g.branch && `当前分支 ${g.branch}`, g.dirty > 0 ? `有 ${g.dirty} 个文件未提交` : g.dirty === 0 ? '工作区干净' : ''].filter(Boolean).join('，');
+  const st = [g.branch && `当前分支 ${g.branch}`, g.dirty > 0 ? '有未提交的改动' : ''].filter(Boolean).join('，');
   return `
 
 Git：这个文件夹是 Git 仓库${st ? `（${st}）` : ''}。用户没要求时，不要 commit、push、切换分支、reset、stash 或改写历史。用户要你提交时，先看 git status 和 git diff，只提交和这次工作相关的文件，提交说明用一句话写清楚改了什么（和仓库已有的风格一致）；push 之前先问用户。工作区还有未提交的改动、又要做大改动时，先建议用户提交或新建分支。`;
@@ -889,6 +917,11 @@ function send(evt) {
       if (evt.type === 'assistant-start') r.partial = '';
       else if (evt.type === 'assistant-delta') r.partial += evt.text;
       else if (evt.type === 'assistant-end') r.partial = '';
+      // 正在想的内容：中途打开这个对话时接着显示
+      if (evt.type === 'reasoning-delta') {
+        if (!r.partialThink) r.thinkAt = Date.now();
+        r.partialThink = (r.partialThink || '') + evt.text;
+      } else if (evt.type === 'reasoning-end' || evt.type === 'thinking' || evt.type === 'assistant-discard' || evt.type === 'assistant-start') r.partialThink = '';
     }
   }
   win?.webContents.send('agent:event', evt);
@@ -1028,8 +1061,20 @@ function ctxRatioOf(c) {
   return Math.min(CTX_RATIO_MAX, c?.ctxRatio || CTX_DEFAULT_RATIO);
 }
 /** 消息列表的字符数（图片的 base64 按 3000 字符算） */
+// 每条消息的大小按对象缓存：一次调用模型要估算好几遍，长对话每遍都整份序列化很费
+const msgSizeCache = new WeakMap();
+function msgSize(m) {
+  if (!m || typeof m !== 'object') return JSON.stringify(m ?? null).length;
+  let n = msgSizeCache.get(m);
+  if (n === undefined) {
+    // thinking / thinkSecs 只给用户看、不发给模型，不算进上下文；图片 base64 按约 3000 字计
+    n = JSON.stringify(m, (k, v) => (k === 'thinking' || k === 'thinkSecs' ? undefined : v)).replace(/data:image\/[^"]+/g, 'x'.repeat(3000)).length;
+    msgSizeCache.set(m, n);
+  }
+  return n;
+}
 function charsOf(list) {
-  return list.reduce((n, m) => n + JSON.stringify(m).replace(/data:image\/[^"]+/g, 'x'.repeat(3000)).length, 0);
+  return list.reduce((n, m) => n + msgSize(m), 0);
 }
 /** 当前模型是不是大窗口档（上下文窗口 ≥ bigWindowMin） */
 function ctxBig(settings) {
@@ -1099,7 +1144,7 @@ function compactMessages(messages, c) {
       ...rest,
     ];
   }
-  const out = messages.map(({ userText, attachments, expert, expertAsk, expertModel, undoNote, steer, autoContinue, ...m }) => m);
+  const out = messages.map(({ userText, attachments, expert, expertAsk, expertModel, undoNote, steer, autoContinue, thinking, thinkSecs, stopped, ...m }) => m);
   // 图片的 base64 不按字符计（厂商按每张约 1000 token 计费），否则带一张图就会把旧对话全挤掉
   const size = () => charsOf(out);
   const budget = c?.ctxRatio ? Math.round(ctxLimit(loadSettings()) / ctxRatioOf(c)) : CONTEXT_BUDGET_CHARS;
@@ -1256,11 +1301,12 @@ async function callModel(settings, signal, c) {
   // 系统提示每次重新生成，这样设置里改的「自定义指令」对已有对话也立即生效
   const build = () => compactMessages([{ role: 'system', content: systemPrompt(c.workspace, settings.customInstructions) + (c.workspace ? '' : chatWorkSection(c)) + resourcefulSection(!!c.workspace || chatToolsOn()) + (c.planMode ? planModeSection() : '') }, ...c.messages.slice(1)], c);
   let messages = build();
-  const toolsChars = JSON.stringify(toolDefinitions(settings, c)).length;
+  const toolDefs = toolDefinitions(settings, c); // 每次调用只算一次
+  const toolsChars = JSON.stringify(toolDefs).length;
   // 快到上限：先自动整理（失败就照旧，超出预算时省略最早的几轮）
   const limit = ctxLimit(settings);
   const ratio = ctxRatioOf(c);
-  const msgChars = charsOf(messages) - JSON.stringify(messages[0]).length; // 对话内容（不含系统提示）
+  const msgChars = charsOf(messages) - msgSize(messages[0]); // 对话内容（不含系统提示）
   const total = (charsOf(messages) + toolsChars) * ratio;
   const grown = msgChars * ratio - (c.compactedAtTokens || 0);
   if ((msgChars * ratio > ctxCompactAt(settings) || total > limit * CTX_COMPACT_AT) && grown > ctxCfg().minGrowth && c.messages.length > 4) {
@@ -1268,14 +1314,14 @@ async function callModel(settings, signal, c) {
     try {
       if ((await compactConv(c, { auto: true, signal })).ok) {
         messages = build();
-        c.compactedAtTokens = Math.round((charsOf(messages) - JSON.stringify(messages[0]).length) * ratio);
+        c.compactedAtTokens = Math.round((charsOf(messages) - msgSize(messages[0])) * ratio);
       } else c.compactedAtTokens = Math.round(msgChars * ratio); // 整理不了（太短 / 摘要失败）：等内容再涨一截再试，别每一步都试
     } catch (e) {
       if (signal?.aborted) throw e;
       console.warn('[compact]', e.message);
     }
   }
-  const sent = { system: String(messages[0].content).length, tools: toolsChars, messages: charsOf(messages) - JSON.stringify(messages[0]).length };
+  const sent = { system: String(messages[0].content).length, tools: toolsChars, messages: charsOf(messages) - msgSize(messages[0]) };
 
   // 思考档位：平台模式交给服务端翻译（x_effort）；自己的 Key 直连厂商，这里按厂商翻译，不认的话去掉重试并记住
   const effortKey = `${baseUrl}|${model}`;
@@ -1286,7 +1332,7 @@ async function callModel(settings, signal, c) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
       body: JSON.stringify({
-        model, messages: settings.useOwnKey && /^anthropic\//.test(model) ? withCacheMarks(messages) : messages, tools: toolDefinitions(settings, c), tool_choice: 'auto', temperature: Number(settings.temperature), stream: true,
+        model, messages: settings.useOwnKey && /^anthropic\//.test(model) ? withCacheMarks(messages) : messages, tools: toolDefs, tool_choice: 'auto', temperature: Number(settings.temperature), stream: true,
         ...(withUsage ? { stream_options: { include_usage: true } } : {}),
         ...effort,
       }),
@@ -1339,6 +1385,7 @@ async function callModel(settings, signal, c) {
   const msg = { role: 'assistant', content: '', reasoning_content: '', tool_calls: [] };
   let usage;
   let started = false;
+  let thinkT0 = 0;
   let buf = '';
   const decoder = new TextDecoder();
   const handle = (data) => {
@@ -1353,9 +1400,20 @@ async function callModel(settings, signal, c) {
     if (chunk.x_quota) send({ type: 'quota', quota: chunk.x_quota });
     const delta = chunk.choices?.[0]?.delta;
     if (!delta) return;
-    if (delta.reasoning_content) {
-      msg.reasoning_content += delta.reasoning_content;
-      send({ type: 'status', text: T('deepThinking') });
+    // 思考过程：DeepSeek 等用 reasoning_content（要原样带回历史），OpenRouter 等用 reasoning（只给用户看）
+    const rz = delta.reasoning_content || (typeof delta.reasoning === 'string' ? delta.reasoning : '');
+    if (rz) {
+      if (delta.reasoning_content) msg.reasoning_content += rz;
+      else msg.thinking = (msg.thinking || '') + rz;
+      if (!thinkT0) {
+        thinkT0 = Date.now();
+        send({ type: 'status', text: T('deepThinking') }); // 只在开始想时发一次，不必每个字都发
+      }
+      send({ type: 'reasoning-delta', text: rz });
+    }
+    if ((delta.content || delta.tool_calls?.length) && thinkT0 && !msg.thinkSecs) {
+      msg.thinkSecs = Math.max(1, Math.round((Date.now() - thinkT0) / 1000));
+      send({ type: 'reasoning-end' }); // 想完了，开始写回答或准备工具：界面把思考区块收起
     }
     if (delta.content) {
       if (!started) {
@@ -1377,14 +1435,22 @@ async function callModel(settings, signal, c) {
       if (tc.function?.arguments) t.function.arguments += tc.function.arguments;
     }
   };
-  for await (const part of idleChunks(res.body)) {
-    buf += decoder.decode(part, { stream: true });
-    const lines = buf.split('\n');
-    buf = lines.pop();
-    for (const line of lines) {
-      const l = line.trim();
-      if (l.startsWith('data:')) handle(l.slice(5).trim());
+  try {
+    for await (const part of idleChunks(res.body)) {
+      buf += decoder.decode(part, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        const l = line.trim();
+        if (l.startsWith('data:')) handle(l.slice(5).trim());
+      }
     }
+  } catch (e0) {
+    // 带理由中止（用户插话）时抛出来的可能是字符串：统一包成错误对象，才能挂上已写的部分
+    const e = e0 instanceof Error || (e0 && typeof e0 === 'object') ? e0 : new DOMException(String(e0 || 'aborted'), 'AbortError');
+    // 回答写到一半被停止 / 断开：把已经写出来的文字交给调用处存进对话（不然重新打开就没了，AI 也不知道自己写过什么）
+    if (msg.content.trim()) e.partial = { content: msg.content, reasoning_content: msg.reasoning_content || '', thinking: msg.thinking || '' };
+    throw e;
   }
   if (buf.trim().startsWith('data:')) handle(buf.trim().slice(5).trim());
   if (started) send({ type: 'assistant-end' });
@@ -1393,6 +1459,7 @@ async function callModel(settings, signal, c) {
   if (!msg.tool_calls.length) textToolCalls(msg);
   if (!msg.tool_calls.length) delete msg.tool_calls;
   if (!msg.reasoning_content) delete msg.reasoning_content;
+  if (thinkT0 && !msg.thinkSecs) msg.thinkSecs = Math.max(1, Math.round((Date.now() - thinkT0) / 1000));
   return { msg, usage, sent };
 }
 
@@ -2045,6 +2112,7 @@ async function askExpertIn(c, expertId, { remote = false } = {}) {
       if (remote && !abort.signal.aborted) remotePush(c, r.ok ? r.text : r.error, !r.ok);
     } finally {
       runs.delete(c.id);
+    convsync.changed(c.id);
       send({ type: 'done', failed, stopped: abort.signal.aborted });
     }
   });
@@ -2832,7 +2900,7 @@ async function runInTerminalTool(args, root, signal) {
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return T('termNoDir', { dir: cwd });
   }
   if (command) {
-    const refused = await confirmCommand('run_in_terminal', command, 'confirmCmdTerm', tab ? `[${tab.id}] ${command}` : cwd !== root ? `cd ${cwd}\n${command}` : command);
+    const refused = await confirmCommand('run_in_terminal', command, 'confirmCmdTerm', tab ? `[${tab.id}] ${command}` : cwd !== root ? `cd ${cwd}\n${command}` : command, tab ? tab.cwd || '' : cwd);
     if (refused) return refused;
   }
   if (!tab) {
@@ -3006,6 +3074,7 @@ async function autoPreview(abs) {
   return '';
 }
 async function browserTool(name, args, root, callId) {
+  if (root) browser.allowFileRoot(root); // 工作文件夹里的本地网页可以互相引用（../assets 这类）
   const mode = loadSettings().approval;
   const snapAfter = async () => formatSnapshot(await browser.snapshot(), 3000);
   send({ type: 'browser-busy', on: true });
@@ -3723,9 +3792,17 @@ function readCpHist(id) {
     return [];
   }
 }
+const CP_HIST_MAX = 60 * 1024 * 1024; // 一个对话的改动历史最多这么大（AI 反复改大文件时会越存越多），超出丢掉最早的几次
 function writeCpHist(id, hist) {
   fs.mkdirSync(CHECKPOINT_DIR(), { recursive: true });
-  if (hist.length) fs.writeFileSync(cpHistFile(id), JSON.stringify(hist));
+  let text = JSON.stringify(hist);
+  if (text.length > CP_HIST_MAX) {
+    const sizes = hist.map((h) => JSON.stringify(h).length);
+    let total = text.length;
+    while (hist.length > 1 && total > CP_HIST_MAX) total -= sizes.shift() + 1, hist = hist.slice(1);
+    text = JSON.stringify(hist);
+  }
+  if (hist.length) fs.writeFileSync(cpHistFile(id), text);
   else fs.rmSync(cpHistFile(id), { force: true });
 }
 /** 倒回到第 ordinal 条用户消息：这之后的检查点作废；restore=true 时把这些运行改过的文件恢复成之前的样子 */
@@ -3796,7 +3873,7 @@ function saveCheckpoint(c, cp) {
 // 改文件 / 写文件的逐行对比，执行完由调用处取走（callId -> {path, rows}）
 const toolDiffs = new Map();
 // 执行命令前的确认（run_command、run_in_terminal 共用）：返回空字符串 = 可以执行，否则是告诉模型的拒绝原因
-async function confirmCommand(name, command, titleKey, display = command) {
+async function confirmCommand(name, command, titleKey, display = command, cwd = '') {
   const st = loadSettings();
   const blocked = (st.blockedCommands || []).find((b) => b.trim() && command.includes(b.trim()));
   if (blocked) return T('blockedCmd', { rule: blocked.trim() });
@@ -3804,7 +3881,7 @@ async function confirmCommand(name, command, titleKey, display = command) {
   // 推送、发布、丢弃改动、改写历史这类不管设置成什么都要确认，也不给「以后都允许」
   const remoteRun = !!runCtx.getStore()?.conv?.remote;
   const danger = allowRules.alwaysConfirm(command);
-  const skip = !remoteRun && (commandAllowed(command, st.allowedCommands) || allowRules.readOnlyCommand(command));
+  const skip = !remoteRun && (commandAllowed(command, st.allowedCommands) || allowRules.readOnlyCommand(command, runCtx.getStore()?.conv?.workspace || '', cwd));
   if (danger || (needsConfirm('run_command') && !skip)) {
     const key = remoteRun || danger ? '' : allowKey(command);
     const title = danger ? T('confirmCmdDanger', { what: T('danger_' + danger) }) : T(titleKey);
@@ -4268,6 +4345,7 @@ async function runDirectExpert(c, ex, question, signal) {
     saveConv(c);
   } finally {
     runs.delete(c.id);
+    convsync.changed(c.id);
     send({ type: 'done', failed, stopped: signal.aborted });
   }
 }
@@ -4301,6 +4379,8 @@ async function runLoop(settings, c, msgs, userText, signal) {
   let failed = false;
   try {
     await ensureProjectMap(c.workspace);
+    // Git 状态第一次用到时等一下（最多 3 秒，异步不卡界面），之后都用缓存、后台刷新
+    if (c.workspace && !gitCache.get(c.workspace)?.info) await Promise.race([refreshGit(c.workspace), new Promise((r) => setTimeout(r, 3000))]);
     // 深度编程模式（大项目）默认放宽到 80 步
     // 默认 60 步（原来 40，大一点的任务常被打断）；没改过设置的老用户存的还是旧默认值 40，按新默认算。深度编程模式至少 120 步
     const savedSteps = Number(settings.maxSteps) || 60;
@@ -4339,9 +4419,16 @@ async function runLoop(settings, c, msgs, userText, signal) {
       send({ type: 'thinking' });
       const t0 = Date.now();
       let called;
+      let steered = false; // 模型正在写的时候用户插话了：这次调用已经停下，接着按新要求做
       for (let attempt = 0; ; attempt++) {
+        // 每次调用模型单独一个中止信号：点「停止」时跟着停；用户插话时只停这一次调用，任务继续
+        const callAbort = new AbortController();
+        const onStop = () => callAbort.abort();
+        signal.addEventListener('abort', onStop, { once: true });
+        const rr = runs.get(c.id);
+        if (rr) rr.callAbort = callAbort;
         try {
-          called = await callModel(settings, signal, c);
+          called = await callModel(settings, callAbort.signal, c);
           // 空回复（没文字也没工具调用）：多半是厂商偶发抽风，重来一次通常就好，别让用户对着空白重问
           if (!called.msg.tool_calls?.length && !String(called.msg.content || '').trim() && attempt < RETRY_TRANSIENT) {
             send({ type: 'assistant-discard' });
@@ -4351,6 +4438,18 @@ async function runLoop(settings, c, msgs, userText, signal) {
           break;
         } catch (e) {
           if (signal.aborted) throw e;
+          if (callAbort.signal.reason === 'steer') {
+            // 已经写出来的部分留着（标记为没写完），界面上把它收尾，然后带上用户的新要求重新调用
+            if (e.partial?.content) {
+              const p = { role: 'assistant', content: e.partial.content, stopped: true };
+              if (e.partial.reasoning_content) p.reasoning_content = e.partial.reasoning_content;
+              msgs.push(p);
+              send({ type: 'assistant-end' });
+            } else send({ type: 'assistant-discard' });
+            send({ type: 'notice', text: T('steerRestart') });
+            steered = true;
+            break;
+          }
           // 后台下架 / 换了模型而客户端还是旧列表：刷新模型列表，换到可用的模型再试一次
           if (e instanceof PlatformError && e.code === 'model_unavailable' && !settings.useOwnKey && step === 0 && attempt === 0) {
             await refreshCatalog().catch(() => {});
@@ -4365,7 +4464,14 @@ async function runLoop(settings, c, msgs, userText, signal) {
           send({ type: 'status', text: T('autoRetry', { n: attempt + 1 }) });
           await new Promise((r) => setTimeout(r, [3000, 8000][attempt] || 8000));
           if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+        } finally {
+          signal.removeEventListener('abort', onStop);
+          if (rr && rr.callAbort === callAbort) rr.callAbort = null;
         }
+      }
+      if (steered) {
+        saveConv(c);
+        continue; // 下一步开头 takeSteer() 会把用户的话加进去
       }
       const { msg, usage, sent } = called;
       reportUsage(settings, usage, 'success', Date.now() - t0);
@@ -4373,6 +4479,8 @@ async function runLoop(settings, c, msgs, userText, signal) {
       const clean = { role: 'assistant', content: msg.content ?? '' };
       if (msg.tool_calls?.length) clean.tool_calls = msg.tool_calls;
       if (msg.reasoning_content) clean.reasoning_content = msg.reasoning_content;
+      if (msg.thinking) clean.thinking = msg.thinking.length > 20000 ? msg.thinking.slice(0, 20000) + '…' : msg.thinking; // 只给用户看的思考过程（不发回模型），太长的截短免得对话文件过大
+      if (msg.thinkSecs) clean.thinkSecs = msg.thinkSecs;
       msgs.push(clean);
       saveConv(c);
       taskCalls++;
@@ -4467,6 +4575,13 @@ async function runLoop(settings, c, msgs, userText, signal) {
     // 网络类错误（fetch failed、超时、流中断）原文用户看不懂：换成一句人话，界面上有「重试」按钮
     else send({ type: 'error', text: e.name === 'AbortError' ? T('stopped') : transientError(e) ? T('netErrorFriendly') : e.message });
     reportUsage(settings, null, e.name === 'AbortError' ? 'cancelled' : 'error', null, e.name === 'AbortError' ? null : 'client_error');
+    // 停止 / 出错前已经写出来的回答：存下来（只有文字，没写完的工具调用不要），标记为没写完
+    if (e.partial?.content) {
+      const p = { role: 'assistant', content: e.partial.content, stopped: true };
+      if (e.partial.reasoning_content) p.reasoning_content = e.partial.reasoning_content;
+      if (e.partial.thinking) p.thinking = e.partial.thinking.slice(0, 20000);
+      msgs.push(p);
+    }
     // 保证消息历史合法：未完成的 tool_calls 补上占位结果（多个工具执行到一半被中断时，后面的也要补）
     const fixed = fixToolPairs(msgs);
     msgs.splice(0, msgs.length, ...fixed);
@@ -4474,6 +4589,7 @@ async function runLoop(settings, c, msgs, userText, signal) {
   } finally {
     const r = runs.get(c.id);
     runs.delete(c.id);
+    convsync.changed(c.id);
     // 这个对话的待确认都作废
     for (const [id, cid] of confirmConv) if (cid === c.id) (pendingConfirms.get(id)?.(false), pendingConfirms.delete(id), confirmConv.delete(id));
     // 没赶上的插话（运行刚好结束 / 出错 / 停止）：还给界面放回输入框
@@ -4481,7 +4597,7 @@ async function runLoop(settings, c, msgs, userText, signal) {
     if (left.length) send({ type: 'steer-left', texts: left });
     const cp = runCtx.getStore()?.checkpoint;
     const checkpoint = cp ? saveCheckpoint(c, cp) : null;
-    send({ type: 'done', failed, stopped: signal.aborted, ...(checkpoint ? { checkpoint } : {}) });
+    send({ type: 'done', failed, stopped: signal.aborted, ...(checkpoint ? { checkpoint: { ...checkpoint, ordinal: checkpoint.ordinal >= 0 ? cpToVis(c, checkpoint.ordinal) : checkpoint.ordinal } } : {}) });
     // 远程任务的标记只在这次运行期间有效（之后在电脑上继续这个对话照常按审批设置）
     if (c.remote) {
       if (!signal.aborted) {
@@ -4724,7 +4840,22 @@ ipcMain.handle('bg:clear', () => {
   saveSettings(s);
   return true;
 });
-ipcMain.handle('settings:save', (_e, patch) => {
+ipcMain.handle('settings:save', (_e, raw) => {
+  // 只收普通对象；去掉能污染原型的键名；服务器地址只认 https（本机调试可以用 http://localhost），
+  // 不然改一下地址，登录凭证、对话就都发到别人的服务器上了
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return publicSettings();
+  const patch = {};
+  for (const [k, v] of Object.entries(raw)) if (!['__proto__', 'constructor', 'prototype'].includes(k)) patch[k] = v;
+  if ('serverUrl' in patch) {
+    const u = String(patch.serverUrl || '').trim();
+    let ok = !u;
+    try {
+      const x = new URL(u);
+      ok = ok || x.protocol === 'https:' || (x.protocol === 'http:' && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(x.hostname));
+    } catch {}
+    if (!ok) delete patch.serverUrl;
+    else patch.serverUrl = u;
+  }
   const touched = Object.keys(patch);
   const s = loadSettings();
   if (patch.keys) {
@@ -4775,13 +4906,16 @@ ipcMain.handle('workspace:set', (_e, p) => {
   conv = null;
   return publicSettings();
 });
-ipcMain.handle('conv:list', (_e, archived, q) => ({
-  list: listConvs(!!archived, q),
+ipcMain.handle('conv:list', (_e, archived, q) => {
+  const scanned = scanConvs(); // 列表和已归档数量共用一次目录扫描
+  return {
+  list: listConvs(!!archived, q, scanned),
   currentId: conv?.id || null,
-  archivedCount: archived ? null : countArchived(),
+  archivedCount: archived ? null : countArchived(scanned),
   running: [...runs.keys()],
   confirming: [...new Set(confirmConv.values())],
-}));
+  };
+});
 // 重命名：只改标题，不动更新时间
 ipcMain.handle('conv:rename', (_e, id, title) => convRename(id, title));
 function convRename(id, title) {
@@ -4883,7 +5017,7 @@ ipcMain.handle('conv:open', (_e, id) => {
   const c = r ? r.conv : JSON.parse(fs.readFileSync(path.join(CONV_DIR(), String(id).replace(/[^a-z0-9]/gi, '') + '.json'), 'utf8'));
   conv = c;
   browser.refresh(); // 浏览器面板换成这个对话自己的页面（没开过就收起来）
-  if (r) return { ...c, running: true, partial: r.partial, pendingConfirms: [...confirmConv].filter(([, cid]) => cid === id).map(([cid]) => cid) };
+  if (r) return { ...c, cpOrdinals: cpVisList(c), running: true, partial: r.partial, partialThink: r.partialThink || '', thinkAt: r.thinkAt || 0, pendingConfirms: [...confirmConv].filter(([, cid]) => cid === id).map(([cid]) => cid) };
   const s = loadSettings();
   if (!c.workspace && s.workspace) {
     s.workspace = '';
@@ -4894,9 +5028,118 @@ ipcMain.handle('conv:open', (_e, id) => {
     if (fs.existsSync(c.workspace)) {
       s.workspace = c.workspace;
       saveSettings(s);
-    } else return { ...c, workspaceMissing: true };
+    } else return { ...c, cpOrdinals: cpVisList(c), workspaceMissing: true };
   }
-  return c;
+  return { ...c, cpOrdinals: cpVisList(c) };
+});
+// 导出为 Markdown：用户说的、AI 答的、用了哪些工具（只列名字和要点，不带大段结果）
+function convMarkdown(c) {
+  const en = lang === 'en';
+  const out = [`# ${c.title || ''}`, '', `> ${new Date(c.updatedAt || Date.now()).toLocaleString(en ? 'en-US' : 'zh-CN')}${c.workspace ? ' · ' + c.workspace : ''}`, ''];
+  let who = '';
+  // 每轮用户提问前加分隔线；同一个说话人连着的几段只标一次名字
+  const speaker = (name, newTurn) => {
+    if (who === name && !newTurn) return [];
+    const sep = newTurn && who ? ['---', ''] : [];
+    who = name;
+    return [...sep, `**${name}**`, ''];
+  };
+  const textOf = (m) => (typeof m.content === 'string' ? m.content : (m.content || []).filter((p) => p.type === 'text').map((p) => p.text).join('\n'));
+  for (const m of c.messages || []) {
+    if (m.role === 'system' || m.autoContinue || m.undoNote) continue;
+    if (m.role === 'user') {
+      if (m.expertAsk) continue;
+      const t = m.attachments ? m.userText || '' : textOf(m);
+      const imgs = Array.isArray(m.content) ? m.content.filter((p) => p.type === 'image_url').length : 0;
+      out.push(...speaker(en ? 'You' : '我', true), t || '', ...(m.attachments?.length ? ['', (en ? 'Attachments: ' : '附件：') + m.attachments.map((a) => a.name).join(', ')] : []), ...(imgs ? ['', en ? `(${imgs} image(s))` : `（${imgs} 张图片）`] : []), '');
+    } else if (m.role === 'assistant') {
+      const tools = (m.tool_calls || []).map((tc) => {
+        let a = {};
+        try {
+          a = JSON.parse(tc.function?.arguments || '{}');
+        } catch {}
+        const hint = a.path || a.command || a.pattern || a.url || a.task || a.query || a.prompt || '';
+        const lbl = T('tool_' + tc.function?.name);
+        return `- ${lbl && lbl !== 'tool_' + tc.function?.name ? lbl : tc.function?.name}${hint ? '：' + String(hint).replace(/\s+/g, ' ').slice(0, 120) : ''}`;
+      });
+      const t = textOf(m).trim();
+      if (!t && !tools.length) continue;
+      out.push(...speaker(m.expert ? expertName(m.expert) : 'Shuttle'));
+      if (t) out.push(t, '');
+      if (tools.length) out.push(...tools, '');
+    }
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+ipcMain.handle('conv:export', async (_e, id) => {
+  flushConvs(id);
+  let c;
+  try {
+    c = runs.get(id)?.conv || (conv?.id === id ? conv : JSON.parse(fs.readFileSync(path.join(CONV_DIR(), String(id).replace(/[^a-z0-9]/gi, '') + '.json'), 'utf8')));
+  } catch {
+    return { ok: false };
+  }
+  const name = String(c.title || 'chat').replace(/[\\/:*?"<>|\n\r]+/g, ' ').trim().slice(0, 60) || 'chat';
+  const r = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('downloads'), name + '.md'), filters: [{ name: 'Markdown', extensions: ['md'] }] });
+  if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+  try {
+    fs.writeFileSync(r.filePath, convMarkdown(c));
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+  return { ok: true, path: r.filePath };
+});
+// 输入框里打 @：列出工作文件夹里的文件（认 .gitignore 和忽略目录），1 分钟内重复用
+let wsFilesCache = { ws: '', at: 0, files: [] };
+ipcMain.handle('ws:files', async (_e, want) => {
+  // 用界面当前对话的文件夹（主进程的设置在后台对话运行时可能是别的文件夹）；必须是存在的文件夹
+  let ws = typeof want === 'string' && want ? want : loadSettings().workspace;
+  try {
+    if (!ws || !fs.statSync(ws).isDirectory()) return { files: [] };
+  } catch {
+    return { files: [] };
+  }
+  if (wsFilesCache.ws === ws && Date.now() - wsFilesCache.at < 60000) return { ws, files: wsFilesCache.files };
+  try {
+    const { files } = await tools.listAllFiles(ws, loadSettings().ignoreDirs || tools.DEFAULT_IGNORE);
+    wsFilesCache = { ws, at: Date.now(), files: files.map((f) => f.split(path.sep).join('/')) };
+    return { ws, files: wsFilesCache.files };
+  } catch {
+    return { ws, files: [] };
+  }
+});
+// 分叉：把对话到「第 ordinal 个用户气泡的那一轮回答」为止复制成一个新对话，原对话不动
+ipcMain.handle('conv:fork', (_e, id, ordinal) => {
+  if (runs.has(id)) return { ok: false, error: 'running' };
+  flushConvs(id);
+  let src;
+  try {
+    src = conv?.id === id ? conv : JSON.parse(fs.readFileSync(path.join(CONV_DIR(), String(id).replace(/[^a-z0-9]/gi, '') + '.json'), 'utf8'));
+  } catch {
+    return { ok: false, error: 'not_found' };
+  }
+  const vis = (m) => m.role === 'user' && !m.expertAsk && !m.autoContinue;
+  let n = -1;
+  let end = -1;
+  for (let i = 0; i < src.messages.length; i++) {
+    if (!vis(src.messages[i])) continue;
+    if (n === Number(ordinal)) {
+      end = i;
+      break;
+    }
+    n++;
+  }
+  if (n < Number(ordinal)) return { ok: false, error: 'not_found' };
+  if (end < 0) end = src.messages.length;
+  const c = newConv(src.workspace || '');
+  c.title = T('forkTitle', { title: src.title }).slice(0, 60);
+  c.messages = fixToolPairs(JSON.parse(JSON.stringify(src.messages.slice(0, end))));
+  if (src.compact && src.compact.upto < end) c.compact = { ...src.compact };
+  for (const k of ['toolDiffs', 'attachedFiles', 'ctxRatio']) if (src[k]) c[k] = JSON.parse(JSON.stringify(src[k]));
+  c.forkOf = src.id;
+  saveConv(c);
+  flushConvs(c.id); // 立刻写盘并通知云同步
+  return { ok: true, id: c.id };
 });
 ipcMain.handle('conv:compact', async () => {
   if (!conv) return { ok: false, reason: 'short' };
@@ -4927,6 +5170,7 @@ function convDelete(id) {
   dropPendingConv(id);
   fs.rmSync(path.join(CONV_DIR(), id + '.json'), { force: true });
   fs.rmSync(cpHistFile(id), { force: true });
+  fs.rmSync(path.join(CHECKPOINT_DIR(), String(id).replace(/[^a-z0-9]/gi, '') + '.json'), { force: true }); // 最近一次改动的检查点也一起删
   if (conv?.id === id) conv = null;
   browser.drop(id); // 关掉这个对话的网页
   convsync.removed([id]);
@@ -4981,22 +5225,42 @@ ipcMain.handle('chat:steer', (_e, id, text) => {
   if (!t) return { ok: false, error: 'empty' };
   if (!r || !r.steerable || r.abort.signal.aborted) return { ok: false, error: 'not_running' };
   (r.steer ||= []).push(t);
+  // 模型正在写（还没开始执行工具）：马上停下这次调用，按新要求重来，不用等它把旧要求写完
+  r.callAbort?.abort('steer');
   return { ok: true };
 });
 // 改写提问 / 重新回答：把当前对话退回到第 ordinal 条用户消息之前（之后的内容删掉），界面随后重新发送
+// 改动记录按「第几条用户消息（含提醒继续这类自动消息）」记；界面按「第几个用户气泡」算。这里把前者换成后者
+function cpToVis(c, ord) {
+  let n = -1;
+  let v = -1;
+  for (const m of c.messages || []) {
+    if (m.role !== 'user' || m.expertAsk) continue;
+    n++;
+    if (!m.autoContinue) v++;
+    if (n === ord) return Math.max(0, v); // 「提醒继续」那次改的文件属于它前面那个气泡
+  }
+  return ord;
+}
+const cpVisList = (c) => (c.cpOrdinals || []).map((o) => (o >= 0 ? cpToVis(c, o) : o));
 ipcMain.handle('chat:rewind', (_e, id, ordinal, restoreFiles) => {
   if (!conv || conv.id !== id) return { ok: false, error: 'not_current' };
   if (runs.has(id)) return { ok: false, error: 'running' };
+  // ordinal 是界面上第几个用户气泡（不含「提醒继续」这类自动消息）；改动记录按「第几条用户消息（含自动消息）」记，这里换算一下
   let n = -1;
   let idx = -1;
+  let cpOrd = -1;
   for (let i = 0; i < conv.messages.length; i++) {
     const m = conv.messages[i];
-    if (m.role === 'user' && !m.expertAsk && ++n === Number(ordinal)) {
+    if (m.role !== 'user' || m.expertAsk) continue;
+    cpOrd++;
+    if (!m.autoContinue && ++n === Number(ordinal)) {
       idx = i;
       break;
     }
   }
   if (idx < 1) return { ok: false, error: 'not_found' };
+  ordinal = cpOrd;
   conv.messages = conv.messages.slice(0, idx);
   if (conv.compact && conv.compact.upto >= idx) delete conv.compact;
   if (suggestSeqs.has(id)) suggestSeqs.set(id, suggestSeqs.get(id) + 1);
@@ -5026,7 +5290,18 @@ function answerConfirm(id, ok, by, values) {
   return true;
 }
 ipcMain.handle('confirm:reply', (_e, id, ok, values) => answerConfirm(id, ok, 'desktop', values));
-ipcMain.handle('open:external', (_e, url) => shell.openExternal(url));
+// 用系统浏览器打开外部链接：只认 http / https / mailto（file:、smb:、ms-msdt: 这类协议能直接运行程序，一律不开）
+function openExternalSafe(url) {
+  let u;
+  try {
+    u = new URL(String(url || ''));
+  } catch {
+    return Promise.resolve(false);
+  }
+  if (!['http:', 'https:', 'mailto:'].includes(u.protocol)) return Promise.resolve(false);
+  return shell.openExternal(u.href).then(() => true, () => false);
+}
+ipcMain.handle('open:external', (_e, url) => openExternalSafe(url));
 // 用户协议 / 隐私政策：服务器上的网页，用系统浏览器打开（改了内容要同步改版本号）
 const TERMS_VERSION = '2026-11-26';
 // 带上版本号：系统浏览器之前缓存过旧版也会重新打开新版
@@ -5061,6 +5336,36 @@ canvas.init({
   },
 });
 const CANVAS_METHODS = new Set(['list', 'create', 'open', 'rename', 'remove', 'addShot', 'updateShot', 'deleteShots', 'reorder', 'adopt', 'deleteVersion', 'importAssets', 'deleteAsset', 'assetAsVersion', 'quote', 'generate', 'retrySave', 'composePlan', 'compose', 'cancelCompose', 'deleteCompose', 'exportAdopted']);
+// 画布「AI 帮我写」：把一句简单的想法扩写成详细的图片 / 视频描述（用便宜快速的模型，不进对话记录）
+ipcMain.handle('canvas:polish', async (_e, { kind, title, text, project } = {}) => {
+  if (!currentUser && !loadSettings().useOwnKey) return { error: T('needLogin') }; // 用自己 Key 的不登录也能用
+  const idea = String(text || '').trim().slice(0, 2000);
+  const en = lang === 'en';
+  const sys = kind === 'video'
+    ? (en
+      ? 'You write prompts for an AI video model. Turn the user idea into one vivid prompt (under 120 words): subject and action, scene, camera movement (push in / pan / orbit…), lighting, mood, style. Describe one continuous shot only. Output only the prompt, no title, no quotes, no explanation.'
+      : '你是 AI 视频提示词写手。把用户的想法改写成一段生动具体的视频描述（不超过 150 字）：主体和动作、场景、镜头运动（推近 / 平移 / 环绕等）、光线、氛围、风格。只描述一个连续镜头。只输出描述本身，不要标题、引号和解释。')
+    : (en
+      ? 'You write prompts for an AI image model. Turn the user idea into one vivid prompt (under 120 words): subject, scene, composition and framing, lighting, colors, style and detail level. Output only the prompt, no title, no quotes, no explanation.'
+      : '你是 AI 绘图提示词写手。把用户的想法改写成一段生动具体的画面描述（不超过 150 字）：主体、场景、构图和景别、光线、色彩、风格和细节。只输出描述本身，不要标题、引号和解释。');
+  const user = [project && (en ? `Project: ${project}` : `项目：${project}`), title && (en ? `Shot: ${title}` : `分镜：${title}`), idea ? (en ? `Idea: ${idea}` : `想法：${idea}`) : (en ? 'No idea given: write a fitting prompt for this shot.' : '没写想法：按分镜名称写一个合适的描述。')].filter(Boolean).join('\n');
+  const tgt = cheapTarget(loadSettings());
+  for (const model of tgt.models) {
+    try {
+      const out = String(await suggestCall(tgt.baseUrl, tgt.key, model, [{ role: 'system', content: sys }, { role: 'user', content: user }], 1200))
+        .replace(/<think>[\s\S]*?<\/think>/g, '')
+        .replace(/<think>[\s\S]*$/, '') // 思考内容被截断、没闭合
+        .replace(/^["“「]|["”」]$/g, '')
+        .trim();
+      if (out) return { text: out.slice(0, 1500) };
+    } catch (e) {
+      console.warn('[canvas polish]', e.message);
+    }
+  }
+  return { error: T('canvasPolishFail') };
+});
+// 全局快捷键（快捷提问、截图）有没有注册成功：被别的软件占用时设置里提示
+ipcMain.handle('shortcuts:status', () => ({ quick: quickask.shortcutOk(), shot: screenshot.shortcutOk() }));
 ipcMain.handle('canvas:call', async (_e, method, ...args) => {
   if (!CANVAS_METHODS.has(method)) return { error: 'unknown method' };
   try {
@@ -5643,8 +5948,15 @@ remote.init({
       const c = readConvFile(convId);
       const raw = String(p || '');
       const abs = path.resolve(c.workspace || '', raw);
-      const inWs = c.workspace && !path.relative(c.workspace, abs).startsWith('..') && !path.isAbsolute(path.relative(c.workspace, abs));
-      if (!inWs && !(c.attachedFiles || []).includes(abs)) throw remoteErr('outside_workspace');
+      // 工作文件夹里的：按真实路径再判断一次（符号链接可能指向外面，比如 docs -> ~）
+      let ok = false;
+      if (c.workspace) {
+        try {
+          tools.safePath(c.workspace, abs);
+          ok = true;
+        } catch {}
+      }
+      if (!ok && !(c.attachedFiles || []).includes(abs)) throw remoteErr('outside_workspace');
       return shareToPhone(abs);
     },
     // ---------- 模型 ----------
@@ -6171,7 +6483,21 @@ app.on('render-process-gone', (_e, wc, d) => {
   const url = (() => { try { return wc.getURL(); } catch { return ''; } })();
   const where = /renderer[\\/]index\.html/.test(url) ? 'main-window' : /quick/.test(url) ? 'quick' : url.startsWith('file:') ? 'local-page' : 'web-page';
   errlog.report('crash', { message: `renderer gone: ${d.reason} (exit ${d.exitCode})` }, { where });
+  // 主窗口界面崩了：自动重新加载（后台的 AI 任务在主进程里，不受影响），5 分钟内最多 3 次，避免反复崩溃时死循环
+  if (where === 'main-window' && win && !win.isDestroyed() && wc === win.webContents) {
+    const now = Date.now();
+    rendererRecover = rendererRecover.filter((t) => now - t < 5 * 60 * 1000);
+    if (rendererRecover.length < 3) {
+      rendererRecover.push(now);
+      setTimeout(() => {
+        try {
+          if (win && !win.isDestroyed()) win.webContents.reload();
+        } catch {}
+      }, 500);
+    }
+  }
 });
+let rendererRecover = [];
 app.on('child-process-gone', (_e, d) => {
   if (d.reason === 'clean-exit' || d.reason === 'killed') return;
   errlog.report('crash', { message: `${d.type} gone: ${d.reason} (exit ${d.exitCode})` }, { name: d.name || d.serviceName });
@@ -6374,7 +6700,41 @@ function installProxyFetch() {
   globalThis.fetch = (input, init) => (directHost(input) ? nodeFetch(input, init) : net.fetch(input, init));
 }
 
+// 改文件前自动留的备份：只保留最近 30 天、最多 3000 个（以前只增不减，用久了会占很多空间）。启动一分钟后在后台清理
+async function pruneBackups() {
+  const dir = BACKUP_DIR();
+  let names;
+  try {
+    names = await fs.promises.readdir(dir);
+  } catch {
+    return;
+  }
+  const items = [];
+  for (const n of names) {
+    const t = Number(/^(\d{13})_/.exec(n)?.[1]); // 备份文件名开头是写入时的毫秒时间戳
+    if (t) items.push({ n, t });
+  }
+  items.sort((a, b) => b.t - a.t);
+  const cutoff = Date.now() - 30 * 86400000;
+  for (const [i, it] of items.entries()) {
+    if (i < 3000 && it.t >= cutoff) continue;
+    await fs.promises.rm(path.join(dir, it.n), { force: true }).catch(() => {});
+  }
+}
+// Mac 菜单：系统默认菜单里有「缩放整个窗口」（⌘0 / ⌘+ / ⌘-）和「重新加载」（⌘R），会抢画布的缩放快捷键、也容易误刷新。
+// 只留应用、编辑（复制粘贴全选）、全屏、窗口这几项
+function setMacMenu() {
+  if (process.platform !== 'darwin') return;
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { role: 'appMenu' },
+    { role: 'editMenu' },
+    { label: lang === 'en' ? 'View' : '显示', submenu: [{ role: 'togglefullscreen' }] },
+    { role: 'windowMenu' },
+  ]));
+}
 app.whenReady().then(() => {
+  setMacMenu();
+  setTimeout(() => pruneBackups().catch(() => {}), 60000);
   installProxyFetch();
   // 运行时的 Dock 图标用新图标（安装包里的图标要等下次全量安装包才会换）
   if (process.platform === 'darwin') {
@@ -6409,16 +6769,39 @@ app.whenReady().then(() => {
   // 只允许主窗口使用麦克风（语音输入）；内置浏览器用独立 partition，不受这里影响
   const isMainWindow = (wc) => !!wc && !!win && !win.isDestroyed() && wc.id === win.webContents.id;
   // 其他权限（剪贴板等）保持 Electron 默认的允许，只对媒体权限收紧：主窗口只能用麦克风，不能用摄像头
+  // 默认分区里除了主界面还有画布、快捷小窗等：只有主界面能用麦克风（语音输入）；
+  // 拉起外部程序、定位、通知、摄像头这类权限谁都不给（外链由主进程按 http/https 打开）
+  const DENY_PERMS = new Set(['openExternal', 'geolocation', 'notifications', 'midi', 'midiSysex', 'hid', 'serial', 'usb', 'idle-detection', 'display-capture', 'mediaKeySystem', 'window-management']);
   session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+    if (DENY_PERMS.has(permission)) return callback(false);
     if (permission !== 'media') return callback(true);
     const types = (details && details.mediaTypes) || [];
     callback(isMainWindow(wc) && types.length > 0 && types.every((t) => t === 'audio'));
   });
-  session.defaultSession.setPermissionCheckHandler((wc, permission) => (permission === 'media' ? isMainWindow(wc) : true));
+  session.defaultSession.setPermissionCheckHandler((wc, permission) => (DENY_PERMS.has(permission) ? false : permission === 'media' ? isMainWindow(wc) : true));
   if (process.platform !== 'darwin') {
     win.removeMenu();
     nativeTheme.on('updated', () => {
       if (win && !win.isDestroyed()) win.setTitleBarOverlay?.(titleBarOverlay());
+    });
+  }
+  // 界面只能显示自己的页面：不许跳转到别的地址、不许开新窗口（链接交给系统浏览器，只认 http / https）
+  {
+    const own = (u) => {
+      try {
+        return /^file:/i.test(u) && /[\\/]renderer[\\/][\w-]+\.html/.test(decodeURIComponent(u));
+      } catch {
+        return false; // 地址编码不对：当成别的页面拦下
+      }
+    };
+    win.webContents.on('will-navigate', (e, url) => {
+      if (own(url)) return;
+      e.preventDefault();
+      if (/^https?:/i.test(url)) require('electron').shell.openExternal(url);
+    });
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:/i.test(url)) require('electron').shell.openExternal(url);
+      return { action: 'deny' };
     });
   }
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
@@ -6450,7 +6833,7 @@ app.whenReady().then(() => {
     extraPath: () => runtimes.binDirs(),
     canInstall: (rt) => runtimes.canInstall(rt),
     auth: mcpAuth,
-    openExternal: (url) => shell.openExternal(url),
+    openExternal: (url) => openExternalSafe(url), // 连接器登录地址来自对方服务器，同样只认 http / https
     pages: { ok: T('mcpAuthOk'), fail: T('mcpAuthFail') },
   });
   applyMcp();
@@ -6483,8 +6866,18 @@ function uiFontUrl() {
   const bundled = bundledUiFont();
   if (bundled) return (uiFontOk = require('url').pathToFileURL(bundled).href);
   try {
-    const buf = fs.readFileSync(UI_FONT.file());
-    if (require('crypto').createHash('sha256').update(buf).digest('hex') === UI_FONT.sha256) uiFontOk = require('url').pathToFileURL(UI_FONT.file()).href;
+    // 校验过一次就记下文件大小和修改时间，之后启动只比对这两项，不用每次读 7.8MB 算 sha256
+    const f = UI_FONT.file();
+    const st = fs.statSync(f);
+    const sig = `${UI_FONT.sha256}:${st.size}:${st.mtimeMs}`;
+    let okSig = '';
+    try {
+      okSig = fs.readFileSync(f + '.ok', 'utf8');
+    } catch {}
+    if (okSig === sig || require('crypto').createHash('sha256').update(fs.readFileSync(f)).digest('hex') === UI_FONT.sha256) {
+      uiFontOk = require('url').pathToFileURL(f).href;
+      if (okSig !== sig) fs.writeFile(f + '.ok', sig, () => {});
+    }
   } catch {}
   return uiFontOk;
 }

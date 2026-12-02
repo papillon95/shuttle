@@ -49,7 +49,8 @@ function init(o) {
     if (t !== clip.text) clip = { text: t, changedAt: Date.now() };
   }, 800);
   try {
-    if (!globalShortcut.register(SHORTCUT, toggle)) console.warn('[quick] 快捷键被占用：' + SHORTCUT);
+    shortcutOk = globalShortcut.register(SHORTCUT, toggle);
+    if (!shortcutOk) console.warn('[quick] 快捷键被占用：' + SHORTCUT);
   } catch (e) {
     console.warn('[quick] 注册快捷键失败', e.message);
   }
@@ -96,6 +97,25 @@ function create() {
   });
   win.setAlwaysOnTop(true, 'floating');
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  // 界面只能显示自己的页面：不许跳转到别的地址、不许开新窗口（链接交给系统浏览器，只认 http / https）
+  {
+    const own = (u) => {
+      try {
+        return /^file:/i.test(u) && /[\\/]renderer[\\/][\w-]+\.html/.test(decodeURIComponent(u));
+      } catch {
+        return false;
+      }
+    };
+    win.webContents.on('will-navigate', (e, url) => {
+      if (own(url)) return;
+      e.preventDefault();
+      if (/^https?:/i.test(url)) require('electron').shell.openExternal(url);
+    });
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:/i.test(url)) require('electron').shell.openExternal(url);
+      return { action: 'deny' };
+    });
+  }
   win.loadFile(path.join(__dirname, 'renderer', 'quick.html'));
   win.on('blur', () => {
     // 刚弹出时系统可能先发一次失焦（焦点还没切过来），忽略；
@@ -159,4 +179,5 @@ function dispose() {
   } catch {}
 }
 
-module.exports = { SHORTCUT, init, toggle, dispose, recentClip, buildMessages };
+let shortcutOk = false; // 全局快捷键注册成功没有（被别的软件占用时为 false，设置里提示用户）
+module.exports = { SHORTCUT, init, toggle, dispose, recentClip, buildMessages, shortcutOk: () => shortcutOk };

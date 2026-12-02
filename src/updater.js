@@ -105,7 +105,7 @@ async function downloadPatch(m) {
   const file = path.join(updatesDir(), `shuttle-${m.version}.asar`);
   ofs.writeFileSync(file + '.tmp', buf);
   ofs.renameSync(file + '.tmp', file);
-  ofs.writeFileSync(stateFile(), JSON.stringify({ version: m.version, file, sha256, pendingBoot: 0, downloadedAt: new Date().toISOString() }, null, 2));
+  ofs.writeFileSync(stateFile(), JSON.stringify({ version: m.version, file, sha256, signature: p.signature || '', pendingBoot: 0, downloadedAt: new Date().toISOString() }, null, 2));
 
   // 清理旧补丁（保留新下载的和当前正在运行的）
   const running = isPatched() ? path.basename(global.__shuttle.patch.file) : null;

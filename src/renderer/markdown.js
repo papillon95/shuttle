@@ -7,7 +7,10 @@ function mdInline(t) {
   const codes = [];
   let s = esc(t).replace(/`([^`]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`);
   s = s
+    // 图片：不直接加载外部图片（会泄露访问记录），显示成可点开的链接
+    .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_, alt, url) => `<a data-href="${url}" title="${url}">🖼 ${alt || 'image'}</a>`)
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, txt, url) => `<a data-href="${url}" title="${url}">${txt}</a>`)
+    .replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (_, url) => `<a data-href="${url}">${url}</a>`)
     .replace(/(^|[\s（(：:])(https?:\/\/[^\s<）)，。]+)/g, (_, pre, url) => `${pre}<a data-href="${url}">${url}</a>`)
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
     .replace(/__([^_]+)__/g, '<b>$1</b>')
@@ -16,7 +19,8 @@ function mdInline(t) {
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
 }
 const isTableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
-const tableCells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+// 单元格里转义的竖线（\|）不算分隔
+const tableCells = (l) => l.trim().replace(/^\|/, '').replace(/(^|[^\\])\|$/, '$1').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
 function mdBlock(text) {
   const lines = text.split('\n');
   let out = '';
@@ -93,15 +97,20 @@ function mdBlock(text) {
       let html = '';
       const stack = [];
       for (const it of items) {
-        const lv = it.indent > base + 1 ? 1 : 0;
+        // 最多三级；一次只能往里进一级；同一级里圆点和编号可以混着嵌
+        const want = it.indent <= base + 1 ? 0 : it.indent <= base + 5 ? 1 : 2;
+        const lv = Math.min(want, stack.length);
         const tag = it.ordered ? 'ol' : 'ul';
         while (stack.length > lv + 1) html += `</li></${stack.pop()}>`;
+        if (stack.length === lv + 1 && stack[stack.length - 1] !== tag) html += `</li></${stack.pop()}>`;
         if (stack.length === lv) {
           // 编号不从 1 开始（比如中间被段落隔开后接着写 3.）时保留原来的编号
           html += tag === 'ol' && it.num > 1 ? `<ol start="${it.num}">` : `<${tag}>`;
           stack.push(tag);
         } else html += '</li>';
-        html += `<li>${mdInline(it.text)}`;
+        // 待办列表：- [ ] / - [x]
+        const task = /^\[([ xX])\]\s+(.*)$/.exec(it.text);
+        html += task ? `<li class="task-item"><span class="task-box${task[1] === ' ' ? '' : ' done'}">${task[1] === ' ' ? '☐' : '☑'}</span> ${mdInline(task[2])}` : `<li>${mdInline(it.text)}`;
       }
       while (stack.length) html += `</li></${stack.pop()}>`;
       out += html;
@@ -160,6 +169,32 @@ function highlight(code, lang) {
   }
   return out + esc(code.slice(last));
 }
+// ---------- 数学公式 ----------
+// $…$、\(…\) 是行内公式，$$…$$、\[…\] 是独立一行的公式。用 KaTeX 转成 MathML，由浏览器自己排版（不需要字体文件）。
+// 代码块、行内代码里的不动；$5 到 $10 这种金额不当公式（结尾 $ 前不能是空格、后面不能紧跟数字或字母）
+const MATH_RE = /(`+)[\s\S]*?\1|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<![\\$\w])\$(?=[^\s$])([^$\n]+?)(?<=[^\s$\\])\$(?![\w$])/g;
+function renderMath(tex, display) {
+  try {
+    const h = katex.renderToString(tex.trim(), { output: 'mathml', displayMode: display, throwOnError: false, strict: 'ignore', trust: false, maxExpand: 500 });
+    return display ? `<div class="math-block">${h}</div>` : h;
+  } catch {
+    return esc(display ? `$$${tex}$$` : `$${tex}$`);
+  }
+}
+function mdMath(text) {
+  if (typeof katex === 'undefined' || !/\$|\\\(|\\\[/.test(text)) return mdBlock(text);
+  const maths = [];
+  const put = (tex, display) => `${maths.push({ tex, display }) - 1}`;
+  const src = text.replace(MATH_RE, (m, tick, d1, d2, i1, i2) => {
+    if (tick) return m;
+    if (d1 != null || d2 != null) return '\n\n' + put(d1 ?? d2, true) + '\n\n';
+    return put(i1 ?? i2, false);
+  });
+  if (!maths.length) return mdBlock(text);
+  return mdBlock(src)
+    .replace(/<p>(\d+)<\/p>/g, (_, k) => renderMath(maths[k].tex, maths[k].display))
+    .replace(/(\d+)/g, (_, k) => renderMath(maths[k].tex, maths[k].display));
+}
 function md(text) {
   // 流式输出时最后一个代码块可能还没闭合：先当作代码块显示
   const fences = (text.match(/```/g) || []).length;
@@ -167,7 +202,7 @@ function md(text) {
   const parts = text.split(/```([\w+#.-]*)[^\n]*\n?([\s\S]*?)```/g);
   let html = '';
   for (let i = 0; i < parts.length; i += 3) {
-    html += mdBlock(parts[i]);
+    html += mdMath(parts[i]);
     if (i + 2 < parts.length) {
       const lang = parts[i + 1] || '';
       html += `<div class="code"><div class="code-head"><span>${esc(lang || 'text')}</span><button class="code-copy" type="button">${esc(T('copy'))}</button></div><pre><code>${highlight(parts[i + 2].replace(/\n$/, ''), lang)}</code></pre></div>`;

@@ -13,6 +13,8 @@
     assetFilter: 'all',
     pick: null, // 素材库挑参考图模式：{ shotId, kind }
     imageSec: 3,
+    polishing: new Set(), // 正在「AI 帮我写」的 分镜:模式
+    polishUndo: null, // { key, prev }：润色前的描述，可以撤销
   };
   const IMAGE_ASPECTS = ['16:9', '9:16', '1:1', '4:3', '3:4', '3:2', '2:3'];
   const VIDEO_ASPECTS = ['16:9', '9:16', '1:1'];
@@ -30,6 +32,18 @@
     const d = new Date(t);
     return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   };
+  // 内容没变就不重画：视频生成进度每隔几秒推一次，整块重画会让卡片里的视频重新加载、正在悬停播放的视频被打断
+  function setHtml(el, html) {
+    if (el._html === html) return false;
+    el._html = html;
+    el.innerHTML = html;
+    return true;
+  }
+  // 应用内的确认框（系统自带的 confirm 弹窗样式和软件不一致，还会挡住整个窗口）
+  async function confirmBox(text, okLabel, danger = true) {
+    const ok = await showModal(`<p class="cv-confirm">${esc(text)}</p><div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="${danger ? 'danger' : 'primary'}" data-ok>${esc(okLabel || T('delete'))}</button></div>`);
+    return !!ok;
+  }
   async function call(m, ...a) {
     const r = await api(m, ...a);
     if (r?.error) {
@@ -69,13 +83,14 @@
     <div class="cv-main">
       <div class="cv-tools">
         <button id="cvAssetsBtn" type="button">${esc(T('canvasAssets'))}</button>
+        <button id="cvAiPlan" type="button" class="cv-ai">${esc(T('canvasAiPlan'))}</button>
         <div class="spacer"></div>
         <button id="cvZoomOut" type="button" class="small">−</button><span id="cvZoomPct" class="cv-zoom"></span><button id="cvZoomIn" type="button" class="small">+</button>
         <button id="cvFit" type="button" class="small">${esc(T('canvasFit'))}</button>
         <button id="cvAddShot" type="button" class="primary">${esc(T('canvasAddShot'))}</button>
         <button id="cvDelSel" type="button" class="danger"></button>
       </div>
-      <div id="cvStage" class="cv-stage"><div id="cvBoard" class="cv-board"></div><div id="cvEmpty" class="cv-empty hidden"></div></div>
+      <div id="cvStage" class="cv-stage"><div id="cvBoard" class="cv-board"></div><div id="cvEmpty" class="cv-empty hidden"><p>${esc(T('canvasEmpty'))}</p><div class="cv-empty-acts"><button id="cvEmptyAi" type="button" class="primary">${esc(T('canvasAiPlan'))}</button><button id="cvEmptyAdd" type="button">${esc(T('canvasAddShot'))}</button></div></div></div>
       <div class="cv-bar">
         <span id="cvSelInfo" class="cv-selinfo"></span>
         <button id="cvSelAll" type="button" class="small">${esc(T('selectAll'))}</button>
@@ -111,7 +126,9 @@
       id = p.id;
     }
     await loadProject(id);
+    layoutBoard();
   }
+  if (typeof enhanceSelect === 'function') enhanceSelect($('cvProj'), { className: 'pick-field' });
   function closeCanvas() {
     cv.open = false;
     document.body.classList.remove('canvas-on');
@@ -203,7 +220,7 @@
     window.api.canvasOpenPath(r.dir);
   };
   $('cvDelete').onclick = async () => {
-    if (!confirm(T('canvasDeleteConfirm', { name: cv.p.name }))) return;
+    if (!(await confirmBox(T('canvasDeleteConfirm', { name: cv.p.name })))) return;
     if ((await call('remove', cv.p.id)) == null) return;
     cv.p = null;
     cv.projects = (await call('list')) || [];
@@ -217,6 +234,30 @@
     $('cvBoard').style.transform = `translate(${cv.pan.x}px, ${cv.pan.y}px) scale(${cv.zoom})`;
     $('cvZoomPct').textContent = Math.round(cv.zoom * 100) + '%';
   }
+  // 卡片按画布区域的宽度换行（右侧面板打开、窗口变窄时不会有卡片跑到看不见的地方）
+  // layoutZoom：排版时按哪个缩放比例算宽度（「适应全部」缩小后，卡片按缩小后的宽度多排几列）
+  cv.layoutZoom = 1;
+  function layoutBoard() {
+    const w = $('cvStage').clientWidth;
+    if (w > 0) $('cvBoard').style.width = Math.max(300, w / cv.layoutZoom) + 'px';
+  }
+  new ResizeObserver(() => cv.open && layoutBoard()).observe($('cvStage'));
+  function fitAll() {
+    const st = $('cvStage');
+    const b = $('cvBoard');
+    // 从 100% 往下试：按这个比例重新排版后整块能放进画布区域就停（卡片少时停在 100%）
+    let z = 1;
+    for (; z > 0.3; z = Math.round((z - 0.05) * 100) / 100) {
+      cv.layoutZoom = z;
+      layoutBoard();
+      if (b.offsetHeight * z <= st.clientHeight && b.offsetWidth * z <= st.clientWidth + 1) break;
+    }
+    cv.zoom = Math.max(0.3, z);
+    cv.layoutZoom = cv.zoom;
+    layoutBoard();
+    cv.pan = { x: 0, y: 0 };
+    applyTransform();
+  }
   function zoomTo(z, cx, cy) {
     const nz = Math.min(2, Math.max(0.3, z));
     const r = $('cvStage').getBoundingClientRect();
@@ -229,8 +270,12 @@
   }
   $('cvZoomIn').onclick = () => zoomTo(cv.zoom + 0.1);
   $('cvZoomOut').onclick = () => zoomTo(cv.zoom - 0.1);
-  $('cvFit').onclick = () => {
+  $('cvFit').onclick = fitAll;
+  // 双击缩放比例：回到 100%
+  $('cvZoomPct').ondblclick = () => {
     cv.zoom = 1;
+    cv.layoutZoom = 1;
+    layoutBoard();
     cv.pan = { x: 0, y: 0 };
     applyTransform();
   };
@@ -286,7 +331,9 @@
     const v = verOf(s, kind);
     const run = runningOf(s, kind);
     const fail = !run && lastFail(s, kind);
-    let media = `<div class="cvc-ph">${esc(T(kind === 'image' ? 'canvasImgPh' : 'canvasVidPh'))}</div>`;
+    // 还没生成：写了描述就显示描述摘要（看得出每个分镜要拍什么），没写才显示通用提示
+    const pr = String(s[kind]?.prompt || '').trim();
+    let media = pr ? `<div class="cvc-ph cvc-pr"><span>${esc(pr.slice(0, 160))}</span></div>` : `<div class="cvc-ph">${esc(T(kind === 'image' ? 'canvasImgPh' : 'canvasVidPh'))}</div>`;
     if (v && kind === 'image') media = `<img src="${fileUrl(v.path)}" loading="lazy" draggable="false" />`;
     if (v && kind === 'video') media = `<video src="${fileUrl(v.path)}" ${v.thumb ? `poster="${fileUrl(v.path.replace(/\.[^.]+$/, '.jpg'))}"` : ''} muted loop playsinline preload="metadata"></video><span class="cvc-play">▶</span>`;
     const overlay = run ? `<div class="cvc-run"><i class="cv-spin"></i>${esc(statusText(run))}</div>` : fail ? `<div class="cvc-fail" title="${esc(fail.error || '')}">${esc(T('canvasLastFailed'))}</div>` : '';
@@ -296,7 +343,7 @@
     const shots = cv.p.shots;
     cv.sel = cv.sel.filter((id) => shots.some((s) => s.id === id));
     if (cv.active && !shots.some((s) => s.id === cv.active)) cv.active = null;
-    $('cvBoard').innerHTML =
+    const cards =
       shots
         .map((s, i) => {
           const si = cv.sel.indexOf(s.id);
@@ -308,9 +355,34 @@
             <div class="cvc-foot">${esc(T('canvasVersions', { n: nVer }))}${s.mode === 'video' ? ' · ' + esc(T('canvasVideo')) : ''}</div>
           </div>`;
         })
-        .join('') + `<button class="cv-card cv-add" id="cvAddCard" type="button"><span>+</span>${esc(T('canvasAddOne'))}</button>`;
+        .map((html, i) => ({ id: shots[i].id, html }));
+    $('cvEmpty').classList.toggle('hidden', shots.length > 0);
+    layoutBoard();
+    applyTransform();
+    const board = $('cvBoard');
+    const existing = [...board.querySelectorAll('.cv-card[data-id]')];
+    // 顺序和数量没变：只换内容变了的那几张卡（生成进度更新时别的卡片里的视频不会被打断）
+    if (existing.length === cards.length && $('cvAddCard') && existing.every((el, i) => el.dataset.id === cards[i].id)) {
+      cards.forEach((c, i) => {
+        if (existing[i]._html === c.html) return;
+        const t = document.createElement('template');
+        t.innerHTML = c.html.trim();
+        const n = t.content.firstElementChild;
+        n._html = c.html;
+        existing[i].replaceWith(n);
+        bindCard(n);
+      });
+      return;
+    }
+    board.innerHTML = cards.map((c) => c.html).join('') + `<button class="cv-card cv-add" id="cvAddCard" type="button"><span>+</span>${esc(T('canvasAddOne'))}</button>`;
     $('cvAddCard').onclick = () => addShot();
-    for (const el of $('cvBoard').querySelectorAll('.cv-card[data-id]')) {
+    board.querySelectorAll('.cv-card[data-id]').forEach((el, i) => {
+      el._html = cards[i].html;
+      bindCard(el);
+    });
+  }
+  function bindCard(el) {
+    {
       const id = el.dataset.id;
       el.onclick = (e) => {
         if (e.target.closest('.cvc-sel')) return;
@@ -354,9 +426,6 @@
         call('reorder', cv.p.id, ids);
       };
     }
-    $('cvEmpty').classList.toggle('hidden', shots.length > 0);
-    $('cvEmpty').textContent = T('canvasEmpty');
-    applyTransform();
   }
   async function addShot() {
     const id = await call('addShot', cv.p.id, {}, cv.active || undefined);
@@ -368,7 +437,7 @@
   $('cvAddShot').onclick = addShot;
   $('cvDelSel').onclick = async () => {
     if (!cv.sel.length) return;
-    if (!confirm(T('canvasDelShotsConfirm', { n: cv.sel.length }))) return;
+    if (!(await confirmBox(T('canvasDelShotsConfirm', { n: cv.sel.length })))) return;
     if ((await call('deleteShots', cv.p.id, cv.sel)) != null) cv.sel = [];
   };
 
@@ -397,7 +466,7 @@
 
   // 分镜顺序预览：每个分镜采用的作品，按顺序排一行
   function renderSeq() {
-    $('cvSeq').innerHTML =
+    const seqHtml =
       `<div class="cvs-head"><b>${esc(T('canvasSeqTitle'))}</b><span>${esc(T('canvasSeqTip'))}</span></div><div class="cvs-row">` +
       cv.p.shots
         .map((s, i) => {
@@ -407,6 +476,7 @@
         })
         .join('') +
       '</div>';
+    if (!setHtml($('cvSeq'), seqHtml)) return;
     for (const el of $('cvSeq').querySelectorAll('.cvs-item')) {
       el.onclick = () => {
         cv.active = el.dataset.id;
@@ -417,7 +487,7 @@
   }
   function renderComposes() {
     const list = cv.p.composes || [];
-    $('cvComposes').innerHTML = list.length
+    const composesHtml = list.length
       ? `<div class="cvs-head"><b>${esc(T('canvasComposeRecords'))}</b></div>` +
         list
           .slice(0, 8)
@@ -429,6 +499,7 @@
           })
           .join('')
       : '';
+    if (!setHtml($('cvComposes'), composesHtml)) return;
     for (const row of $('cvComposes').querySelectorAll('.cvx-row')) {
       const c = list.find((x) => x.id === row.dataset.id);
       for (const b of row.querySelectorAll('button')) {
@@ -437,7 +508,7 @@
           if (a === 'play') window.api.canvasOpenPath(c.path);
           else if (a === 'reveal') window.api.canvasReveal(c.path);
           else if (a === 'cancel') call('cancelCompose', cv.p.id, c.id);
-          else if (a === 'del' && confirm(T('canvasDelComposeConfirm'))) call('deleteCompose', cv.p.id, c.id);
+          else if (a === 'del') confirmBox(T('canvasDelComposeConfirm')).then((ok) => ok && call('deleteCompose', cv.p.id, c.id));
         };
       }
     }
@@ -465,7 +536,9 @@
     return o;
   }
   /** 本地先改（界面马上反映），再排队存盘 */
-  function edit(s, patch) {
+  function edit(s0, patch) {
+    // 面板上的按钮可能还拿着推送前的旧对象：按编号取最新的，改动才会落在界面正在显示的数据上
+    const s = shotById(s0.id) || s0;
     for (const [k, v] of Object.entries(patch)) {
       if (v && typeof v === 'object' && !Array.isArray(v)) Object.assign(s[k], v);
       else s[k] = v;
@@ -494,7 +567,9 @@
     // 正在输入的框：保留内容和光标位置（项目数据更新时整个面板会重画）
     const ae = document.activeElement;
     const keep = ae && $('cvPanel').contains(ae) && ae.id ? { id: ae.id, v: ae.value, a: ae.selectionStart, b: ae.selectionEnd } : null;
-    if (!force && keep && (keep.id === 'cvpPrompt' || keep.id === 'cvpTitle')) {
+    // 正在输入，或者面板里的下拉框正开着：只更新会变的部分（整体重画会让下拉弹层对不上已经被替换的选择框）
+    const pickOpen = [...document.querySelectorAll('.pick-pop')].length && $('cvPanel').querySelector('.pick-btn.open');
+    if (!force && (pickOpen || (keep && (keep.id === 'cvpPrompt' || keep.id === 'cvpTitle')))) {
       renderPanelLive(s);
       return;
     }
@@ -506,7 +581,7 @@
       <div class="cvp-head"><b>${esc(T('canvasShotSettings'))}</b><div class="spacer"></div><button id="cvpClose" type="button" class="bp-btn"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
       <label class="cvp-f"><span>${esc(T('canvasShotTitle'))}</span><input id="cvpTitle" maxlength="40" value="${esc(s.title)}" /></label>
       <div class="cv-seg cvp-mode"><button type="button" data-m="image" class="${kind === 'image' ? 'on' : ''}">${esc(T('canvasImage'))}</button><button type="button" data-m="video" class="${kind === 'video' ? 'on' : ''}">${esc(T('canvasVideo'))}</button></div>
-      <label class="cvp-f"><span>${esc(T(kind === 'image' ? 'canvasImgPrompt' : 'canvasVidPrompt'))}</span><textarea id="cvpPrompt" rows="6" placeholder="${esc(T(kind === 'image' ? 'canvasImgPromptPh' : 'canvasVidPromptPh'))}">${esc(st.prompt)}</textarea></label>
+      <div class="cvp-f"><div class="cvp-lab"><span>${esc(T(kind === 'image' ? 'canvasImgPrompt' : 'canvasVidPrompt'))}</span><button id="cvpUndo" type="button" class="small ghost hidden">${esc(T('canvasPolishUndo'))}</button><button id="cvpPolish" type="button" class="small cv-ai" title="${esc(T('canvasPolishTip'))}">${esc(T('canvasPolish'))}</button></div><textarea id="cvpPrompt" data-kind="${kind}" rows="6" placeholder="${esc(T(kind === 'image' ? 'canvasImgPromptPh' : 'canvasVidPromptPh'))}">${esc(st.prompt)}</textarea></div>
       <div class="cvp-grid">
         <label class="cvp-f"><span>${esc(T('canvasAspect'))}</span><select id="cvpAspect">${aspects.map((a) => `<option ${a === st.aspect ? 'selected' : ''}>${a}</option>`).join('')}</select></label>
         ${
@@ -539,7 +614,28 @@
         renderBoard();
       };
     }
-    $('cvpPrompt').oninput = (e) => edit(s, { [kind]: { prompt: e.target.value } });
+    $('cvpPrompt').oninput = (e) => {
+      edit(s, { [kind]: { prompt: e.target.value } });
+      $('cvpUndo').classList.add('hidden');
+      cv.polishUndo = null; // 自己改过了，就不提供撤销了（撤销会把手改的内容盖掉）
+    };
+    $('cvpPolish').onclick = () => polishPrompt(s, kind);
+    const pkey = s.id + ':' + kind;
+    if (cv.polishing.has(pkey)) {
+      $('cvpPolish').disabled = true;
+      $('cvpPolish').textContent = T('canvasPolishing');
+      $('cvpPrompt').readOnly = true;
+    }
+    // 润色后的「撤销」：面板重画后照样显示
+    if (cv.polishUndo?.key === pkey) $('cvpUndo').classList.remove('hidden');
+    $('cvpUndo').onclick = () => {
+      if (cv.polishUndo?.key !== s.id + ':' + kind) return;
+      const prev = cv.polishUndo.prev;
+      cv.polishUndo = null;
+      $('cvpPrompt').value = prev;
+      edit(s, { [kind]: { prompt: prev } });
+      $('cvpUndo').classList.add('hidden');
+    };
     $('cvpAspect').onchange = (e) => edit(s, { [kind]: { aspect: e.target.value } }) || renderPanelLive(s);
     if (kind === 'image') $('cvpQuality').onchange = (e) => edit(s, { image: { quality: e.target.value } }) || renderPanelLive(s);
     else {
@@ -554,6 +650,7 @@
         e.target.value = '';
       };
     $('cvpGen').onclick = () => quoteAndGenerate([s.id], kind);
+    if (typeof enhanceSelect === 'function') for (const id of ['cvpAspect', 'cvpQuality', 'cvpRes', 'cvpDur', 'cvpRefShot']) $(id) && enhanceSelect($(id), { className: 'pick-field' });
     renderPanelLive(s);
     if (keep) {
       const el = $(keep.id);
@@ -590,7 +687,7 @@
     $('cvpGen').disabled = !!run;
     const vers = s.versions.filter((v) => v.kind === kind);
     $('cvpVerCount').textContent = vers.length ? `(${vers.length})` : '';
-    $('cvpVers').innerHTML =
+    const versHtml =
       vers
         .map((v) => {
           const adopted = s.adopted[kind] === v.id;
@@ -611,6 +708,7 @@
               </div></div></div>`;
         })
         .join('') || `<p class="cvp-none">${esc(T('canvasNoVersions'))}</p>`;
+    if (!setHtml($('cvpVers'), versHtml)) return;
     for (const row of $('cvpVers').querySelectorAll('.cvv')) {
       const v = vers.find((x) => x.id === row.dataset.id);
       for (const b of row.querySelectorAll('button')) {
@@ -620,12 +718,13 @@
           else if (a === 'open') window.api.canvasOpenPath(v.path);
           else if (a === 'reveal') window.api.canvasReveal(v.path);
           else if (a === 'retry') call('retrySave', cv.p.id, s.id, v.id);
-          else if (a === 'del' && confirm(T('canvasDelVersionConfirm'))) call('deleteVersion', cv.p.id, s.id, v.id);
+          else if (a === 'del') confirmBox(T('canvasDelVersionConfirm')).then((ok) => ok && call('deleteVersion', cv.p.id, s.id, v.id));
           else if (a === 'toVideo') {
             // 用这张图做视频的参考图（首帧），切到视频
-            if (s.adopted.image !== v.id) call('adopt', cv.p.id, s.id, v.id);
-            const refs = [{ type: 'shot', id: s.id }, ...s.video.refs.filter((r) => !(r.type === 'shot' && r.id === s.id))].slice(0, 7);
-            edit(s, { mode: 'video', video: { refs, ...(s.video.prompt ? {} : { prompt: s.image.prompt }) } });
+            const cur = shotById(s.id) || s;
+            if (cur.adopted.image !== v.id) call('adopt', cv.p.id, cur.id, v.id);
+            const refs = [{ type: 'shot', id: cur.id }, ...cur.video.refs.filter((r) => !(r.type === 'shot' && r.id === cur.id))].slice(0, 7);
+            edit(cur, { mode: 'video', video: { refs, ...(cur.video.prompt ? {} : { prompt: cur.image.prompt }) } });
             renderPanel(true);
             renderBoard();
           }
@@ -633,7 +732,40 @@
       }
     }
   }
-  function addRef(s, kind, ref) {
+  // 「AI 帮我写」：把一句话的想法扩写成详细描述；写完可以撤销
+  async function polishPrompt(s0, kind) {
+    const s = shotById(s0.id) || s0;
+    const key = s.id + ':' + kind;
+    const b = $('cvpPolish');
+    const ta = $('cvpPrompt');
+    if (!b || !ta || b.disabled || cv.polishing.has(key)) return;
+    const prev = ta.value;
+    cv.polishing.add(key); // 等待期间面板可能整个重画：重画时按这个状态显示「正在写」、锁住输入框
+    b.disabled = true;
+    b.textContent = T('canvasPolishing');
+    ta.readOnly = true; // 等待时打的字会被结果盖掉：先锁住
+    const r = await window.api.canvasPolish({ kind, title: s.title, text: prev, project: cv.p.name });
+    cv.polishing.delete(key);
+    // 等待期间可能换了分镜或模式：只改还是这个分镜、这个模式的输入框
+    const cur = shotById(s.id);
+    const box = $('cvpPrompt');
+    const still = cur && cv.active === s.id && cur.mode === kind && box && box.dataset.kind === kind;
+    if (still) {
+      box.readOnly = false;
+      $('cvpPolish').disabled = false;
+      $('cvpPolish').textContent = T('canvasPolish');
+    }
+    if (r?.error || !r?.text) return showToast(r?.error || T('canvasPolishFail'));
+    edit(s, { [kind]: { prompt: r.text } });
+    cv.polishUndo = { key, prev };
+    if (still) {
+      box.value = r.text;
+      $('cvpUndo').classList.remove('hidden');
+    }
+    showToast(T('canvasPolished'), 'info');
+  }
+  function addRef(s0, kind, ref) {
+    const s = shotById(s0.id) || s0;
     const max = kind === 'image' ? 4 : 7;
     const refs = s[kind].refs.filter((r) => !(r.type === ref.type && r.id === ref.id));
     if (refs.length >= max) return showToast(T('canvasRefsMax', { n: max }), 'info');
@@ -649,7 +781,7 @@
     $('cvPickTip').classList.toggle('hidden', !cv.pick);
     $('cvAssets').classList.toggle('picking', !!cv.pick);
     const s = cv.active && shotById(cv.active);
-    $('cvAssetList').innerHTML =
+    const assetsHtml =
       list
         .map(
           (a) => `<div class="cva-item" data-id="${esc(a.id)}">
@@ -663,6 +795,7 @@
           </div></div>`,
         )
         .join('') || `<p class="cvp-none">${esc(T('canvasNoAssets'))}</p>`;
+    if (!setHtml($('cvAssetList'), assetsHtml)) return;
     for (const el of $('cvAssetList').querySelectorAll('.cva-item')) {
       const a = cv.p.assets.find((x) => x.id === el.dataset.id);
       el.onclick = (e) => {
@@ -680,7 +813,7 @@
           else if (act === 'ver' && sh) {
             if (await call('assetAsVersion', cv.p.id, sh.id, a.id)) showToast(T('canvasAssetAdded', { t: sh.title }), 'info');
           } else if (act === 'reveal') window.api.canvasReveal(a.path);
-          else if (act === 'del' && confirm(T('canvasDelAssetConfirm'))) call('deleteAsset', cv.p.id, a.id);
+          else if (act === 'del' && (await confirmBox(T('canvasDelAssetConfirm')))) call('deleteAsset', cv.p.id, a.id);
         };
       }
     }
@@ -727,6 +860,107 @@
       $('cvAssets').classList.remove('hidden');
     } else if (ids) showToast(T('canvasImportNone'), 'info');
   });
+
+  // ---------- AI 写分镜 ----------
+  async function aiPlan() {
+    if (typeof currentUser !== 'undefined' && !currentUser) return showToast(T('needLogin'), 'info');
+    if (typeof running !== 'undefined' && running) return showToast(T('waitTask'), 'info');
+    const ok = await showModal(
+      `<h3>${esc(T('canvasAiPlanTitle'))}</h3><p class="cvq-note">${esc(T('canvasAiPlanTip'))}</p>
+      <textarea id="cvaiIdea" class="cv-ai-idea" rows="5" placeholder="${esc(T('canvasAiPlanPh'))}"></textarea>
+      <div class="cvp-grid"><label class="cvp-f"><span>${esc(T('canvasAiPlanCount'))}</span><select id="cvaiN">${[3, 4, 5, 6, 8, 10].map((n) => `<option ${n === 5 ? 'selected' : ''}>${n}</option>`).join('')}</select></label></div>
+      <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="primary" data-ok>${esc(T('canvasAiPlanGo'))}</button></div>`,
+      (box) => {
+        setTimeout(() => box.querySelector('#cvaiIdea').focus(), 0);
+        return () => ({ idea: box.querySelector('#cvaiIdea').value.trim(), n: Number(box.querySelector('#cvaiN').value) || 5 });
+      },
+    );
+    if (!ok) return;
+    if (!ok.idea) return showToast(T('canvasAiPlanEmpty'), 'info');
+    if (typeof running !== 'undefined' && running) return showToast(T('waitTask'), 'info'); // 填写期间别的任务开始了
+    // 项目里只有完全没动过的空白分镜（新建项目自带一张，标题也还是默认的「分镜 01」）：先清掉，AI 写的分镜从 01 开始
+    const untouched = (x, i) => x.title === T('canvasShotName', { n: String(i + 1).padStart(2, '0') }) && !x.image.prompt && !x.video.prompt && !x.versions.length && !x.image.refs.length && !x.video.refs.length;
+    if (cv.p.shots.length && cv.p.shots.every(untouched)) await call('deleteShots', cv.p.id, cv.p.shots.map((x) => x.id));
+    // 在新对话里交给 AI：它会用画布工具把分镜加进当前项目（只写描述，不生成、不扣生成的额度），加好后画布自动打开
+    closeCanvas();
+    // 输入框里原来写了一半的话、选好的附件先收起来，发完再放回去（不然会被覆盖、或者被一起发给 AI）
+    const draft = $('input').value;
+    const keepImgs = typeof pendingImages !== 'undefined' ? pendingImages.splice(0) : [];
+    const keepFiles = typeof pendingFiles !== 'undefined' ? pendingFiles.splice(0) : [];
+    if (typeof newChatIn === 'function') await newChatIn('');
+    $('input').value = T('canvasAiPlanMsg', { name: cv.p.name, id: cv.p.id, n: ok.n, idea: ok.idea });
+    if (typeof autosizeInput === 'function') autosizeInput();
+    await submit();
+    if (draft || keepImgs.length || keepFiles.length) {
+      $('input').value = draft;
+      if (typeof pendingImages !== 'undefined') pendingImages.push(...keepImgs);
+      if (typeof pendingFiles !== 'undefined') pendingFiles.push(...keepFiles);
+      if (typeof renderAttachments === 'function') renderAttachments();
+      if (typeof autosizeInput === 'function') autosizeInput();
+    }
+  }
+  $('cvAiPlan').onclick = aiPlan;
+  $('cvEmptyAi').onclick = aiPlan;
+  $('cvEmptyAdd').onclick = () => addShot();
+
+  // ---------- 键盘：Esc 关面板 / 关画布，Delete 删所选，⌘A 全选，⌘0 适应全部，⌘+ / ⌘- 缩放 ----------
+  // 挂在 window 的捕获阶段：比设置等弹窗自己的 Esc 处理先执行，才能看到「上面还盖着弹窗」，不会弹窗关了画布也跟着关
+  window.addEventListener('keydown', (e) => {
+    if (!cv.open || e.defaultPrevented || e.isComposing) return;
+    if (!$('cvModal').classList.contains('hidden')) {
+      if (e.key === 'Escape') $('cvModal')._close?.();
+      return;
+    }
+    // 画布上面盖着别的弹窗（设置等）、或者下拉框 / 弹出菜单正开着：键盘归它们
+    if (document.querySelector('.modal:not(.hidden):not(#cvModal), .pick-pop')) return;
+    const t = e.target;
+    // 焦点在侧栏等画布以外的地方：不处理（侧栏里按 Delete 不该去删分镜）
+    if (t && t !== document.body && !view.contains(t)) return;
+    // 勾选框、按钮不算「正在打字」：勾几张再按 Delete 是最常见的用法
+    const typing = t && (t.isContentEditable || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || (t.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|range|color|file)$/i.test(t.type)));
+    const mod = e.metaKey || e.ctrlKey;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (!$('cvMenu').classList.contains('hidden')) $('cvMenu').classList.add('hidden');
+      else if (player) stopPlayer();
+      else if (cv.pick) stopPick();
+      else if (typing) t.blur();
+      else if (cv.active) {
+        cv.active = null;
+        renderBoard();
+        renderPanel(true);
+      } else closeCanvas();
+      return;
+    }
+    if (typing || player) return; // 打字时、全屏预览时其他快捷键不管
+    if ((e.key === 'Delete' || e.key === 'Backspace') && cv.sel.length) {
+      e.preventDefault();
+      $('cvDelSel').click();
+    } else if (mod && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      $('cvSelAll').click();
+    } else if (e.key === '0' && !e.altKey) {
+      // 缩放：带不带 Ctrl / ⌘ 都行（Mac 默认菜单里 ⌘0 / ⌘+ / ⌘- 是缩放整个窗口，可能被菜单先拦走，单按数字键两边都一样）
+      e.preventDefault();
+      fitAll();
+    } else if ((e.key === '=' || e.key === '+') && !e.altKey) {
+      e.preventDefault();
+      zoomTo(cv.zoom + 0.1);
+    } else if (e.key === '-' && !e.altKey) {
+      e.preventDefault();
+      zoomTo(cv.zoom - 0.1);
+    }
+  }, true);
+  // 按钮提示里写上快捷键：Windows 显示 Ctrl，Mac 显示 ⌘
+  {
+    const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
+    const k = isMac ? '⌘' : 'Ctrl+';
+    $('cvZoomIn').title = T('canvasKeyZoomIn');
+    $('cvZoomOut').title = T('canvasKeyZoomOut');
+    $('cvFit').title = T('canvasKeyFit');
+    $('cvSelAll').title = T('canvasKeySelAll', { k });
+    $('cvDelSel').title = T('canvasKeyDel');
+  }
 
   // ---------- 报价和生成 ----------
   async function quoteAndGenerate(shotIds, kind) {
@@ -883,11 +1117,18 @@
         box.innerHTML = '';
         resolve(v);
       };
+      m._close = () => done(null);
       getter = setup ? setup(box, done) : null;
       if (typeof getter !== 'function') getter = null;
       for (const b of box.querySelectorAll('[data-close]')) b.onclick = () => done(null);
+      // 焦点移进弹窗：按 Enter 是确定，也不会再次触发后面打开弹窗的那个按钮（有输入框的弹窗由 setup 自己聚焦）
+      setTimeout(() => {
+        if (!box.contains(document.activeElement)) (box.querySelector('[data-ok]') || box.querySelector('[data-close]'))?.focus();
+      }, 0);
       for (const b of box.querySelectorAll('[data-ok]')) b.onclick = () => done(getter ? getter() : true);
-      m.onclick = (e) => e.target === m && done(null);
+      let downOnBg = false;
+      m.onmousedown = (e) => (downOnBg = e.target === m);
+      m.onclick = (e) => e.target === m && downOnBg && done(null);
     });
   }
 

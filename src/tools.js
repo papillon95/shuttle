@@ -919,7 +919,7 @@ const bgJobs = new Map(); // id -> { child, command, root, out, readPos, dropped
 let bgSeq = 0;
 function bgAppend(job, chunk) {
   job.out += chunk;
-  if (job.out.length > BG_KEEP) {
+  if (job.out.length > BG_KEEP * 1.5) {
     const cut = job.out.length - BG_KEEP;
     job.out = job.out.slice(cut);
     job.dropped += cut;
@@ -935,6 +935,9 @@ function startBackground(root, command, extraPath = []) {
   const env = { ...process.env, ...secretEnv(), ...(extraPath.length ? { PATH: [...extraPath, process.env.PATH || ''].join(path.delimiter) } : {}), FORCE_COLOR: '0' };
   // 非 Windows 用独立进程组，停止时能连子进程一起结束
   const child = require('child_process').spawn(shell, args, { cwd: root, env, windowsHide: true, detached: !isWin });
+  // 已结束的后台命令：超过 30 分钟或多于 20 条就丢掉最早的（输出和进程对象一直留着会慢慢占内存）
+  const doneJobs = [...bgJobs.values()].filter((j) => j.done);
+  for (const [k, j] of doneJobs.entries()) if (doneJobs.length - k > 20 || Date.now() - (j.endedAt || j.startedAt) > 30 * 60 * 1000) bgJobs.delete(j.id);
   const id = 'bg' + ++bgSeq;
   const job = { id, child, command, root, out: '', readPos: 0, dropped: 0, done: false, code: null, startedAt: Date.now(), waiters: [] };
   bgJobs.set(id, job);
@@ -943,6 +946,7 @@ function startBackground(root, command, extraPath = []) {
   const finish = (code) => {
     if (job.done) return;
     job.done = true;
+    job.endedAt = Date.now();
     job.code = code;
     job.waiters.splice(0).forEach((f) => f());
   };

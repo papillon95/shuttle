@@ -6,6 +6,8 @@ const { execFileSync } = require('child_process');
 const path = require('path');
 
 exports.default = async function (context) {
+  // 所有平台：先关掉 Electron 里不需要的危险开关（改的是程序文件，必须在签名之前）
+  require('./flip-fuses').flipApp(context);
   if (context.electronPlatformName !== 'darwin') return;
   const app = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`);
   // 终端用的 node-pty 靠 spawn-helper 启动 shell，必须有可执行权限（npm 解压后有时没有）

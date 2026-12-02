@@ -92,6 +92,27 @@ for (const cmd of [
   'echo "push it"', 'git log --grep=push', 'rm a.txt', 'git pull',
 ]) eq('不用强制确认 ' + cmd, alwaysConfirm(cmd), '');
 
+// 只读判断不能被绕过：能执行程序 / 写文件的参数、变量、工作文件夹外的路径都要确认
+const ROOT = '/Users/x/proj';
+for (const cmd of [
+  'rg --pre bash -e . payload.sh', 'sed -n "w /Users/v/.zshenv" p.txt', 'sort -o ~/.zshrc p.txt', 'uniq p.txt out.txt', 'tree -o file',
+  'cat ~/.ssh/id_rsa', 'cat /etc/hosts', 'echo $MY_SECRET | cut -c1-12', 'cat ../../etc/passwd', 'date -s 2020-01-01', 'rg -z foo .',
+]) eq('非只读（防绕过） ' + cmd, readOnlyCommand(cmd, ROOT), false);
+for (const cmd of [
+  "sed -n '10,20p' src/a.js", 'sed -n 5p a.txt', 'cat /Users/x/proj/a.js', 'rg -n foo src', 'sort a.txt | uniq -c', 'date +%Y',
+]) eq('只读（工作文件夹内） ' + cmd, readOnlyCommand(cmd, ROOT), true);
+
+// 第二轮：git --no-index、粘连短参数、Windows type / %VAR%、终端 cwd 在外面
+for (const [cmd, cwd] of [
+  ['git diff --no-index ~/.ssh/id_rsa a.txt'], ['grep -f/etc/passwd a.txt'], ['type C:\\Users\\x\\.ssh\\id_rsa'], ['echo %SECRET%'],
+  ['cat id_rsa', '/Users/x/.ssh'], ['git show HEAD:a.js -- /etc/hosts'],
+]) eq('非只读（第二轮） ' + cmd + (cwd ? ' @' + cwd : ''), readOnlyCommand(cmd, ROOT, cwd), false);
+// 不该误伤：模式参数以 / 开头、单引号里的 $
+for (const [cmd, cwd] of [
+  ["sed -n '/foo/p' a.txt"], ["grep -rn '/api/' src"], ["grep 'x$' a.txt"], ["sed -n '$p' a.txt"], ['git log --oneline -5'], ['git diff src/a.js'],
+  ['cat a.js', '/Users/x/proj/src'], ['grep -e /api/ src'],
+]) eq('只读（不误伤） ' + cmd + (cwd ? ' @' + cwd : ''), readOnlyCommand(cmd, ROOT, cwd), true);
+
 if (failed) {
   console.error(`\n${failed} 项失败`);
   process.exit(1);
