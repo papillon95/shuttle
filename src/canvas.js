@@ -703,11 +703,14 @@ async function compose(id, { shotIds, aspect = '16:9', imageSec = 3, transition 
       }
       const listFile = path.join(work, 'list.txt');
       fs.writeFileSync(listFile, segs.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
-      if (!musicFile) await runFfmpeg(ff, ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', '-movflags', '+faststart', path.join(p.dir, file)]);
+      // 拼接时重新编码一次（很快，十几秒的片子不到 1 秒）：直接 -c copy 拼接时，图片段后面接 AI 视频段，
+      // 图片段只剩第一帧、后面被视频顶上，片尾多出一段黑屏（时间戳对不上）
+      const joinArgs = (out) => ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', out];
+      if (!musicFile) await runFfmpeg(ff, joinArgs(path.join(p.dir, file)));
       else {
         // 先拼好，再混背景音乐：音乐循环到够长、按视频长度截断，结尾 2 秒淡出；原声保留
         const joined = path.join(work, 'joined.mp4');
-        await runFfmpeg(ff, ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', joined]);
+        await runFfmpeg(ff, joinArgs(joined));
         rec.progress = Math.round((plan.items.length / (plan.items.length + 2)) * 100) + 5;
         save(p);
         const vol = Math.max(0, Math.min(1, Number(musicVolume) || 0.35)).toFixed(2);
