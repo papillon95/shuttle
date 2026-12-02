@@ -25,6 +25,7 @@ contextBridge.exposeInMainWorld('api', {
   browserReload: () => ipcRenderer.invoke('browser:reload'),
   browserState: () => ipcRenderer.invoke('browser:state'),
   canvasPolish: (o) => ipcRenderer.invoke('canvas:polish', o),
+  canvasPickMusic: () => ipcRenderer.invoke('canvas:pickMusic'),
   shortcutsStatus: () => ipcRenderer.invoke('shortcuts:status'),
   canvasCall: (method, ...args) => ipcRenderer.invoke('canvas:call', method, ...args),
   canvasPickAssets: (id) => ipcRenderer.invoke('canvas:pickAssets', id),

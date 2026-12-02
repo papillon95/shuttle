@@ -587,6 +587,44 @@ function hasAudio(ff, file) {
     c.on('error', () => resolve(false));
   });
 }
+/** 片段时长（秒）：从 ffmpeg 的输出里读 Duration；读不到返回 null */
+function mediaDuration(ff, file) {
+  return new Promise((resolve) => {
+    const c = spawn(ff, ['-hide_banner', '-i', file], { windowsHide: true });
+    let err = '';
+    c.stderr.on('data', (d) => (err += d.toString()));
+    c.on('close', () => {
+      const m = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(err);
+      resolve(m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : null);
+    });
+    c.on('error', () => resolve(null));
+  });
+}
+/** 这个 ffmpeg 能不能画字（drawtext 要 libfreetype，有的系统自带 ffmpeg 没编进去） */
+let drawtextOk = null;
+function canDrawText(ff) {
+  if (drawtextOk !== null) return Promise.resolve(drawtextOk);
+  return new Promise((resolve) => {
+    const c = spawn(ff, ['-hide_banner', '-filters'], { windowsHide: true });
+    let out = '';
+    c.stdout.on('data', (d) => (out += d.toString()));
+    c.on('close', () => resolve((drawtextOk = /\sdrawtext\s/.test(out))));
+    c.on('error', () => resolve((drawtextOk = false)));
+  });
+}
+/** 字幕用的中文字体：按系统找一个自带的 */
+function subtitleFont() {
+  const cands =
+    process.platform === 'win32'
+      ? ['C:\\Windows\\Fonts\\msyh.ttc', 'C:\\Windows\\Fonts\\msyhbd.ttc', 'C:\\Windows\\Fonts\\simhei.ttf', 'C:\\Windows\\Fonts\\simsun.ttc']
+      : process.platform === 'darwin'
+        ? ['/System/Library/Fonts/STHeiti Medium.ttc', '/System/Library/Fonts/Hiragino Sans GB.ttc', '/System/Library/Fonts/PingFang.ttc', '/Library/Fonts/Arial Unicode.ttf']
+        : ['/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', '/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc', '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc'];
+  return cands.find((f) => fs.existsSync(f)) || '';
+}
+/** 放进 ffmpeg 滤镜参数里的文件路径：反斜杠换成斜杠，冒号和单引号转义（Windows 的盘符 C: 也要转） */
+const filterPath = (p) => "'" + String(p).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'") + "'";
+
 /** 合成前检查：每个分镜用哪个作品（优先采用的视频，没有就用采用的图片），没作品的跳过 */
 function composePlan(id, shotIds) {
   const p = get(id);
@@ -604,7 +642,9 @@ function composePlan(id, shotIds) {
   return { items, skipped, ffmpeg: !!deps.findFfmpeg() };
 }
 const composing = new Map(); // composeId -> 子进程控制
-async function compose(id, { shotIds, aspect = '16:9', imageSec = 3 } = {}) {
+// transition：none / fade（每段开头结尾淡入淡出）；subtitles：none / title（画面下方显示分镜名称）；
+// music：背景音乐文件（循环或截断到视频长度，结尾淡出，和原声混在一起），musicVolume 0～1
+async function compose(id, { shotIds, aspect = '16:9', imageSec = 3, transition = 'none', subtitles = 'none', music = '', musicVolume = 0.35 } = {}) {
   const ff = deps.findFfmpeg();
   if (!ff) return { error: 'no_ffmpeg' };
   const p = get(id);
@@ -614,7 +654,8 @@ async function compose(id, { shotIds, aspect = '16:9', imageSec = 3 } = {}) {
   const sec = Math.max(1, Math.min(60, Number(imageSec) || 3));
   const cid = newId('c');
   const file = path.join('exports', `${deps.lang() === 'en' ? 'video' : '合成'}-${stamp()}.mp4`);
-  const rec = { id: cid, status: 'running', progress: 0, file, aspect, shots: plan.items.map((x) => x.id), createdAt: Date.now() };
+  const musicFile = music && fs.existsSync(music) ? music : '';
+  const rec = { id: cid, status: 'running', progress: 0, file, aspect, shots: plan.items.map((x) => x.id), createdAt: Date.now(), transition, subtitles, ...(musicFile ? { music: path.basename(musicFile) } : {}) };
   p.data.composes.unshift(rec);
   save(p);
   const work = path.join(p.dir, 'exports', `.tmp-${cid}`);
@@ -622,27 +663,60 @@ async function compose(id, { shotIds, aspect = '16:9', imageSec = 3 } = {}) {
     try {
       fs.mkdirSync(work, { recursive: true });
       // 每段先统一成同样的尺寸、帧率、音频格式（比例不同的加黑边，不裁切），最后无损拼接
-      const vf = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p`;
+      const baseVf = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p`;
+      // 字幕：要 ffmpeg 能画字、系统里有中文字体，否则这次不加并记一句提示
+      let font = '';
+      if (subtitles === 'title') {
+        font = (await canDrawText(ff)) ? subtitleFont() : '';
+        if (!font) rec.warning = T('canvasSubSkipped');
+      }
       const segs = [];
+      let total = 0;
       for (let i = 0; i < plan.items.length; i++) {
         if (rec.status === 'cancelled') throw new Error('cancelled');
         const it = plan.items[i];
         const out = path.join(work, `seg${String(i).padStart(3, '0')}.mp4`);
+        const dur = it.kind === 'image' ? sec : (await mediaDuration(ff, it.path)) || Number(it.duration) || 5;
+        total += dur;
+        let vf = baseVf;
+        if (font && it.title) {
+          const tf = path.join(work, `t${i}.txt`); // 文字放文件里，不用处理各种转义
+          fs.writeFileSync(tf, it.title);
+          // 字号按画面短边算（竖屏也不会太大）；白字加半透明黑底，任何画面上都看得清
+          const fs_ = Math.round(Math.min(W, H) * 0.065);
+          vf += `,drawtext=fontfile=${filterPath(font)}:textfile=${filterPath(tf)}:fontsize=${fs_}:fontcolor=white:box=1:boxcolor=black@0.45:boxborderw=${Math.round(fs_ * 0.35)}:x=(w-text_w)/2:y=h-text_h-${Math.round(H * 0.08)}`;
+        }
+        const fd = Math.min(0.4, dur / 4);
+        if (transition === 'fade' && dur > 0.5) vf += `,fade=t=in:st=0:d=${fd},fade=t=out:st=${(dur - fd).toFixed(3)}:d=${fd}`;
+        const af = transition === 'fade' && dur > 0.5 ? ['-af', `afade=t=in:st=0:d=${fd},afade=t=out:st=${(dur - fd).toFixed(3)}:d=${fd}`] : [];
         const enc = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-shortest', out];
         if (it.kind === 'image') {
-          await runFfmpeg(ff, ['-y', '-loop', '1', '-t', String(sec), '-i', it.path, '-f', 'lavfi', '-t', String(sec), '-i', 'anullsrc=r=44100:cl=stereo', '-vf', vf, '-map', '0:v', '-map', '1:a', ...enc]);
+          await runFfmpeg(ff, ['-y', '-loop', '1', '-t', String(sec), '-i', it.path, '-f', 'lavfi', '-t', String(sec), '-i', 'anullsrc=r=44100:cl=stereo', '-vf', vf, ...af, '-map', '0:v', '-map', '1:a', ...enc]);
         } else if (await hasAudio(ff, it.path)) {
-          await runFfmpeg(ff, ['-y', '-i', it.path, '-vf', vf, '-map', '0:v:0', '-map', '0:a:0', ...enc.filter((x) => x !== '-shortest')]);
+          await runFfmpeg(ff, ['-y', '-i', it.path, '-vf', vf, ...af, '-map', '0:v:0', '-map', '0:a:0', ...enc.filter((x) => x !== '-shortest')]);
         } else {
-          await runFfmpeg(ff, ['-y', '-i', it.path, '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-vf', vf, '-map', '0:v:0', '-map', '1:a', ...enc]);
+          await runFfmpeg(ff, ['-y', '-i', it.path, '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-vf', vf, ...af, '-map', '0:v:0', '-map', '1:a', ...enc]);
         }
         segs.push(out);
-        rec.progress = Math.round(((i + 1) / (plan.items.length + 1)) * 100);
+        rec.progress = Math.round(((i + 1) / (plan.items.length + (musicFile ? 2 : 1))) * 100);
         save(p);
       }
       const listFile = path.join(work, 'list.txt');
       fs.writeFileSync(listFile, segs.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
-      await runFfmpeg(ff, ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', '-movflags', '+faststart', path.join(p.dir, file)]);
+      if (!musicFile) await runFfmpeg(ff, ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', '-movflags', '+faststart', path.join(p.dir, file)]);
+      else {
+        // 先拼好，再混背景音乐：音乐循环到够长、按视频长度截断，结尾 2 秒淡出；原声保留
+        const joined = path.join(work, 'joined.mp4');
+        await runFfmpeg(ff, ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', joined]);
+        rec.progress = Math.round((plan.items.length / (plan.items.length + 2)) * 100) + 5;
+        save(p);
+        const vol = Math.max(0, Math.min(1, Number(musicVolume) || 0.35)).toFixed(2);
+        const fadeAt = Math.max(0, total - 2).toFixed(2);
+        const mix = (norm) => [`[1:a]volume=${vol},afade=t=out:st=${fadeAt}:d=2[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=0${norm ? ':normalize=0' : ''}[a]`];
+        const args = (norm) => ['-y', '-i', joined, '-stream_loop', '-1', '-i', musicFile, '-filter_complex', ...mix(norm), '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-shortest', '-movflags', '+faststart', path.join(p.dir, file)];
+        // 老版本 ffmpeg 不认 normalize 参数：去掉再试一次
+        await runFfmpeg(ff, args(true)).catch(() => runFfmpeg(ff, args(false)));
+      }
       const mb = (fs.statSync(path.join(p.dir, file)).size / 1048576).toFixed(1);
       Object.assign(rec, { status: 'done', progress: 100, mb, doneAt: Date.now() });
       deps.notifyDone(T('canvasComposeDoneTitle'), T('canvasComposeDoneBody', { name: p.data.name, mb }), p.data.id);

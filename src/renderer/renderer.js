@@ -23,7 +23,13 @@ const mLabel = (m) => (lang() === 'en' && m.labelEn) || m.label;
 function applyI18n() {
   document.documentElement.lang = lang() === 'en' ? 'en' : 'zh-CN';
   document.title = T('version', { v: '' }).replace(/ v$/, '');
-  document.querySelectorAll('[data-i18n]').forEach((el) => (el.textContent = T(el.dataset.i18n)));
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    let vars;
+    try {
+      vars = el.dataset.i18nVars ? JSON.parse(el.dataset.i18nVars) : undefined; // 文案里的 {占位符}
+    } catch {}
+    el.textContent = T(el.dataset.i18n, vars);
+  });
   document.querySelectorAll('[data-i18n-ph]').forEach((el) => (el.placeholder = T(el.dataset.i18nPh)));
   document.querySelectorAll('[data-i18n-title]').forEach((el) => (el.title = T(el.dataset.i18nTitle)));
 }
@@ -89,6 +95,12 @@ function clearLog() {
       <h2>${esc(T('emptyTitle'))}</h2>
       <p>${esc(T(w ? 'emptyBody' : 'emptyBodyChat'))}</p>
       <div class="sugs">${sugs.map((t) => `<button class="sug" type="button">${esc(t)}</button>`).join('')}</div>
+      <div class="empty-feats">
+        <button type="button" class="ef" data-act="canvas">🎬 ${esc(T('efCanvas'))}</button>
+        ${w ? '' : `<button type="button" class="ef" data-act="files">📁 ${esc(T('efFiles'))}</button>`}
+        <button type="button" class="ef" data-act="shot">📷 ${esc(T('efShot'))}</button>
+        <button type="button" class="ef" data-act="models">🔀 ${esc(T('efModels'))}</button>
+      </div>
       <div class="empty-ws">${w ? `📁 ${esc(T(isDefault ? 'emptyWsDefault' : 'emptyWs', { name: baseName(w) }))} · <a id="emptyWsChange">${esc(T('changeWs'))}</a>` : `💬 ${esc(T('emptyNoFolder'))} · <a id="emptyWsChange">${esc(T('chooseFolderForFiles'))}</a>`}</div>
       ${w && !isDefault ? `<div class="empty-notes"><a id="genNotes">${esc(T('genNotesLink'))}</a><span class="hint">${esc(T('genNotesHint'))}</span></div>` : ''}
     </div>`;
@@ -103,6 +115,7 @@ function clearLog() {
     $('input').focus();
   }));
   $('emptyWsChange').onclick = () => $('wsBtn').click();
+  $('log').querySelectorAll('.empty-feats .ef').forEach((b) => (b.onclick = () => (b.dataset.act === 'shot' ? $('shotBtn').click() : OB_ACTIONS[b.dataset.act]?.())));
   toolEls = {};
   thinkingEl = null;
   hiddenUsers = 0;
@@ -403,7 +416,8 @@ async function renderMemory() {
 function userPayload(m) {
   const parts = Array.isArray(m.content) ? m.content : null;
   const text = m.attachments ? m.userText || '' : parts ? parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n') : String(m.content || '');
-  const images = parts ? parts.filter((p) => p.type === 'image_url' && /^data:image\//.test(p.image_url?.url || '')).map((p) => p.image_url.url) : [];
+  // 图片：老对话里是 base64，新的是图片文件的地址（重发时原样交回去）
+  const images = parts ? parts.filter((p) => p.type === 'image_url' && /^(data:image\/|file:)/.test(p.image_url?.url || '')).map((p) => p.image_url.url) : [];
   return { text, images, files: m.attachments || [] };
 }
 
@@ -434,7 +448,7 @@ function userHtml(content, files) {
   }
   if (typeof content === 'string') return userTextHtml(content);
   const text = content.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
-  const imgs = content.filter((p) => p.type === 'image_url' && /^data:image\//.test(p.image_url?.url || ''));
+  const imgs = content.filter((p) => p.type === 'image_url' && /^(data:image\/|file:)/.test(p.image_url?.url || ''));
   return (
     userTextHtml(text) +
     (imgs.length ? `<div class="imgs">${imgs.map((p) => `<img src="${esc(p.image_url.url)}" alt="">`).join('')}</div>` : '')
@@ -4047,11 +4061,34 @@ $('obStart').onclick = () => {
   finishOnboarding();
   $('input').focus();
 };
-$('obConn').onclick = () => {
-  finishOnboarding();
-  connMode = 'mcp';
-  openConnectors('discover');
+// 每张卡片点了直接带用户去试这个功能
+const OB_ACTIONS = {
+  chat: () => {
+    $('input').value = T('sugChat1');
+    autosizeInput();
+    $('input').focus();
+  },
+  files: () => $('wsBtn').click(),
+  canvas: async () => {
+    await window.canvasUI?.open();
+    setTimeout(() => $('cvAiPlan')?.click(), 300);
+  },
+  models: () => setTimeout(() => document.querySelector('.pick-model')?.click(), 50),
+  phone: () => openSettings('remote'),
+  quick: () => window.api.quickToggle(),
 };
+document.querySelectorAll('#onboardModal .ob-act').forEach((b) => {
+  b.onclick = async () => {
+    await finishOnboarding();
+    OB_ACTIONS[b.dataset.act]?.();
+  };
+});
+{
+  // 快捷提问的快捷键按系统显示
+  const k = navigator.platform.startsWith('Mac') ? '⌘⇧Space' : 'Ctrl+Shift+Space';
+  const p = document.querySelector('#onboardModal [data-i18n="ob_quick"]');
+  if (p) p.dataset.i18nVars = JSON.stringify({ k });
+}
 
 // ---------- 账号 ----------
 const fmtNum = (n) => Number(n || 0).toLocaleString(lang() === 'en' ? 'en-US' : 'zh-CN');

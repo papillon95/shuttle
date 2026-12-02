@@ -8,6 +8,7 @@
 // 本机的同步进度存在对话目录下的 .syncstate（since：上次拉取到的服务端时间；pushed：已上传的版本）。
 const fs = require('fs');
 const path = require('path');
+const attachments = require('./attachments');
 
 let o = null; // init 传进来的依赖
 let timer = null;
@@ -73,12 +74,14 @@ async function pushOne(id, st) {
     return;
   }
   if (!meta.messages?.length) return;
+  const hasRefs = body.includes(attachments.PREFIX);
+  const upBody = hasRefs ? JSON.stringify({ ...meta, messages: attachments.mapMessages(meta.messages, attachments.toDataUrl) }) : body;
   const up = await o.api('/aidesk/conv-sync/upload', { method: 'POST', body: { id, ver } });
   if (!up.ok) {
     if (up.error === 'conflict') return pullOne(id, up.data.ver, st); // 云端更新：以云端为准
     throw new Error(up.error || 'upload');
   }
-  const res = await fetch(up.data.url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(120000) });
+  const res = await fetch(up.data.url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: upBody, signal: AbortSignal.timeout(120000) });
   if (!res.ok) throw new Error('cos_' + res.status);
   const c = await o.api('/aidesk/conv-sync/commit', { method: 'POST', body: { id, title: meta.title || '', ver, archived: !!meta.archived } });
   if (!c.ok) throw new Error(c.error || 'commit');
@@ -118,6 +121,7 @@ async function pullOne(id, ver, st) {
     local = JSON.parse(fs.readFileSync(fileOf(id), 'utf8'));
   } catch {}
   const clean = sanitizePulled(c, id);
+  clean.messages = attachments.mapMessages(clean.messages, attachments.store); // 图片存成文件，对话文件保持小
   if (local) {
     for (const k of ['attachedFiles', 'scheduleId', 'workspace']) {
       if (local[k] !== undefined) clean[k] = local[k];

@@ -27,7 +27,8 @@ function killDev() {
 }
 killDev(); // 同一个数据目录的旧实例先关掉（两个实例不能共用一个数据目录）
 await sleep(1500);
-const app = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['electron', '.', `--remote-debugging-port=${PORT}`], {
+// 窗口在后台时 Chromium 会暂停界面刷新、放慢定时器：测试时关掉，不然流式文字要等写完才一次性显示，「写到一半」的用例会测不准
+const app = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['electron', '.', `--remote-debugging-port=${PORT}`, '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows'], {
   cwd: ROOT,
   env: { ...process.env, AGENT_USER_DATA: PROFILE },
   stdio: 'ignore',
@@ -145,20 +146,27 @@ try {
       return r.text.includes('正常') || r.text.slice(0, 80) || '没有回复';
     });
     await check('对话：停止后保留已写内容（标记已停止）', async () => {
-      const r = await run(`await newChatIn(''); $('input').value = '按顺序列出中国历史朝代，每个写两句话'; await submit();
-        const t0 = Date.now(); while (([...document.querySelectorAll('.msg.assistant')].pop()?.textContent.length || 0) < 120 && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 100));
+      const r = await run(`await newChatIn(''); $('input').value = '写一篇 1500 字的文章，按顺序介绍中国历代王朝'; await submit(); // 内容要长：停止时回答一定还在写
+        const t0 = Date.now(); while (!(streamEl && streamText.length >= 120) && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 100)); // 直接看这次回答已收到的文字，不依赖界面刷新
         window.api.stop(currentConvId); await new Promise(r => setTimeout(r, 1500));
         const c = await window.api.openConv(currentConvId); return { id: currentConvId, last: c.messages[c.messages.length - 1] };`);
       cleanup.convs.add(r.id);
       return (r.last?.role === 'assistant' && r.last.stopped === true && r.last.content.length > 50) || JSON.stringify(r.last || {}).slice(0, 200);
     });
     await check('对话：回答中途插话，马上按新要求重来', async () => {
-      const r = await run(`await newChatIn(''); $('input').value = '用 5 段话介绍咖啡的历史，每段 100 字'; await submit();
-        const t0 = Date.now(); while (([...document.querySelectorAll('.msg.assistant')].pop()?.textContent.length || 0) < 120 && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 100));
+      const r = await run(`await newChatIn(''); $('input').value = '写一篇 1500 字的文章介绍咖啡的历史'; await submit(); // 内容要长：插话时回答一定还在写
+        const t0 = Date.now(); while (!(streamEl && streamText.length >= 120) && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 100)); // 直接看这次回答已收到的文字，不依赖界面刷新
         $('input').value = '改成只要 1 句英文'; await submit(); ${wait}
         const c = await window.api.openConv(currentConvId); return { id: currentConvId, roles: c.messages.map(m => m.role + (m.stopped ? '!' : '') + (m.steer ? '^' : '')) };`);
       cleanup.convs.add(r.id);
       return r.roles.join(',') === 'system,user,assistant!,user^,assistant' || r.roles.join(',');
+    });
+    await check('对话：刚发出就插话（还没开始回答）也能收下', async () => {
+      const r = await run(`await newChatIn(''); $('input').value = '写一篇 1500 字的文章介绍茶的历史'; await submit();
+        await new Promise(r => setTimeout(r, 300)); $('input').value = '改成只要 1 句英文'; await submit(); ${wait}
+        const c = await window.api.openConv(currentConvId); return { id: currentConvId, steered: c.messages.some(m => m.role === 'user' && m.steer) };`);
+      cleanup.convs.add(r.id);
+      return r.steered || '插话被拒收了';
     });
   }
 

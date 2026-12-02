@@ -1,4 +1,5 @@
 const convsync = require('./convsync');
+const attachments = require('./attachments');
 const remote = require('./remote');
 const errlog = require('./errlog');
 const experts = require('./experts');
@@ -1068,7 +1069,7 @@ function msgSize(m) {
   let n = msgSizeCache.get(m);
   if (n === undefined) {
     // thinking / thinkSecs 只给用户看、不发给模型，不算进上下文；图片 base64 按约 3000 字计
-    n = JSON.stringify(m, (k, v) => (k === 'thinking' || k === 'thinkSecs' ? undefined : v)).replace(/data:image\/[^"]+/g, 'x'.repeat(3000)).length;
+    n = JSON.stringify(m, (k, v) => (k === 'thinking' || k === 'thinkSecs' ? undefined : v)).replace(/data:image\/[^"]+|shuttle-img:[^"]+/g, 'x'.repeat(3000)).length;
     msgSizeCache.set(m, n);
   }
   return n;
@@ -1157,6 +1158,8 @@ function compactMessages(messages, c) {
       out[i] = { ...out[i], content: out[i].content.map((c) => (c.type === 'image_url' ? { type: 'text', text: T('imageOmitted') } : c)) };
     }
   }
+  // 1.55 图片引用换回模型认的 base64（只剩当前这一轮的图片了）；图片文件丢了换成一句说明
+  for (let i = 0; i < out.length; i++) out[i] = attachments.mapMessage(out[i], attachments.toDataUrl);
   // 1.6 当前这一轮之前的大段工具结果、写文件的大段内容只留头尾
   const clip = (str) => str.slice(0, OLD_TOOL_HEAD) + '\n' + T('oldToolClipped', { n: (str.length - OLD_TOOL_HEAD - OLD_TOOL_TAIL).toLocaleString() }) + '\n' + str.slice(-OLD_TOOL_TAIL);
   for (let i = 0; i < lastUserIdx; i++) {
@@ -3308,7 +3311,10 @@ function collectRefImages(args, root, max, maxSide) {
     const msgs = c?.messages || [];
     for (let i = msgs.length - 1; i >= 0 && !refs.length; i--) {
       const m2 = msgs[i];
-      if (m2.role === 'user' && Array.isArray(m2.content)) for (const part of m2.content) if (part.type === 'image_url' && part.image_url?.url) refs.push(part.image_url.url);
+      if (m2.role === 'user' && Array.isArray(m2.content)) for (const part of m2.content) if (part.type === 'image_url' && part.image_url?.url) {
+        const d = attachments.toDataUrl(part.image_url.url);
+        if (d) refs.push(d);
+      }
     }
     if (!refs.length) return { error: T('imageNoAttached') };
   }
@@ -4249,7 +4255,8 @@ async function compactConv(c, { auto = false, signal } = {}) {
 async function runAgent(input, opts = {}) {
   // input：文字，或 { text, images: [dataURL...] }（带图片时按 OpenAI 格式拼成多段内容）
   const userText = typeof input === 'string' ? input : input.text || '';
-  const images = typeof input === 'string' ? [] : (input.images || []).slice(0, 4);
+  // 图片存成单独的文件，消息里只放引用（对话文件不再塞几 MB 的 base64）；重发时传来的引用 / 文件地址原样用
+  const images = typeof input === 'string' ? [] : (input.images || []).slice(0, 4).map((u) => attachments.toStored(u)).filter(Boolean);
   const files = typeof input === 'string' ? [] : attachList(input.files || []);
   const planMode = typeof input === 'object' && !!input?.planMode;
   const settings = loadSettings();
@@ -4383,6 +4390,9 @@ function announcesWithoutDoing(text) {
 async function runLoop(settings, c, msgs, userText, signal) {
   let suggestFrom = null;
   let failed = false;
+  // 一开始就接收插话（先排队）：下面准备项目信息、Git 状态最多要几秒，这期间插的话不能被拒收
+  const runEarly = runs.get(c.id);
+  if (runEarly) runEarly.steerable = true;
   try {
     await ensureProjectMap(c.workspace);
     // Git 状态第一次用到时等一下（最多 3 秒，异步不卡界面），之后都用缓存、后台刷新
@@ -5032,7 +5042,7 @@ ipcMain.handle('conv:open', (_e, id) => {
   }
   conv = c;
   browser.refresh(); // 浏览器面板换成这个对话自己的页面（没开过就收起来）
-  if (r) return { ...c, cpOrdinals: cpVisList(c), running: true, partial: r.partial, partialThink: r.partialThink || '', thinkAt: r.thinkAt || 0, pendingConfirms: [...confirmConv].filter(([, cid]) => cid === id).map(([cid]) => cid) };
+  if (r) return { ...c, messages: attachments.mapMessages(c.messages, attachments.toFileUrl), cpOrdinals: cpVisList(c), running: true, partial: r.partial, partialThink: r.partialThink || '', thinkAt: r.thinkAt || 0, pendingConfirms: [...confirmConv].filter(([, cid]) => cid === id).map(([cid]) => cid) };
   const s = loadSettings();
   if (!c.workspace && s.workspace) {
     s.workspace = '';
@@ -5043,9 +5053,9 @@ ipcMain.handle('conv:open', (_e, id) => {
     if (fs.existsSync(c.workspace)) {
       s.workspace = c.workspace;
       saveSettings(s);
-    } else return { ...c, cpOrdinals: cpVisList(c), workspaceMissing: true };
+    } else return { ...c, messages: attachments.mapMessages(c.messages, attachments.toFileUrl), cpOrdinals: cpVisList(c), workspaceMissing: true };
   }
-  return { ...c, cpOrdinals: cpVisList(c) };
+  return { ...c, messages: attachments.mapMessages(c.messages, attachments.toFileUrl), cpOrdinals: cpVisList(c) };
 });
 // 导出为 Markdown：用户说的、AI 答的、用了哪些工具（只列名字和要点，不带大段结果）
 function convMarkdown(c) {
@@ -5378,6 +5388,11 @@ ipcMain.handle('canvas:polish', async (_e, { kind, title, text, project } = {}) 
     }
   }
   return { error: T('canvasPolishFail') };
+});
+// 画布合成：选一个背景音乐文件
+ipcMain.handle('canvas:pickMusic', async () => {
+  const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: lang === 'en' ? 'Audio' : '音频', extensions: ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus'] }] });
+  return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
 });
 // 全局快捷键（快捷提问、截图）有没有注册成功：被别的软件占用时设置里提示
 ipcMain.handle('shortcuts:status', () => ({ quick: quickask.shortcutOk(), shot: screenshot.shortcutOk() }));
@@ -6082,6 +6097,7 @@ ipcMain.handle('remote:untrust', (_e, sid) => {
 });
 
 // ---------- 对话云端同步 ----------
+attachments.init(path.join(app.getPath('userData'), 'attachments'));
 convsync.init({
   dir: () => CONV_DIR(),
   api: (pathname, { method = 'GET', body } = {}) => api(pathname, { method, body, token: token(), timeout: 20000 }),
@@ -6750,6 +6766,13 @@ function setMacMenu() {
 app.whenReady().then(() => {
   setMacMenu();
   setTimeout(() => pruneBackups().catch(() => {}), 60000);
+  // 没有任何对话再引用的图片（删掉的对话留下的），放了一天以上的清掉；扫所有账号的对话目录
+  setTimeout(async () => {
+    try {
+      const dirs = fs.existsSync(CONV_ROOT()) ? fs.readdirSync(CONV_ROOT()).map((n) => path.join(CONV_ROOT(), n)).filter((d) => fs.statSync(d).isDirectory()) : [];
+      await attachments.prune(dirs);
+    } catch {}
+  }, 3 * 60 * 1000);
   installProxyFetch();
   // 运行时的 Dock 图标用新图标（安装包里的图标要等下次全量安装包才会换）
   if (process.platform === 'darwin') {

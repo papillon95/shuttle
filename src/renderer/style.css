@@ -1519,3 +1519,16 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 .msg .task-box.done { color: var(--accent); }
 .msg .katex-error { color: var(--muted) !important; }
 .kbd-taken { color: var(--danger, #d64545); }
+
+/* 首次打开的介绍：6 张能点的卡片 */
+.ob-grid.ob-grid3 { grid-template-columns: repeat(3, 1fr); }
+@media (max-width: 760px) { .ob-grid.ob-grid3 { grid-template-columns: 1fr 1fr; } }
+.ob-act { font: inherit; color: inherit; text-align: left; cursor: pointer; transition: border-color .15s, transform .15s, box-shadow .15s; align-items: flex-start; }
+.ob-act:hover { border-color: var(--accent); box-shadow: 0 6px 18px rgba(15, 22, 41, 0.08); transform: translateY(-1px); }
+.ob-try { display: inline-block; margin-top: 6px; font-size: 12px; color: var(--accent); }
+.ob-later { font-size: 12px; }
+/* 空白对话页的功能入口 */
+.empty-feats { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; }
+.empty-feats .ef { border: 1px dashed var(--border); background: transparent; color: var(--text-soft); border-radius: 999px; padding: 5px 12px; font-size: 12.5px; cursor: pointer; }
+.empty-feats .ef:hover { border-style: solid; border-color: var(--accent); color: var(--accent); }
+.onboard-card:has(.ob-grid3) { width: min(820px, calc(100vw - 48px)); max-width: none; }

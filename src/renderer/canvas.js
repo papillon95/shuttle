@@ -90,6 +90,7 @@
         <button id="cvAddShot" type="button" class="primary">${esc(T('canvasAddShot'))}</button>
         <button id="cvDelSel" type="button" class="danger"></button>
       </div>
+      <div id="cvTip" class="cv-tip hidden"><span>💡 ${esc(T('canvasTip'))}</span><div class="spacer"></div><button id="cvTipTry" type="button" class="small primary">${esc(T('canvasAiPlan'))}</button><button id="cvTipOk" type="button" class="small ghost">${esc(T('canvasGotIt'))}</button></div>
       <div id="cvStage" class="cv-stage"><div id="cvBoard" class="cv-board"></div><div id="cvEmpty" class="cv-empty hidden"><p>${esc(T('canvasEmpty'))}</p><div class="cv-empty-acts"><button id="cvEmptyAi" type="button" class="primary">${esc(T('canvasAiPlan'))}</button><button id="cvEmptyAdd" type="button">${esc(T('canvasAddShot'))}</button></div></div></div>
       <div class="cv-bar">
         <span id="cvSelInfo" class="cv-selinfo"></span>
@@ -127,6 +128,18 @@
     }
     await loadProject(id);
     layoutBoard();
+    // 第一次用画布：提示可以让 AI 写分镜（点过「知道了」或用过一次就不再提示）
+    let seen = false;
+    try {
+      seen = localStorage.getItem('canvasTipSeen') === '1';
+    } catch {}
+    $('cvTip').classList.toggle('hidden', seen);
+  }
+  function hideTip() {
+    $('cvTip').classList.add('hidden');
+    try {
+      localStorage.setItem('canvasTipSeen', '1');
+    } catch {}
   }
   if (typeof enhanceSelect === 'function') enhanceSelect($('cvProj'), { className: 'pick-field' });
   function closeCanvas() {
@@ -492,7 +505,7 @@
         list
           .slice(0, 8)
           .map((c) => {
-            const st = c.status === 'running' ? T('canvasComposing', { p: c.progress || 0 }) : c.status === 'done' ? T('canvasComposeDone', { mb: c.mb || '?' }) : c.status === 'cancelled' ? T('canvasCancelled') : T('canvasFailedWith', { e: c.error || '' });
+            const st = (c.status === 'running' ? T('canvasComposing', { p: c.progress || 0 }) : c.status === 'done' ? T('canvasComposeDone', { mb: c.mb || '?' }) : c.status === 'cancelled' ? T('canvasCancelled') : T('canvasFailedWith', { e: c.error || '' })) + (c.warning && c.status === 'done' ? ' · ' + c.warning : '');
             return `<div class="cvx-row" data-id="${esc(c.id)}"><span class="cvx-name">${esc(c.file.split(/[\\/]/).pop())}</span><span class="cvx-st ${c.status}">${esc(st)}</span><span class="cvx-time">${esc(ago(c.createdAt))}</span>
               ${c.status === 'done' ? `<button type="button" class="small" data-a="play">${esc(T('canvasOpen'))}</button><button type="button" class="small" data-a="reveal">${esc(T('canvasReveal'))}</button>` : ''}
               ${c.status === 'running' ? `<button type="button" class="small" data-a="cancel">${esc(T('cancel'))}</button>` : `<button type="button" class="small danger" data-a="del">${esc(T('delete'))}</button>`}</div>`;
@@ -899,7 +912,9 @@
       if (typeof autosizeInput === 'function') autosizeInput();
     }
   }
-  $('cvAiPlan').onclick = aiPlan;
+  $('cvAiPlan').onclick = () => (hideTip(), aiPlan());
+  $('cvTipTry').onclick = () => (hideTip(), aiPlan());
+  $('cvTipOk').onclick = hideTip;
   $('cvEmptyAi').onclick = aiPlan;
   $('cvEmptyAdd').onclick = () => addShot();
 
@@ -1035,11 +1050,36 @@
       <div class="cvm-list" id="cvmList">${render()}</div>
       ${plan.skipped.length ? `<p class="cvq-skip">${esc(T('canvasComposeSkipped'))}${plan.skipped.map((x) => esc(x.title)).join('、')}</p>` : ''}
       <div class="cvp-grid"><label class="cvp-f"><span>${esc(T('canvasAspect'))}</span><select id="cvmAspect"><option value="16:9">${esc(T('canvasLandscape'))}</option><option value="9:16">${esc(T('canvasPortrait'))}</option><option value="1:1">${esc(T('canvasSquare'))}</option></select></label>
-      <label class="cvp-f"><span>${esc(T('canvasImageSec'))}</span><input id="cvmSec" type="number" min="1" max="60" value="${cv.imageSec}" /></label></div>
+      <label class="cvp-f"><span>${esc(T('canvasImageSec'))}</span><input id="cvmSec" type="number" min="1" max="60" value="${cv.imageSec}" /></label>
+      <label class="cvp-f"><span>${esc(T('canvasTransition'))}</span><select id="cvmTrans"><option value="none">${esc(T('canvasTransNone'))}</option><option value="fade">${esc(T('canvasTransFade'))}</option></select></label>
+      <label class="cvp-f"><span>${esc(T('canvasSubtitle'))}</span><select id="cvmSub"><option value="none">${esc(T('canvasSubNone'))}</option><option value="title">${esc(T('canvasSubTitle'))}</option></select></label></div>
+      <div class="cvm-music"><span class="cvm-ml">${esc(T('canvasMusic'))}</span><span id="cvmMusicName" class="cvm-mn"></span>
+        <button type="button" class="small" id="cvmMusicPick">${esc(T('canvasMusicPick'))}</button><button type="button" class="small ghost hidden" id="cvmMusicClear">${esc(T('canvasMusicClear'))}</button>
+        <label class="cvm-vol hidden" id="cvmVolWrap">${esc(T('canvasMusicVol'))}<input id="cvmVol" type="range" min="5" max="100" step="5" /></label></div>
       <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="primary" data-ok>${esc(T('canvasStartCompose'))}</button></div>`,
       (box) => {
         const first = shotById(order[0].id);
         if (first) box.querySelector('#cvmAspect').value = first.video.aspect || '16:9';
+        // 转场、字幕、背景音乐：记住上次的选择
+        let pref = {};
+        try {
+          pref = JSON.parse(localStorage.getItem('canvasComposePref') || '{}');
+        } catch {}
+        let music = pref.music || '';
+        box.querySelector('#cvmTrans').value = pref.transition || 'fade';
+        box.querySelector('#cvmSub').value = pref.subtitles || 'none';
+        box.querySelector('#cvmVol').value = String(Math.round((pref.musicVolume ?? 0.35) * 100));
+        const showMusic = () => {
+          box.querySelector('#cvmMusicName').textContent = music ? music.split(/[\\/]/).pop() : T('canvasMusicNone');
+          box.querySelector('#cvmMusicClear').classList.toggle('hidden', !music);
+          box.querySelector('#cvmVolWrap').classList.toggle('hidden', !music);
+        };
+        showMusic();
+        box.querySelector('#cvmMusicPick').onclick = async () => {
+          const f = await window.api.canvasPickMusic();
+          if (f) (music = f), showMusic();
+        };
+        box.querySelector('#cvmMusicClear').onclick = () => ((music = ''), showMusic());
         box.querySelector('#cvmList').onclick = (e) => {
           const b = e.target.closest('button');
           if (!b) return;
@@ -1051,12 +1091,25 @@
           }
           box.querySelector('#cvmList').innerHTML = render();
         };
-        return () => ({ aspect: box.querySelector('#cvmAspect').value, sec: Number(box.querySelector('#cvmSec').value) || 3 });
+        return () => {
+          const o = {
+            aspect: box.querySelector('#cvmAspect').value,
+            sec: Number(box.querySelector('#cvmSec').value) || 3,
+            transition: box.querySelector('#cvmTrans').value,
+            subtitles: box.querySelector('#cvmSub').value,
+            music,
+            musicVolume: Number(box.querySelector('#cvmVol').value) / 100,
+          };
+          try {
+            localStorage.setItem('canvasComposePref', JSON.stringify({ transition: o.transition, subtitles: o.subtitles, music: o.music, musicVolume: o.musicVolume }));
+          } catch {}
+          return o;
+        };
       },
     );
     if (!ok || !order.length) return;
     cv.imageSec = ok.sec;
-    const r = await call('compose', cv.p.id, { shotIds: order.map((x) => x.id), aspect: ok.aspect, imageSec: ok.sec });
+    const r = await call('compose', cv.p.id, { shotIds: order.map((x) => x.id), aspect: ok.aspect, imageSec: ok.sec, transition: ok.transition, subtitles: ok.subtitles, music: ok.music, musicVolume: ok.musicVolume });
     if (r?.error) showToast(r.error === 'no_ffmpeg' ? T('canvasNeedFfmpeg') : r.error);
     else if (r) showToast(T('canvasComposeStarted'), 'info');
   };
