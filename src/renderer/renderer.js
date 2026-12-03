@@ -1325,7 +1325,7 @@ function saveFolderCollapsed(set) {
 }
 /** 新对话：folder 为空 = 不关联文件夹（纯聊天） */
 async function newChatIn(folder) {
-  if (running) return showToast(T('waitTask'));
+  // 当前任务在跑也能新开（跟顶部「新对话」一样，原来的任务在后台继续）
   settings = await window.api.setWorkspace(folder || '');
   currentConvId = null;
   setRunning(false);

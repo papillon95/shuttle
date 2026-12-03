@@ -4700,6 +4700,9 @@ function announcesWithoutDoing(text) {
   const tail = String(text || '').trim().split('\n').filter((l) => l.trim()).slice(-2).join(' ').slice(-160);
   if (/[？?]\s*$/.test(tail)) return false; // 在问用户
   if (/(要不要|是否需要|需要我|你看|告诉我|确认一下|请确认|选哪|选一个|如果你|您看)/.test(tail)) return false;
+  // 在提议、等用户点头（「需要的话，我可以现在就开始改」），不是说了要做却停下
+  if (/(需要的话|要的话|如果需要|如有需要|如需|愿意的话|我可以|可以帮你|可以为你|要我)/.test(tail)) return false;
+  if (/\b(if you(?:'d)? like|if you want|want me to|I can|I could|shall I)\b/i.test(tail)) return false;
   return /(接下来|下面|现在|马上|这就|然后|先)(我)?(将|会|来|去|开始|直接|继续)?[^。！\n]{0,24}(修改|改|创建|新建|写|编写|执行|运行|生成|处理|安装|实现|修复|添加|更新|删除|读取|查看|检查|搜索|调整)[^。！？?\n]{0,40}[：:。…]?\s*$/.test(tail) ||
     /\b(Let me|I'll now|I will now|Now I'll|Next,? I'll|I'm going to)\b[^.?!]{0,80}[:.…]?\s*$/i.test(tail);
 }
@@ -4803,10 +4806,12 @@ async function runLoop(settings, c, msgs, userText, signal) {
           // 网络断了、流中途断开、厂商临时出错：等一会儿自动重试，最多 RETRY_TRANSIENT 次；额度、会员、登录这类不重试。
           // 我们自己的服务器回 502 / 503 / 504：多半是正在重启（部署要半分钟左右），多等几次，总共约 45 秒
           const restarting = !settings.useOwnKey && /\b50[234]\b/.test(String(e.message || ''));
-          const waits = restarting ? [3000, 8000, 15000, 20000] : [3000, 8000];
+          // 同时进行的任务太多（服务器按账号限制同时请求数）：排队等别的任务让出位置，最多等约 3 分钟，不当成网络错误
+          const busy = e instanceof PlatformError && e.code === 'too_many_requests';
+          const waits = busy ? Array(36).fill(5000) : restarting ? [3000, 8000, 15000, 20000] : [3000, 8000];
           if (attempt >= waits.length || !transientError(e)) throw e;
           send({ type: 'assistant-discard' });
-          send({ type: 'status', text: T('autoRetry', { n: attempt + 1 }) });
+          send({ type: 'status', text: busy ? T('queueBusy') : T('autoRetry', { n: attempt + 1 }) });
           await new Promise((r) => setTimeout(r, waits[attempt]));
           if (signal.aborted) throw new DOMException('aborted', 'AbortError');
         } finally {
