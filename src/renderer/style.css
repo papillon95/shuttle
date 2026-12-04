@@ -1586,3 +1586,38 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 .dlg-acts button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px color-mix(in srgb, var(--accent) 30%, transparent); }
 .dlg-acts button.danger-fill:focus-visible { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px color-mix(in srgb, var(--danger) 30%, transparent); }
 .dlg-acts button.ghost:focus-visible { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); box-shadow: none; }
+
+/* 回答里的本地文件链接 */
+.file-link { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; vertical-align: baseline; }
+.file-link a[data-file] { color: var(--accent, #6366f1); cursor: pointer; text-decoration: none; border-bottom: 1px dashed currentColor; overflow-wrap: anywhere; }
+.file-link a[data-file]:hover { border-bottom-style: solid; }
+.file-link .file-reveal { cursor: pointer; opacity: 0.55; font-size: 0.85em; padding: 0 3px; text-decoration: none; color: inherit; }
+.file-link .file-reveal:hover { opacity: 1; }
+
+/* 这一轮生成的文件 */
+.out-card { margin: 8px 0 14px; border: 1px solid var(--border, #e5e7eb); border-radius: 12px; background: var(--panel, #fff); overflow: hidden; }
+.out-head { padding: 9px 14px; font-size: 13px; font-weight: 600; border-bottom: 1px solid var(--border, #e5e7eb); }
+.out-row { display: flex; align-items: center; gap: 10px; padding: 10px 14px; }
+.out-row + .out-row { border-top: 1px solid var(--border, #eef0f3); }
+.out-ic { font-size: 22px; flex: none; }
+.out-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.out-name { font-weight: 600; cursor: pointer; color: var(--text, inherit); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.out-name:hover { color: var(--accent, #2f6fde); }
+.out-sub { font-size: 12px; opacity: 0.65; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.out-acts { display: flex; gap: 6px; flex: none; }
+@media (max-width: 720px) { .out-row { flex-wrap: wrap; } .out-acts { width: 100%; justify-content: flex-end; } }
+
+/* 用时 */
+.reply-acts .ra-time { font-size: 12px; opacity: 0.55; margin-left: 6px; align-self: center; white-space: nowrap; }
+.usage.elapsed::before { content: '·'; margin: 0 6px; opacity: 0.5; }
+
+/* 对话关联的其他文件夹 */
+.ws-extras { display: inline-flex; gap: 6px; align-items: center; flex-wrap: nowrap; overflow: hidden; max-width: 40vw; }
+.ws-extra { display: inline-flex; align-items: center; gap: 2px; font-size: 12px; padding: 3px 4px 3px 8px; border: 1px solid var(--border, #e5e7eb); border-radius: 8px; white-space: nowrap; max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.ws-extra button { border: none; background: none; cursor: pointer; opacity: 0.5; padding: 0 4px; font-size: 13px; color: inherit; }
+.ws-extra button:hover { opacity: 1; }
+.ws-add { margin-left: 6px; width: 26px; height: 26px; border-radius: 8px; border: 1px dashed var(--border, #d4d4d8); background: none; cursor: pointer; color: inherit; opacity: 0.7; font-size: 15px; line-height: 1; }
+.ws-add:hover { opacity: 1; border-style: solid; }
+
+.out-secret { color: #c2410c; font-weight: 600; }
+.out-secret-note { margin: -6px 0 14px; font-size: 12.5px; color: #c2410c; padding: 6px 12px; border-radius: 8px; background: rgba(234, 88, 12, 0.08); }

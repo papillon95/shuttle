@@ -12,7 +12,8 @@ function setLang(l) {
   lang = l;
 }
 
-const DOC_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.pptx']);
+const DOC_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.pptx', '.doc', '.wps', '.dot', '.dotx', '.docm', '.xlsm', '.pptm']);
+const ole = require('./olefile');
 // 每个工作表最多输出的行数
 const MAX_SHEET_ROWS = 500;
 
@@ -338,14 +339,41 @@ async function readPdf(buf) {
 
 // ---------- 入口 ----------
 
+// 按文件内容判断真实格式，不只看扩展名：常见的是老 .doc 被改成了 .docx（WPS 另存、别人改名），
+// 按 zip 解会失败，AI 就以为文件「损坏」了
 async function readDocument(abs) {
   const ext = path.extname(abs).toLowerCase();
   const buf = fs.readFileSync(abs);
-  if (ext === '.pdf') return readPdf(buf);
+  if (buf.subarray(0, 5).toString('latin1') === '%PDF-') return readPdf(buf);
+  if (ole.isOle(buf)) {
+    let o;
+    try {
+      o = ole.openOle(buf);
+    } catch {
+      throw new Error(T('docBroken'));
+    }
+    // 设了打开密码的 Office 文件（.docx / .xlsx 也是）：外面是一层复合文档，里面是加密包
+    if (o.names.includes('EncryptedPackage') || o.names.includes('EncryptionInfo')) throw new Error(T('docEncrypted'));
+    if (o.names.includes('WordDocument')) {
+      try {
+        return ole.readDocText(o);
+      } catch (e) {
+        throw new Error(e.message === 'encrypted' ? T('docEncrypted') : T('docBroken'));
+      }
+    }
+    if (o.names.includes('Workbook') || o.names.includes('Book')) throw new Error(T('docOldFormat', { kind: 'Excel 97-2003（.xls）', save: '.xlsx' }));
+    if (o.names.includes('PowerPoint Document')) throw new Error(T('docOldFormat', { kind: 'PowerPoint 97-2003（.ppt）', save: '.pptx' }));
+    throw new Error(T('docBadFormat', { ext }));
+  }
   const zip = readZip(buf);
-  if (ext === '.docx') return readDocx(zip);
-  if (ext === '.xlsx') return readXlsx(zip);
-  if (ext === '.pptx') return readPptx(zip);
+  // zip 里面装的是什么：看里面的文件，不看扩展名
+  const has = (prefix) => zip.names().some((n) => n.startsWith(prefix));
+  if (has('word/')) return readDocx(zip);
+  if (has('xl/')) return readXlsx(zip);
+  if (has('ppt/')) return readPptx(zip);
+  if (ext === '.docx' || ext === '.docm' || ext === '.dotx') return readDocx(zip);
+  if (ext === '.xlsx' || ext === '.xlsm') return readXlsx(zip);
+  if (ext === '.pptx' || ext === '.pptm') return readPptx(zip);
   throw new Error(T('docBadFormat', { ext }));
 }
 

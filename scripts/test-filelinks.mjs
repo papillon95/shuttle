@@ -1,0 +1,28 @@
+// 回答里的本地文件路径要变成可点的文件链接；普通文字、网址不受影响
+import fs from 'node:fs';
+import vm from 'node:vm';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+const dir = path.dirname(fileURLToPath(import.meta.url));
+const ctx = { T: (k) => k, esc: (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]) };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(path.join(dir, '../src/renderer/markdown.js'), 'utf8') + ';this.mdInline = mdInline;', ctx);
+let fails = 0;
+const ok = (c, m) => (c ? console.log('✓', m) : (fails++, console.log('✗', m)));
+const files = (h) => [...h.matchAll(/data-file="([^"]+)"/g)].map((m) => m[1]);
+let h = ctx.mdInline('已整理成 Excel：[偏差表.xlsx](</C:/Users/61496/Desktop/私有知识库/偏差表.xlsx>)');
+ok(files(h)[0] === '/C:/Users/61496/Desktop/私有知识库/偏差表.xlsx' && h.includes('📄 偏差表.xlsx'), '尖括号写法的 Windows 路径链接');
+h = ctx.mdInline('[带 空格](</Users/a b/c.docx>)');
+ok(files(h)[0] === '/Users/a b/c.docx', '路径里有空格');
+h = ctx.mdInline('文件在 C:\\Users\\x\\报告.docx 里。');
+ok(files(h)[0] === 'C:\\Users\\x\\报告.docx', '正文里直接写的反斜杠路径');
+h = ctx.mdInline('保存到 `/Users/admin/Documents/a.pdf`');
+ok(files(h)[0] === '/Users/admin/Documents/a.pdf' && !h.includes('<code>'), '代码格式里的完整文件路径');
+h = ctx.mdInline('[本地](/Users/x/y.md) 和 [网页](https://example.com/a)');
+ok(files(h)[0] === '/Users/x/y.md' && h.includes('data-href="https://example.com/a"'), '本地链接和网址链接共存');
+h = ctx.mdInline('普通文字 C:盘、/api/v1/users 和 `npm run dev` 不变');
+ok(!files(h).length && h.includes('<code>npm run dev</code>'), '普通文字、接口路径、代码不变');
+h = ctx.mdInline('看 <script>alert(1)</script> 和 [x](</Users/a"onclick="x.md>)');
+ok(!h.includes('<script>') && !/onclick="x/.test(h), '不会注入 HTML / 属性');
+console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
+process.exit(fails ? 1 : 0);

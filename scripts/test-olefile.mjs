@@ -1,0 +1,40 @@
+// 老版 Word（.doc）能读；.doc 被改名成 .docx 也能读；真 .docx 照旧。需要 macOS 自带的 textutil 生成测试文件，没有就跳过
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+if (process.platform !== 'darwin' || !fs.existsSync('/usr/bin/textutil')) {
+  console.log('跳过：没有 textutil（只在 macOS 上生成测试用的 .doc）');
+  process.exit(0);
+}
+const docs = require('../src/docs.js');
+let fails = 0;
+const ok = (c, m) => (c ? console.log('✓', m) : (fails++, console.log('✗', m)));
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oletest-'));
+const html = path.join(dir, 'a.html');
+fs.writeFileSync(html, '<html><meta charset="utf-8"><body><h1>劳务合同书</h1><p>甲方：某某科技有限公司，乙方：张三。</p><p>English line with café.</p><table border="1"><tr><td>项目</td><td>金额</td></tr><tr><td>月薪</td><td>8000 元</td></tr></table><p>第二段：合同期限一年。</p></body></html>');
+const doc = path.join(dir, 'a.doc');
+const docx = path.join(dir, 'b.docx');
+execFileSync('/usr/bin/textutil', ['-convert', 'doc', html, '-output', doc]);
+execFileSync('/usr/bin/textutil', ['-convert', 'docx', html, '-output', docx]);
+const t1 = await docs.readDocument(doc);
+ok(/劳务合同书/.test(t1) && /甲方：某某科技有限公司/.test(t1) && /第二段：合同期限一年/.test(t1), '.doc 读出中文正文');
+ok(/café/.test(t1), '.doc 读出带重音的英文');
+ok(/月薪\s*8000 元/.test(t1), '.doc 读出表格内容');
+const renamed = path.join(dir, 'c.docx');
+fs.copyFileSync(doc, renamed);
+const t2 = await docs.readDocument(renamed);
+ok(t2 === t1, '.doc 改名成 .docx 也能读（按内容判断格式）');
+const t3 = await docs.readDocument(docx);
+ok(/劳务合同书/.test(t3) && /月薪/.test(t3), '真正的 .docx 照旧能读');
+const bad = path.join(dir, 'd.docx');
+fs.writeFileSync(bad, Buffer.concat([fs.readFileSync(doc).subarray(0, 600), Buffer.alloc(100)]));
+let msg = '';
+await docs.readDocument(bad).catch((e) => (msg = e.message));
+ok(msg.length > 0 && !/at |TypeError|RangeError/.test(msg), `真坏的文件给出能看懂的提示：${msg}`);
+ok(docs.isDocument('x.doc') && docs.isDocument('y.wps'), '.doc / .wps 可以作为附件');
+fs.rmSync(dir, { recursive: true, force: true });
+console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
+process.exit(fails ? 1 : 0);

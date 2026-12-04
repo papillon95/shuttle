@@ -167,13 +167,22 @@ const definitions = [
   },
 ];
 
+// 对话除了工作文件夹，还可以关联几个别的文件夹（用户手动加的）：里面的文件也能读写，用完整路径访问
+let extraRootsOf = () => [];
+function setExtraRoots(fn) {
+  extraRootsOf = fn;
+}
 function safePath(root, p) {
   const abs = path.resolve(root, p || '.');
   const inside = (base, target) => {
     const rel = path.relative(base, target);
     return !(rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel));
   };
-  if (!inside(root, abs)) throw new Error(T('pathEscape', { p }));
+  if (!inside(root, abs)) {
+    const extra = (extraRootsOf() || []).find((r) => r && inside(r, abs));
+    if (!extra) throw new Error(T('pathEscape', { p }));
+    root = extra;
+  }
   // 再按真实路径判断一次：工作文件夹里的符号链接（快捷方式）可能指向外面，比如 docs -> ~
   // 目标还不存在（要新建的文件）时，看它最近一个已经存在的上级目录
   let realRoot = root;
@@ -1005,6 +1014,7 @@ function bgKillAll() {
 }
 
 module.exports = {
+  setExtraRoots,
   startBackground, bgOutput, bgStop, bgKillAll, bgList, setSecretEnv, setRgProvider,
   lineDiff,
   diffStats, setLang, DEFAULT_IGNORE, OLD_DEFAULT_IGNORE, listAllFiles, definitions, safePath, listDir, readFile, readFileAt, search, findFiles, globToRegExp, applyEdit, applyEdits, replaceAll, makeEditPreview, backup, runCommand };

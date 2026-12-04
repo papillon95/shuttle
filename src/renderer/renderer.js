@@ -55,6 +55,13 @@ const baseName = (p) => (p ? String(p).split(/[\\/]/).filter(Boolean).pop() || p
 // Markdown 渲染（md / mdBlock / mdInline）在 markdown.js 里，和快捷小窗共用
 // 聊天区里的链接用系统浏览器打开；代码块「复制」
 document.addEventListener('click', (e) => {
+  const f = e.target.closest('a[data-file], a[data-reveal]');
+  if (f) {
+    e.preventDefault();
+    if (f.dataset.reveal) window.api.revealFile(f.dataset.reveal).then((ok) => ok || showToast(T('fileGone')));
+    else window.api.openFile(f.dataset.file).then((r) => r === 'missing' && showToast(T('fileGone')));
+    return;
+  }
   const a = e.target.closest('a[data-href]');
   if (a) {
     e.preventDefault();
@@ -158,6 +165,40 @@ function append(el) {
   if (!bulkRender) scrollToEnd(); // 一次画很多条时（打开对话）每加一条都去读高度会反复强制排版，最后统一滚一次
 }
 var bulkRender = false;
+// ---------- 这一轮生成的文件：回答下面一张卡片，点开 / 在文件夹中显示 / 复制路径 ----------
+const OUT_ICON = (name) => (/\.(xlsx|xlsm|xls|csv)$/i.test(name) ? '📊' : /\.(docx?|md)$/i.test(name) ? '📝' : /\.(pptx?)$/i.test(name) ? '📽' : /\.pdf$/i.test(name) ? '📕' : /\.(png|jpe?g|gif|webp|svg)$/i.test(name) ? '🖼' : /\.(mp4|mov)$/i.test(name) ? '🎬' : /\.(mp3|wav)$/i.test(name) ? '🎵' : '📄');
+function outputsCard(outputs) {
+  const box = document.createElement('div');
+  box.className = 'out-card';
+  box.innerHTML = `<div class="out-head">${esc(T('outputsTitle', { n: outputs.length }))}</div>` +
+    outputs.map((f, i) => {
+      const dir = f.path.slice(0, f.path.length - f.name.length).replace(/[\\/]$/, '');
+      return `<div class="out-row" data-i="${i}"><span class="out-ic">${OUT_ICON(f.name)}</span><span class="out-main"><a class="out-name" title="${esc(f.path)}">${esc(f.name)}</a><span class="out-sub">${f.secret ? `<span class="out-secret" title="${esc(T('secretFileTip'))}">⚠ ${esc(T('secretFileBadge'))}</span> · ` : ''}${esc(f.created ? T('outputsNew') : T('outputsChanged'))} · ${fmtSize(f.size)} · <span class="out-dir" title="${esc(dir)}">${esc(dir)}</span></span></span>` +
+        `<span class="out-acts"><button type="button" class="small out-open">${esc(T('outputsOpen'))}</button><button type="button" class="small ghost out-reveal">${esc(T('revealInFolder'))}</button><button type="button" class="small ghost out-copy">${esc(T('outputsCopyPath'))}</button></span></div>`;
+    }).join('');
+  box.onclick = (e) => {
+    const row = e.target.closest('.out-row');
+    if (!row) return;
+    const f = outputs[Number(row.dataset.i)];
+    if (e.target.closest('.out-open, .out-name')) window.api.openFile(f.path).then((r) => r === 'missing' && showToast(T('fileGone')));
+    else if (e.target.closest('.out-reveal')) window.api.revealFile(f.path).then((ok) => ok || showToast(T('fileGone')));
+    else if (e.target.closest('.out-copy')) navigator.clipboard.writeText(f.path).then(() => showToast(T('copied'), 'info'));
+  };
+  return box;
+}
+function addOutputs(outputs, secretFiles) {
+  if (outputs?.length) append(outputsCard(outputs));
+  // 写了明文密码、但不在文件卡片里的（脚本、SQL、配置）：单独一行提醒
+  const shown = new Set((outputs || []).map((f) => f.path));
+  const rest = (secretFiles || []).filter((p) => !shown.has(p));
+  if (rest.length) {
+    const n = document.createElement('div');
+    n.className = 'out-secret-note';
+    n.innerHTML = `⚠ ${esc(T('secretFilesNote', { files: rest.map(baseName).join('、') }))}`;
+    n.title = rest.join('\n');
+    append(n);
+  }
+}
 function addMsg(cls, html) {
   const d = document.createElement('div');
   d.className = 'msg ' + cls;
@@ -280,12 +321,15 @@ function openRegenModelMenu(btn) {
     if (last?._payload) rewindAndSend(last, last._payload);
   });
 }
-function addReplyActs(el, text) {
+/** 用时：85 → 「1 分 25 秒」 */
+const fmtSecs = (n) => (n >= 60 ? T('durMinSec', { m: Math.floor(n / 60), s: n % 60 }) : T('durSec', { s: n }));
+function addReplyActs(el, text, secs) {
   if (!el || !String(text || '').trim()) return;
   if (el.nextElementSibling?.classList.contains('reply-acts')) el.nextElementSibling.remove();
   const acts = document.createElement('div');
   acts.className = 'reply-acts';
   acts.innerHTML = `<button type="button" class="ra-copy" title="${esc(T('copy'))}">${USER_ACT_ICONS.copy}</button><button type="button" class="ra-regen" title="${esc(T('regenTip'))}">${USER_ACT_ICONS.resend}</button><button type="button" class="ra-model" title="${esc(T('regenModelTip'))}">${USER_ACT_ICONS.swap}<span>${esc(T('regenModelBtn'))}</span></button><button type="button" class="ra-fork" title="${esc(T('forkTip'))}">${USER_ACT_ICONS.fork}</button><button type="button" class="ra-bad" title="${esc(T('fbReplyTip'))}">${BAD_ICON}<span>${esc(T('fbReplyBtn'))}</span></button>`;
+  if (secs) acts.insertAdjacentHTML('beforeend', `<span class="ra-time" title="${esc(T('totalTimeTip'))}">${esc(T('totalTime', { t: fmtSecs(secs) }))}</span>`);
   acts.querySelector('.ra-copy').onclick = () => navigator.clipboard.writeText(text).then(() => showToast(T('copied'), 'info'));
   acts.querySelector('.ra-regen').onclick = () => {
     const users = $('log').querySelectorAll('.msg.user');
@@ -569,8 +613,41 @@ function updateSendBtn() {
   $('sendBtn').classList.toggle('stop', mode === 'stop');
 }
 $('input').addEventListener('input', () => updateSendBtn());
+// 任务进行中显示「已用时」：每秒刷新一次（切到别的对话再切回来，从切回来的时候算起）
+let elapsedTimer = null;
+const runStarts = new Map(); // 对话 id -> 开始时间
+function tickElapsed() {
+  const el = $('elapsed');
+  if (!el) return;
+  const key = currentConvId || '__new';
+  // 新对话刚发出时还没有 id：先记在 __new 上，拿到 id 后接着算
+  if (running && !runStarts.has(key)) runStarts.set(key, runStarts.get('__new') || Date.now());
+  const t0 = runStarts.get(key);
+  el.classList.toggle('hidden', !running || !t0);
+  if (running && t0) el.textContent = T('elapsedNow', { t: fmtSecs(Math.max(0, Math.round((Date.now() - t0) / 1000))) });
+}
+// 本次任务用量：平台模型显示实际扣的额度（缓存命中只按一成扣，原始 token 数看着吓人）；自己的 Key 显示 token
+function showTaskUsage(evt) {
+  const el = $('usage');
+  if (evt.taskBilled) {
+    el.textContent = T('taskBilled', { n: fmtNum(evt.taskBilled), calls: evt.taskCalls || 1 });
+    el.title = T('taskBilledTip', { tokens: evt.taskTokens ? fmtNum(evt.taskTokens) : '-' });
+  } else {
+    el.textContent = T('tokens', { n: evt.taskTokens ? fmtNum(evt.taskTokens) : '-', calls: evt.taskCalls || 1 });
+    el.title = '';
+  }
+}
 function setRunning(v) {
   running = v;
+  if (v) {
+    if (!elapsedTimer) elapsedTimer = setInterval(tickElapsed, 1000);
+  } else {
+    runStarts.delete(currentConvId || '__new');
+    runStarts.delete('__new');
+    clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+  tickElapsed();
   document.body.classList.toggle('busy', v);
   updateSendBtn();
   updateToBottom();
@@ -1169,7 +1246,8 @@ function renderRangeInner(messages, from, to, compact, calls, noPlan) {
     else if (m.role === 'assistant') {
       const think = m.thinking || m.reasoning_content;
       if (think && String(think).trim()) append(thinkBlock(think, m.thinkSecs ? T('thinkDone', { n: m.thinkSecs }) : T('thinkDoneNoTime'), false));
-      if (m.content) addReplyActs(addMsg('assistant' + (m.expert ? ' from-expert' : ''), (m.expert ? expertTag(expertName(m.expert) + (m.expertModel ? `（${m.expertModel}）` : '')) : '') + md(m.content)), typeof m.content === 'string' ? m.content : '');
+      if (m.content) addReplyActs(addMsg('assistant' + (m.expert ? ' from-expert' : ''), (m.expert ? expertTag(expertName(m.expert) + (m.expertModel ? `（${m.expertModel}）` : '')) : '') + md(m.content)), typeof m.content === 'string' ? m.content : '', m.secs);
+      if (m.outputs || m.secretFiles) addOutputs(m.outputs, m.secretFiles);
       if (m.stopped) {
         // 回答写到一半停止了：下面标一行，用户知道这段不完整（可以说「继续」接着写）
         const n = document.createElement('div');
@@ -1616,7 +1694,32 @@ function renderWorkspace() {
   $('wsName').textContent = w ? baseName(w) : T('noFolderBtn');
   $('wsBtn').classList.toggle('ws-none', !w);
   $('wsBtn').title = w && w === settings.defaultWorkspace ? T('defaultWsTitle', { path: w }) : w || T('noFolderBtnTip');
+  renderExtraFolders();
 }
+// 对话关联的其他文件夹：工作文件夹旁边一排小标签，点 × 移除；「+」再加一个
+async function renderExtraFolders(list) {
+  const w = settings.workspace;
+  $('wsAdd').classList.toggle('hidden', !w);
+  $('wsAdd').title = T('extraAddTip');
+  if (!list) list = w ? await window.api.extraFolders() : [];
+  const box = $('wsExtras');
+  box.innerHTML = (list || []).map((p) => `<span class="ws-extra" title="${esc(p)}">${esc(baseName(p))}<button type="button" data-rm="${esc(p)}" title="${esc(T('extraRemoveTip'))}">×</button></span>`).join('');
+}
+$('wsAdd').onclick = async () => {
+  if (running) return showToast(T('extraBusy'));
+  const r = await window.api.addExtraFolder();
+  if (!r) return;
+  if (r.error) showToast(r.error);
+  else showToast(T('extraAdded'), 'info');
+  renderExtraFolders(r.list);
+};
+$('wsExtras').onclick = async (e) => {
+  const b = e.target.closest('button[data-rm]');
+  if (!b) return;
+  if (running) return showToast(T('extraBusy'));
+  const r = await window.api.removeExtraFolder(b.dataset.rm);
+  renderExtraFolders(r.list);
+};
 enhanceSelect($('modelSel'), { className: 'pick-model' });
 enhanceSelect($('effortSel'), { className: 'pick-effort' });
 // 思考档位：快速 / 标准 / 深入（所有对话共用；深入会多用一些额度）
@@ -2780,7 +2883,7 @@ window.api.onEvent((evt) => {
       showPlatformError(evt);
       break;
     case 'usage':
-      $('usage').textContent = T('tokens', { n: evt.taskTokens ? fmtNum(evt.taskTokens) : '-', calls: evt.taskCalls || 1 });
+      showTaskUsage(evt);
       break;
     case 'auth-expired':
       currentUser = null;
@@ -2866,9 +2969,16 @@ window.api.onEvent((evt) => {
       }
       if (streamEl) {
         renderStream(true);
-        addReplyActs(streamEl, streamText);
+        addReplyActs(streamEl, streamText, evt.secs);
         streamEl = null;
       }
+      // 回答写完时操作栏已经加上了：把「共用时」补到最后一条回答的操作栏上
+      if (evt.secs && (!evt.convId || evt.convId === currentConvId)) {
+        const acts = [...$('log').querySelectorAll('.reply-acts')].pop();
+        if (acts && !acts.querySelector('.ra-time')) acts.insertAdjacentHTML('beforeend', `<span class="ra-time" title="${esc(T('totalTimeTip'))}">${esc(T('totalTime', { t: fmtSecs(evt.secs) }))}</span>`);
+      }
+      if ((evt.outputs || evt.secretFiles) && (!evt.convId || evt.convId === currentConvId)) addOutputs(evt.outputs, evt.secretFiles);
+      renderExtraFolders(); // 解压的工程包会自动关联成文件夹
       setRunning(false);
       refreshConvs();
       renderExpertBar();

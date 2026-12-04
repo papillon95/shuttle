@@ -4,6 +4,9 @@ contextBridge.exposeInMainWorld('api', {
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (patch) => ipcRenderer.invoke('settings:save', patch),
   chooseWorkspace: () => ipcRenderer.invoke('workspace:choose'),
+  extraFolders: () => ipcRenderer.invoke('workspace:extras'),
+  addExtraFolder: () => ipcRenderer.invoke('workspace:addExtra'),
+  removeExtraFolder: (p) => ipcRenderer.invoke('workspace:removeExtra', p),
   setWorkspace: (p) => ipcRenderer.invoke('workspace:set', p),
   listConvs: (archived, q) => ipcRenderer.invoke('conv:list', !!archived, q || ''),
   renameConv: (id, title) => ipcRenderer.invoke('conv:rename', id, title),
@@ -74,6 +77,8 @@ contextBridge.exposeInMainWorld('api', {
     }
   },
   attachInfo: (paths) => ipcRenderer.invoke('attach:info', paths),
+  openFile: (p) => ipcRenderer.invoke('file:open', p),
+  revealFile: (p) => ipcRenderer.invoke('file:reveal', p),
   convSyncStatus: () => ipcRenderer.invoke('convsync:status'),
   captcha: () => ipcRenderer.invoke('auth:captcha'),
   remoteStatus: () => ipcRenderer.invoke('remote:status'),

@@ -3,9 +3,24 @@
 // ---------- Markdown ----------
 // 够用的 Markdown：标题、段落、列表（两级）、引用、表格、分隔线、代码块，行内的代码 / 粗体 / 斜体 / 删除线 / 链接
 // 所有内容先转义再加标签，模型输出里的 HTML 不会被执行；链接点击后用系统浏览器打开（只允许 http/https）
+// 本地文件：完整路径（C:\…、/Users/…、file:///…）。点一下用系统默认程序打开，旁边的小图标在文件夹里显示
+const LOCAL_PATH = /^(?:[A-Za-z]:[\\/]|\/(?!\/)|file:\/\/)/;
+const FILE_EXT = 'xlsx|xlsm|xls|csv|docx|doc|pptx|ppt|pdf|md|txt|json|html?|png|jpe?g|gif|webp|svg|mp4|mov|mp3|wav|zip|rar|7z|py|js|ts|sql|log|xml|ya?ml';
+function fileLink(p, label) {
+  const name = label || p.split(/[\\/]/).filter(Boolean).pop() || p;
+  return `<span class="file-link"><a data-file="${p}" title="${p}">📄 ${name}</a><a class="file-reveal" data-reveal="${p}" title="${T('revealInFolder')}">⤴</a></span>`;
+}
 function mdInline(t) {
   const codes = [];
-  let s = esc(t).replace(/`([^`]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`);
+  const links = [];
+  const keep = (h) => `\u0001${links.push(h) - 1}\u0001`;
+  let s = esc(t).replace(/`([^`]+)`/g, (_, c) => (LOCAL_PATH.test(c.trim()) && new RegExp(`\\.(${FILE_EXT})$`, 'i').test(c.trim()) ? keep(fileLink(c.trim())) : `\u0000${codes.push(c) - 1}\u0000`));
+  s = s
+    // 本地文件链接：[名字](</C:/a b/x.xlsx>)、[名字](C:/x.xlsx)、[名字](file:///…)
+    .replace(/\[([^\]]+)\]\(&lt;([^&]+?)&gt;\)/g, (m, txt, p) => (LOCAL_PATH.test(p) ? keep(fileLink(p, txt)) : m))
+    .replace(/\[([^\]]+)\]\(((?:[A-Za-z]:[\\/]|\/(?!\/)|file:\/\/)[^\s)]+)\)/g, (_, txt, p) => keep(fileLink(p, txt)))
+    // 正文里直接写的完整路径（以文件扩展名结尾）
+    .replace(new RegExp(`(^|[\\s（(：:"“])((?:[A-Za-z]:[\\\\/]|/(?:Users|home|tmp|private|var|Volumes|mnt|opt)/)[^\\s<>"”，。；、）)\\u0000\\u0001]+?\\.(?:${FILE_EXT}))(?=$|[\\s，。；、）)"”])`, 'gi'), (_, pre, p) => `${pre}${keep(fileLink(p))}`);
   s = s
     // 图片：不直接加载外部图片（会泄露访问记录），显示成可点开的链接
     .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_, alt, url) => `<a data-href="${url}" title="${url}">🖼 ${alt || 'image'}</a>`)
@@ -16,7 +31,7 @@ function mdInline(t) {
     .replace(/__([^_]+)__/g, '<b>$1</b>')
     .replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\*)/g, '$1<i>$2</i>')
     .replace(/~~([^~]+)~~/g, '<s>$1</s>');
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`).replace(/\u0001(\d+)\u0001/g, (_, i) => links[i]);
 }
 const isTableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
 // 单元格里转义的竖线（\|）不算分隔
