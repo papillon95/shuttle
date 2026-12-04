@@ -510,7 +510,7 @@ function showToolAudio(callId, absPath) {
 }
 
 // AI 生成的视频：对话里直接播放，左上角标「AI 生成」
-function showToolVideo(callId, absPath) {
+function showToolVideo(callId, absPath, plain) {
   const el = toolEls[callId];
   if (!el || el.querySelector('.gen-video')) return;
   const box = document.createElement('div');
@@ -538,7 +538,8 @@ function showToolVideo(callId, absPath) {
   reveal.textContent = T(navigator.platform.startsWith('Mac') ? 'imgReveal' : 'imgRevealWin');
   reveal.onclick = () => window.api.videoReveal(absPath);
   bar.append(save, reveal, ...animConvertButtons(absPath));
-  box.append(v, tag, bar);
+  // 录屏、剪辑出来的是用户自己的画面，不标「AI 生成」
+  box.append(...(plain ? [v, bar] : [v, tag, bar]));
   el.insertBefore(box, el.querySelector('pre'));
   el.open = true;
   scrollToEnd();
@@ -610,6 +611,8 @@ function toolSummary(name, a) {
   if (name === 'generate_video') return `${a.resolution || '720p'} · ${a.duration || 5}s · ${a.prompt || ''}`;
   if (name === 'text_to_speech') return (a.voice ? a.voice + ' · ' : '') + String(a.text || a.text_file || '').slice(0, 80);
   if (name === 'generate_images') return T('batchToolSummary', { n: (a.items || []).length });
+  if (name === 'screen_record') return [T('rec_' + a.action) || a.action, a.label || (a.action === 'wait' && a.seconds ? a.seconds + 's' : '') || a.path || ''].filter(Boolean).join(' · ');
+  if (name === 'video_edit') return a.action === 'render' ? T('cutSummary', { n: (a.clips || []).length, size: a.size || '9:16' }) + (a.output ? ' · ' + a.output : '') : (a.action === 'inspect' ? T('cutInspect') : 'probe') + ' · ' + (a.file || '') + (a.start !== undefined || a.end !== undefined ? ` ${a.start ?? 0}–${a.end ?? ''}s` : '');
   if (name === 'ai_visibility' || name === 'geo_content') return a.brand || a.project || '';
   if (name === 'ask_expert') return (a.expert ? a.expert + ' · ' : '') + (a.question || '');
   return a.path || '';
@@ -1154,6 +1157,7 @@ function renderRangeInner(messages, from, to, compact, calls, noPlan) {
     const m = messages[i];
     if (compact?.upto === i) addCompactDivider();
     if (m.role === 'user' && m.expertAsk) addMsg('expert-ask', esc(T('expertAskMsg', { name: expertName(m.expertAsk) })));
+    else if (m.role === 'user' && m.toolImages) continue; // 工具产出的检查缩略图（给模型看的），工具卡片里已经显示过
     else if (m.role === 'user' && m.autoContinue) {
       // 自动「提醒继续」的消息不是用户打的字：显示成一行灰色提示
       const n = document.createElement('div');
@@ -1194,6 +1198,9 @@ function renderRangeInner(messages, from, to, compact, calls, noPlan) {
       // 新版本工具结果里是完整路径（没关联文件夹时也能找到），老记录是相对工作区的路径
       if (video && /^(\/|[A-Za-z]:[\\/])/.test(video[1])) showToolVideo(m.tool_call_id, video[1]);
       else if (video && settings.workspace) showToolVideo(m.tool_call_id, settings.workspace.replace(/[\\/]+$/, '') + '/' + video[1]);
+      // 录屏、剪辑出来的视频（结果里是完整路径）
+      const cut = (call.name === 'screen_record' || call.name === 'video_edit') && /(?:录屏已保存：|成片已生成：|Recording saved: |Video created: )(.+?\.mp4)/.exec(m.content || '');
+      if (cut) showToolVideo(m.tool_call_id, cut[1], true);
       if (call.name === 'browser_capture') {
         const shots = [...String(m.content || '').matchAll(/^(?:已保存截图|Saved screenshot) (.+\.png)$/gm)].map((x) => x[1]);
         for (const f of shots) shots.length > 1 ? showToolImageGrid(m.tool_call_id, f) : showToolImage(m.tool_call_id, f);
@@ -2696,7 +2703,7 @@ window.api.onEvent((evt) => {
       showToolAudio(evt.callId, evt.path);
       break;
     case 'video':
-      showToolVideo(evt.callId, evt.path);
+      showToolVideo(evt.callId, evt.path, evt.plain);
       break;
     case 'toast':
       showToast(evt.text, evt.kind || 'info');

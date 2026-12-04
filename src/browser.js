@@ -3,7 +3,7 @@
 // 用 Electron 的 WebContentsView 叠在主窗口上，位置由界面里的占位元素决定（界面把它的位置大小发过来）。
 // 登录状态等数据存在单独的 persist:shuttle-browser 分区，和 Shuttle 自己的界面、用户的 Chrome 都分开。
 // 网页内容永远只是数据：这里不执行网页给的任何「指令」，只按 AI 的工具调用操作。
-const { WebContentsView, net } = require('electron');
+const { WebContentsView, net, nativeImage } = require('electron');
 const nodeUrl = require('url');
 const fs = require('fs');
 const path = require('path');
@@ -287,6 +287,43 @@ function hide() {
   applyBounds();
 }
 const isOpen = () => S().visible;
+/**
+ * 录屏用：界面上正在显示的网页截图和它在窗口里的位置（CSS 像素）；没在显示返回 null。
+ * hd：按 2 倍清晰度截（只录网页时用：面板一般只有几百像素宽，放进竖版视频会糊）。
+ * 用调试接口重新按 2 倍渲染截图，录制期间一直挂着，结束时 releaseCapture 断开；失败就退回普通截图。
+ */
+const recDbg = new Set();
+async function visibleCapture({ hd = false } = {}) {
+  if (suspended || !(bounds.width > 20 && bounds.height > 20)) return null;
+  for (const s of slots.values()) {
+    if (!s.view || !s.visible || !isActive(s) || !hasPage(s)) continue;
+    const wc = s.view.webContents;
+    if (hd) {
+      try {
+        if (!wc.debugger.isAttached()) {
+          wc.debugger.attach('1.3');
+          recDbg.add(wc);
+        }
+        // 截当前看得到的那一屏（页面滚动过时 clip 要用滚动后的位置）
+        const vp = (await wc.debugger.sendCommand('Page.getLayoutMetrics')).cssVisualViewport;
+        const r = await wc.debugger.sendCommand('Page.captureScreenshot', { format: 'jpeg', quality: 90, clip: { x: vp.pageX, y: vp.pageY, width: vp.clientWidth, height: vp.clientHeight, scale: 2 } });
+        return { image: nativeImage.createFromBuffer(Buffer.from(r.data, 'base64')), rect: { ...bounds } };
+      } catch {}
+    }
+    return { image: await wc.capturePage(), rect: { ...bounds } };
+  }
+  return null;
+}
+function releaseCapture() {
+  demoMode = false;
+  for (const s of slots.values()) if (s.view && hasPage(s)) js(s, `document.getElementById('__shuttle_ptr')?.remove()`).catch(() => {});
+  for (const wc of recDbg) {
+    try {
+      if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
+    } catch {}
+  }
+  recDbg.clear();
+}
 
 /** 界面切换了对话：显示那个对话自己的页面；它没打开过浏览器就把面板收起来 */
 function refresh() {
@@ -529,11 +566,47 @@ async function center(s, id) {
 
 // ---------- 操作 ----------
 // 用真实的鼠标、键盘事件，前端框架（React / Vue）也能正常响应
+// 录屏演示模式：录屏时点击、输入前在目标位置画一个指针和光圈（录屏里看不到真鼠标），输入逐字打出来，观众看得清在做什么
+let demoMode = false;
+function setDemo(on) {
+  demoMode = !!on;
+}
+async function demoPointer(s, c, kind) {
+  if (!demoMode || !(c.w > 0 && c.h > 0)) return;
+  await js(
+    s,
+    `(() => {
+      const x = ${Math.round(c.x)}, y = ${Math.round(c.y)};
+      let p = document.getElementById('__shuttle_ptr');
+      if (!p) {
+        p = document.createElement('div');
+        p.id = '__shuttle_ptr';
+        p.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;width:22px;height:22px;transition:left .45s ease,top .45s ease;';
+        p.innerHTML = '<svg width="22" height="22" viewBox="0 0 22 22"><path d="M3 2 L3 18 L7.5 13.5 L10.5 20 L13 19 L10 12.5 L16 12.5 Z" fill="#fff" stroke="#111" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+        p.style.left = (x - 60) + 'px'; p.style.top = (y + 40) + 'px';
+        document.documentElement.appendChild(p);
+        p.getBoundingClientRect();
+      }
+      p.style.left = (x - 3) + 'px'; p.style.top = (y - 2) + 'px';
+      setTimeout(() => {
+        const r = document.createElement('div');
+        r.style.cssText = 'position:fixed;z-index:2147483646;pointer-events:none;left:' + (x - 18) + 'px;top:' + (y - 18) + 'px;width:36px;height:36px;border-radius:50%;border:3px solid ${kind === 'type' ? '#3b82f6' : '#f43f5e'};background:${kind === 'type' ? 'rgba(59,130,246,.18)' : 'rgba(244,63,94,.2)'};transform:scale(.4);opacity:1;transition:transform .5s ease-out,opacity .7s ease-out;';
+        document.documentElement.appendChild(r);
+        r.getBoundingClientRect();
+        r.style.transform = 'scale(1.5)'; r.style.opacity = '0';
+        setTimeout(() => r.remove(), 900);
+      }, 450);
+    })()`
+  ).catch(() => {});
+  await new Promise((r) => setTimeout(r, 750));
+}
+
 async function click(id) {
   const s = S();
   ensureView(s);
   const c = await center(s, id);
   if (!c) return false;
+  await demoPointer(s, c, 'click');
   await new Promise((r) => setTimeout(r, 120));
   const wc = s.view.webContents;
   if (c.w > 0 && c.h > 0) {
@@ -552,6 +625,7 @@ async function type(id, text, { clear = true, submit = false } = {}) {
   ensureView(s);
   const c = await center(s, id);
   if (!c) return false;
+  await demoPointer(s, c, 'type');
   const wc = s.view.webContents;
   // 先点一下获得焦点，再全选（清空原有内容）后输入
   wc.sendInputEvent({ type: 'mouseDown', x: c.x, y: c.y, button: 'left', clickCount: 1 });
@@ -562,7 +636,15 @@ async function type(id, text, { clear = true, submit = false } = {}) {
       ${clear ? `if ('value' in el && typeof el.select === 'function') el.select(); else if (el.isContentEditable) document.execCommand('selectAll');` : ''} })()`
   );
   if (clear) wc.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' }), wc.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
-  await wc.insertText(String(text));
+  // 录屏时逐字输入（不太长的话），像真人在打字
+  const chars = [...String(text)];
+  if (demoMode && chars.length <= 120) {
+    for (const ch of chars) {
+      await wc.insertText(ch);
+      await new Promise((r) => setTimeout(r, 70));
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  } else await wc.insertText(String(text));
   if (submit) await press('Enter');
   else await new Promise((r) => setTimeout(r, 300));
   return true;
@@ -658,4 +740,4 @@ async function capture({ pdf = false } = {}) {
   }
 }
 
-module.exports = { allowFileRoot, capture, SEARCH_SITES, normalizeUrl, refresh, rekey, drop, hasPage, currentFile, init, show, hide, isOpen, setBounds, setSuspended, navigate, back, forward, reload, snapshot, elementInfo, click, type, press, scroll, screenshot, state };
+module.exports = { allowFileRoot, capture, SEARCH_SITES, normalizeUrl, refresh, rekey, drop, hasPage, currentFile, init, show, hide, isOpen, setBounds, setSuspended, navigate, back, forward, reload, snapshot, elementInfo, click, type, press, scroll, screenshot, state, visibleCapture, releaseCapture, setDemo };

@@ -1,0 +1,119 @@
+// 剪辑 / 检查成片的测试：node scripts/test-video.mjs（需要 ffmpeg：环境变量 FFMPEG，或 PATH 里有）
+// 用 ffmpeg 现做素材（测试图案录屏、图片、配音、字幕、音乐），剪一个竖版成片，再检查时长、尺寸、缩略图和检测结果
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
+
+const require = createRequire(import.meta.url);
+const ve = require('../src/videoedit.js');
+// 找 ffmpeg：环境变量 FFMPEG → Shuttle 装的 → PATH 里的；都没有就跳过（不影响提交）
+const findFf = () => {
+  const cands = [process.env.FFMPEG, path.join(os.homedir(), '.shuttle-runtimes', 'ffmpeg', 'ffmpeg'), ...['.shuttle-test1-profile', '.shuttle-admin-profile'].map((p) => path.join(os.homedir(), p, 'runtimes', 'ffmpeg', 'ffmpeg'))].filter(Boolean);
+  for (const c of cands) if (fs.existsSync(c)) return c;
+  try {
+    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+    return 'ffmpeg';
+  } catch {
+    return null;
+  }
+};
+const ff = findFf();
+if (!ff) {
+  console.log('没有找到 ffmpeg，跳过剪辑测试');
+  process.exit(0);
+}
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shuttle-video-'));
+const run = (args) => execFileSync(ff, ['-hide_banner', '-loglevel', 'error', '-y', ...args]);
+let fails = 0;
+const ok = (cond, msg) => {
+  console.log((cond ? '✓ ' : '✗ ') + msg);
+  if (!cond) fails++;
+};
+const near = (a, b, tol = 0.25) => Math.abs(a - b) <= tol;
+
+// 素材
+run(['-f', 'lavfi', '-i', 'testsrc2=s=1920x1200:r=30:d=10', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(dir, 'rec.mp4')]);
+run(['-f', 'lavfi', '-i', 'testsrc=s=800x600:d=1', '-frames:v', '1', path.join(dir, 'pic.png')]);
+run(['-f', 'lavfi', '-i', 'sine=f=440:d=4', path.join(dir, 'vo.mp3')]);
+run(['-f', 'lavfi', '-i', 'sine=f=220:d=3', path.join(dir, 'music.mp3')]);
+run(['-f', 'lavfi', '-i', 'sine=f=330:d=12', path.join(dir, 'long.mp3')]);
+fs.writeFileSync(path.join(dir, 'vo.srt'), '1\n00:00:00,000 --> 00:00:02,000\n第一句字幕\n\n2\n00:00:02,000 --> 00:00:04,000\n第二句字幕，比较长一些，看看会不会自动换行显示在画面下方\n');
+
+// 小工具
+ok(ve.parseSize('9:16').join('x') === '1080x1920', 'parseSize 9:16');
+ok(ve.parseSize('1281x721').join('x') === '1282x722', 'parseSize 取偶数');
+ok(ve.parseSrt(fs.readFileSync(path.join(dir, 'vo.srt'), 'utf8')).length === 2, 'parseSrt 两句');
+ok(ve.wrap('一二三四五六七八九十', 100, 20).length === 2, 'wrap 中文按宽度换行');
+ok(ve.wrap('hello world foo bar', 60, 20).every((l) => !l.startsWith(' ')), 'wrap 英文在空格处换行');
+
+const ns = ve.normalizeSpec({ title: '{"text":"标题","y":100}', clips: '[{"src":"a.mp4","crop":"{\\"x\\":1,\\"y\\":2,\\"w\\":3,\\"h\\":4}"}]' });
+ok(ns.title.text === '标题' && ns.clips[0].crop.w === 3, '参数写成 JSON 字符串也能认');
+ok(ve.normalizeSpec({ title: '普通标题' }).title === '普通标题', '普通文字标题不变');
+
+// 1. 竖版：录屏截一段、裁切、放进框里，2 倍速；图片 + 配音 + 字幕；整体标题、淡入淡出、背景音乐
+const t0 = Date.now();
+const r = await ve.render(
+  {
+    output: 'out/cut.mp4',
+    size: '9:16',
+    background: '#1b1f2a',
+    title: { text: 'AI 程序员的一天' },
+    transition: 'fade',
+    box: { x: 0, y: 285, w: 1080, h: 1350 },
+    clips: [
+      { src: 'rec.mp4', start: 1, end: 5, crop: { x: 320, y: 0, w: 1600, h: 1200 }, speed: 2, subtitle: '先问 AI 今天有哪些任务' },
+      { src: 'pic.png', voice: 'vo.mp3', srt: 'vo.srt', fit: 'cover' },
+      { src: 'rec.mp4', start: 6, end: 9, duration: 1.5, title: '' },
+    ],
+    music: { src: 'music.mp3', volume: 0.2 },
+  },
+  { ff, root: dir },
+);
+console.log(`  渲染 ${(Date.now() - t0) / 1000}s`, JSON.stringify(r.timeline), r.warnings);
+const info = await ve.probe(ff, r.abs);
+ok(info.width === 1080 && info.height === 1920, `尺寸 1080x1920（${info.width}x${info.height}）`);
+// 片段 1：4 秒 / 2 倍速 = 2 秒；片段 2：配音 4 秒 + 0.15 + 0.3 = 4.45；片段 3：强制 1.5 秒
+ok(near(r.timeline[0].duration, 2) && near(r.timeline[1].duration, 4.45) && near(r.timeline[2].duration, 1.5), '各片段时长对');
+ok(near(info.duration, 7.95, 0.3), `总时长约 7.95 秒（${info.duration}）`);
+ok(info.audio, '成片有音轨');
+ok(r.warnings.length === 0, '没有警告');
+
+// 2. 检查成片
+const ins = await ve.inspect(r.abs, { ff, sheetPath: path.join(dir, 'out', 'sheet.jpg'), count: 8 });
+ok(fs.existsSync(ins.sheet) && fs.statSync(ins.sheet).size > 5000, '缩略图生成了');
+ok(ins.times.length === 8 && ins.times[0] > 0 && ins.times[7] < info.duration, '8 个抽帧时间点在范围内');
+console.log('  black', ins.black, 'silence', ins.silence, 'freeze', ins.freeze);
+
+// 3. 整片配音比画面长：自动延长最后一帧并提示
+const r2 = await ve.render({ output: 'out/long.mp4', size: '16:9', clips: [{ src: 'rec.mp4', start: 0, end: 3 }], voiceover: { src: 'long.mp3', srt: 'vo.srt', delay: 0.5 } }, { ff, root: dir });
+const i2 = await ve.probe(ff, r2.abs);
+ok(r2.warnings.length === 1 && near(i2.duration, 12.8, 0.4), `配音更长时延长画面（${i2.duration}s）并提示`);
+
+// 4. 检测：前 2 秒黑屏、后面画面不动且没声音
+run(['-f', 'lavfi', '-i', 'color=c=black:s=640x360:r=30:d=2', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', '2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', path.join(dir, 'black.mp4')]);
+run(['-loop', '1', '-i', path.join(dir, 'pic.png'), '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', '6', '-vf', 'scale=640:360', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', path.join(dir, 'still.mp4')]);
+const r3 = await ve.render({ output: 'out/bad.mp4', size: '640x360', clips: [{ src: 'black.mp4' }, { src: 'still.mp4' }] }, { ff, root: dir });
+const i3 = await ve.inspect(r3.abs, { ff, sheetPath: path.join(dir, 'out', 'bad.jpg'), count: 4 });
+ok(i3.black.length >= 1 && i3.black[0][0] < 0.5, `找到开头黑屏 ${JSON.stringify(i3.black)}`);
+ok(i3.silence.length >= 1, `找到没声音 ${JSON.stringify(i3.silence)}`);
+ok(i3.freeze.length >= 1, `找到画面不动 ${JSON.stringify(i3.freeze)}`);
+ok(i3.changes.some(([a]) => Math.abs(a - 2) < 0.2) && i3.changes.length <= 3, `找到画面变化的时间（约 2 秒） ${JSON.stringify(i3.changes)}`);
+
+// 5. 出错提示要能看懂
+for (const [spec, re, name] of [
+  [{ clips: [{ src: 'nope.mp4' }] }, /不存在/, '文件不存在'],
+  [{ clips: [{ src: 'rec.mp4', start: 8, end: 3 }] }, /start\/end/, 'start/end 反了'],
+  [{ clips: [] }, /至少/, '没有片段'],
+  [{ size: 'abc', clips: [{ src: 'rec.mp4' }] }, /size/, 'size 写错'],
+]) {
+  let msg = '';
+  await ve.render(spec, { ff, root: dir }).catch((e) => (msg = e.message));
+  ok(re.test(msg), `${name}：${msg}`);
+}
+ok(!fs.readdirSync(path.join(dir, 'out')).some((f) => f.startsWith('.cut-') || f.startsWith('.sheet-')), '临时文件清理干净');
+
+fs.rmSync(dir, { recursive: true, force: true });
+console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
+process.exit(fails ? 1 : 0);

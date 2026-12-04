@@ -22,6 +22,8 @@ const plugins = require('./plugins');
 const browser = require('./browser');
 const terminal = require('./terminal');
 const canvas = require('./canvas');
+const screenrec = require('./screenrec');
+const videoedit = require('./videoedit');
 const scheduler = require('./scheduler');
 const memory = require('./memory');
 const quickask = require('./quickask');
@@ -795,7 +797,7 @@ function resourcefulSection(canRun) {
     return `
 
 When there is no ready-made tool for a request, work it out instead of saying it can't be done:
-1. Use what you have first: the built-in browser (open, read, screenshot or save the page), files, connectors, image generation.
+1. Use what you have first: the built-in browser (open, read, screenshot or save the page), files, connectors, image generation, screen recording and video editing (screen_record, video_edit).
 2. Otherwise solve it with a short script or command-line tool${canRun ? '' : ' (not available in this chat)'}: prefer what is already installed (python3, node, curl, ffmpeg, git); if you need to install a package, tell the user what and why and wait for a yes; prefer domestic mirrors.
 3. If a connector would do it, look for one with mcp_find_tools or suggest adding one.
 4. If the user has Claude Code or Codex installed, you can hand hard coding work to them (ask_expert).
@@ -805,7 +807,7 @@ Servers: connect with the user's existing SSH setup, e.g. ssh -o BatchMode=yes -
   return `
 
 遇到没有现成功能的需求，先想办法，不要直接说做不了：
-1. 先用现有的：内置浏览器（打开、读取、截图或保存网页）、文件、连接器、生成图片。
+1. 先用现有的：内置浏览器（打开、读取、截图或保存网页）、文件、连接器、生成图片、录屏和剪辑视频（screen_record、video_edit）。
 2. 不够就写个小脚本或用命令行工具解决${canRun ? '' : '（这个对话里不能执行命令）'}：优先用电脑上已有的（python3、node、curl、ffmpeg、git）；需要装库或软件时，先说清楚装什么、为什么，等用户同意；优先用国内镜像。
 3. 有合适的连接器能做，就用 mcp_find_tools 找，或者建议用户添加。
 4. 用户装了 Claude Code 或 Codex 的，复杂的编程活可以交给它们（ask_expert）。
@@ -1155,7 +1157,7 @@ function compactMessages(messages, c) {
       ...rest,
     ];
   }
-  const out = messages.map(({ userText, attachments, expert, expertAsk, expertModel, undoNote, steer, autoContinue, thinking, thinkSecs, stopped, ...m }) => m);
+  const out = messages.map(({ userText, attachments, expert, expertAsk, expertModel, undoNote, steer, autoContinue, toolImages, thinking, thinkSecs, stopped, ...m }) => m);
   // 图片的 base64 不按字符计（厂商按每张约 1000 token 计费），否则带一张图就会把旧对话全挤掉
   const size = () => charsOf(out);
   const budget = c?.ctxRatio ? Math.round(ctxLimit(loadSettings()) / ctxRatioOf(c)) : CONTEXT_BUDGET_CHARS;
@@ -1744,6 +1746,79 @@ const TTS_TOOL = {
     },
   },
 };
+// 录屏、剪辑、检查成片（本机 ffmpeg，不扣费）：见 screenrec.js、videoedit.js
+const SCREEN_RECORD_TOOL = {
+  type: 'function',
+  function: {
+    name: 'screen_record',
+    description:
+      '录屏：录下 Shuttle 窗口（连同内置浏览器里的网页），或只录内置浏览器的网页，存成 MP4，用来做演示视频、操作教程、产品宣传的素材。只录本程序窗口，不录桌面和其他程序。' +
+      'action=start 开始；录制期间照常用工具操作（在内置浏览器里打开页面、点击、输入、滚动……），每次调用工具都会自动记一个时间点；操作之间用 action=wait 停一两秒，观众才看得清。' +
+      'action=mark 手动记时间点（如「开始演示搜索」）；action=stop 结束并生成视频，返回时长、尺寸和全部时间点（同时存成同名 .marks.json），之后用 video_edit 剪。' +
+      '默认这一轮回答结束时自动停止；要跨多轮录（比如让用户自己操作一段）就 until_stop=true，并提醒用户说「停止录屏」。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['start', 'mark', 'wait', 'stop', 'status'] },
+        area: { type: 'string', enum: ['window', 'browser'], description: 'start：window 整个窗口（默认），browser 只录内置浏览器的网页（演示网站时更干净）' },
+        path: { type: 'string', description: 'start：保存路径（相对当前文件夹），默认 videos/录屏-时间.mp4' },
+        fps: { type: 'number', description: 'start：每秒截几帧，2～15，默认 8（画面变化快时调高）' },
+        max_secs: { type: 'number', description: 'start：最长录多少秒，默认 300，最多 1800，到了自动停止' },
+        until_stop: { type: 'boolean', description: 'start：true 时回答结束也不停，等 action=stop' },
+        label: { type: 'string', description: 'mark：时间点说明' },
+        seconds: { type: 'number', description: 'wait：停几秒，最多 15' },
+      },
+      required: ['action'],
+    },
+  },
+};
+const VIDEO_EDIT_TOOL = {
+  type: 'function',
+  function: {
+    name: 'video_edit',
+    description:
+      '剪辑视频、检查成片（本机 ffmpeg，免费）。' +
+      'action=inspect：看一个视频（录屏、素材或成片）：抽帧拼成一张带时间的缩略图给你看，并列出黑屏、没声音、画面长时间不动的时间段；可用 start/end 只看一段、count 抽几帧（最多 30）。剪之前先用它弄清楚录屏里每段在干什么、哪里是没用的等待画面。' +
+      'action=render：按剪辑单出成片。clips 按顺序拼接，每个片段：src 视频或图片；start/end 截取（秒）；crop {x,y,w,h} 裁出画面的一部分（素材像素，放大局部）；speed 变速（0.25～16，等待画面可以 4～8 倍）；duration 强制时长（图片默认 3 秒）；box {x,y,w,h} 放进成片的哪块区域（不填 = 全屏；竖版里放横版录屏常用）；fit contain 完整显示（默认）/ cover 铺满裁切；subtitle 这一段的字幕；voice 配音文件（片段自动加长到盖住配音，fit=speed 时改速度让画面正好和配音一样长）；srt 这段配音的字幕（text_to_speech 打开 subtitles 生成的 .srt）；title 这段单独的标题（"" 表示这段不要标题）；mute 去掉原声；transition fade 淡入淡出。' +
+      '整片：size 9:16（默认）/16:9/1:1/4:5/3:4/4:3 或 1080x1920；background 背景色（#1b1f2a）或背景图；title 整片顶部标题（文字或 {text,y,size,color}）；box 所有片段默认放的区域；transition fade；subtitle_style {size,y（字幕底部位置）,color}；voiceover {src,srt,delay} 整片配音 + 字幕；music {src,volume（默认 0.25）} 背景音乐（循环、结尾淡出）。' +
+      '做法：先定脚本和配音（text_to_speech，subtitles=true），再按配音长度安排画面。render 完会自动抽帧给你看并报告问题：一定要逐格对照剪辑意图检查（片段内容对不对、字幕有没有挡住重要内容、配音和画面对不对得上、有没有黑屏或长时间不动），有问题改剪辑单重新 render，没问题再交给用户。action=probe 只读时长、尺寸、有没有声音。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['render', 'inspect', 'probe'] },
+        file: { type: 'string', description: 'inspect / probe：视频路径' },
+        start: { type: 'number', description: 'inspect：从第几秒开始看' },
+        end: { type: 'number', description: 'inspect：看到第几秒' },
+        count: { type: 'number', description: 'inspect：抽几帧，默认 12' },
+        output: { type: 'string', description: 'render：成片路径（.mp4，相对当前文件夹），默认 videos/成片-时间.mp4' },
+        size: { type: 'string' },
+        background: { type: 'string' },
+        title: { description: '整片标题：文字，或 {text,y,size,color}' },
+        box: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, w: { type: 'number' }, h: { type: 'number' } } },
+        transition: { type: 'string', enum: ['none', 'fade'] },
+        subtitle_style: { type: 'object', properties: { size: { type: 'number' }, y: { type: 'number' }, color: { type: 'string' } } },
+        voiceover: { type: 'object', properties: { src: { type: 'string' }, srt: { type: 'string' }, delay: { type: 'number' }, volume: { type: 'number' } } },
+        music: { type: 'object', properties: { src: { type: 'string' }, volume: { type: 'number' } } },
+        clips: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              src: { type: 'string' }, start: { type: 'number' }, end: { type: 'number' }, speed: { type: 'number' }, duration: { type: 'number' },
+              crop: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, w: { type: 'number' }, h: { type: 'number' } } },
+              box: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, w: { type: 'number' }, h: { type: 'number' } } },
+              fit: { type: 'string', enum: ['contain', 'cover', 'speed'] },
+              subtitle: { type: 'string' }, voice: { type: 'string' }, srt: { type: 'string' }, title: { type: 'string' },
+              mute: { type: 'boolean' }, volume: { type: 'number' }, transition: { type: 'string', enum: ['none', 'fade'] },
+            },
+            required: ['src'],
+          },
+        },
+      },
+      required: ['action'],
+    },
+  },
+};
 // AI 可见度监测（GEO）：拿潜在客户会问的问题去问多个大模型，看有没有推荐用户的品牌（见 geo.js）
 const GEO_TOOL = {
   type: 'function',
@@ -2314,7 +2389,7 @@ function toolDefinitions(settings, c) {
 }
 function toolDefinitionsAll(settings) {
   // 生图始终走平台（扣会员额度），和对话用的是平台模型还是自己的 Key 无关
-  const base = [...tools.definitions, ...(currentUser && imageModels().length ? [IMAGE_TOOL, IMAGE_BATCH_TOOL] : []), ...(currentUser && videoModels().length ? [VIDEO_TOOL] : []), ...(currentUser && ttsModels().length ? [TTS_TOOL] : []), ...(currentUser ? [GEO_TOOL, GEO_CONTENT_TOOL] : [])];
+  const base = [...tools.definitions, ...(currentUser && imageModels().length ? [IMAGE_TOOL, IMAGE_BATCH_TOOL] : []), ...(currentUser && videoModels().length ? [VIDEO_TOOL] : []), ...(currentUser && ttsModels().length ? [TTS_TOOL] : []), ...(currentUser ? [GEO_TOOL, GEO_CONTENT_TOOL] : []), SCREEN_RECORD_TOOL, VIDEO_EDIT_TOOL];
   const expertTool = settings.expertAuto !== false && expertsAvail.length ? [expertToolDef()] : [];
   return [...base, PLAN_TOOL, ...(settings.memory !== false ? [MEMORY_TOOL] : []), EXPLORE_TOOL, ...expertTool, ...BROWSER_TOOLS, ...(terminal.available().ok ? terminalToolDefs() : []), ...(currentUser ? [canvasToolDef()] : []), SCHEDULE_TOOL, SECRET_TOOL, ...MCP_ADMIN_TOOLS, ...(hasEnabledSkills() ? [SKILL_TOOL] : []), ...(mcp.lazyServers().length ? MCP_LAZY_TOOLS : []), ...mcp.toolDefinitions()];
 }
@@ -4067,6 +4142,173 @@ async function textToSpeech(args, root, callId, signal) {
     (res.srtAbs ? '\n' + T('ttsSrt', { path: path.relative(root, res.srtAbs).split(path.sep).join('/') }) : '') + (res.note ? '\n' + res.note : '');
 }
 
+// ---------- 录屏 / 剪辑 / 检查成片 ----------
+// 工具结果里要给模型看的图（成片缩略图）：callId -> 图片路径。这一步的工具都执行完后，作为一条隐藏的消息发给模型
+const toolImages = new Map();
+const VIDEO_CHECK_DIR = () => path.join(app.getPath('userData'), 'video-checks');
+const fileStamp = () => new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+const relOf = (root, abs) => {
+  const r = path.relative(root, abs);
+  return r.startsWith('..') || path.isAbsolute(r) ? abs : r.split(path.sep).join('/');
+};
+/** 找 ffmpeg；没有就问用户要不要装（Shuttle 自带的一键安装，几十 MB） */
+async function ensureFfmpeg() {
+  let ff = findFfmpeg();
+  if (ff) return { ff };
+  if (!runtimes.canInstall('ffmpeg')) return { error: T('videoNeedFfmpegManual') };
+  if (needsConfirm('run_command')) {
+    const ok = await askConfirm({ tool: 'video_edit', title: T('videoInstallFfmpeg'), command: 'ffmpeg' });
+    if (!ok) return { error: T('videoFfmpegDeclined') };
+  }
+  send({ type: 'status', text: T('videoInstallingFfmpeg') });
+  const r = await installRuntime('ffmpeg');
+  ffmpegPath = null;
+  ff = findFfmpeg();
+  return ff ? { ff } : { error: T('videoFfmpegFailed', { err: r.error || '' }) };
+}
+function newCheckSheet() {
+  const dir = VIDEO_CHECK_DIR();
+  fs.mkdirSync(dir, { recursive: true });
+  // 只留最近 40 张
+  try {
+    const old = fs.readdirSync(dir).filter((f) => f.endsWith('.jpg')).sort();
+    for (const f of old.slice(0, Math.max(0, old.length - 39))) fs.rmSync(path.join(dir, f), { force: true });
+  } catch {}
+  return path.join(dir, `${fileStamp()}-${Math.random().toString(36).slice(2, 6)}.jpg`);
+}
+/** 检查结果的文字（缩略图另外给模型看） */
+function inspectText(r, seesImages) {
+  const { fmtRanges } = videoedit;
+  const i = r.info;
+  const lines = [
+    T('videoInfo', { sec: i.duration.toFixed(2), w: i.width, h: i.height, fps: i.fps || '?', audio: i.audio ? T('videoHasAudio') : T('videoNoAudio') }),
+    T('videoSheetTimes', { a: r.range[0].toFixed(1), b: r.range[1].toFixed(1), times: r.times.map((t) => t.toFixed(1)).join(' / ') }),
+    r.black.length ? T('videoBlack', { list: fmtRanges(r.black) }) : '',
+    r.silence.length ? T('videoSilence', { list: fmtRanges(r.silence) }) : '',
+    r.freeze.length ? T('videoFreeze', { list: fmtRanges(r.freeze) }) : '',
+    r.changes?.length ? T('videoChanges', { list: r.changes.map(([a, b]) => (b - a < 0.05 ? `${a.toFixed(1)}s` : `${a.toFixed(1)}–${b.toFixed(1)}s`)).join('，') }) : '',
+    seesImages ? T('videoSheetAttached') : T('videoSheetNoVision'),
+  ];
+  return lines.filter(Boolean).join('\n');
+}
+async function videoEditTool(args, root, callId, signal) {
+  const { ff, error } = await ensureFfmpeg();
+  if (error) return T('errorPrefix') + error;
+  const sees = currentModelSeesImages(loadSettings());
+  const fileArg = () => {
+    if (!args.file) throw new Error(T('videoNeedFile'));
+    const f = path.isAbsolute(args.file) ? args.file : path.join(root, args.file);
+    if (!fs.existsSync(f)) throw new Error(T('videoFileMissing', { p: args.file }));
+    return f;
+  };
+  const showSheet = (sheet) => {
+    send({ type: 'image', callId, path: sheet });
+    if (sees) toolImages.set(callId, [sheet]);
+  };
+  if (args.action === 'probe') {
+    const i = await videoedit.probe(ff, fileArg());
+    if (!i.duration) return T('errorPrefix') + T('videoNotVideo');
+    return T('videoInfo', { sec: i.duration.toFixed(2), w: i.width || '?', h: i.height || '?', fps: i.fps || '?', audio: i.audio ? T('videoHasAudio') : T('videoNoAudio') });
+  }
+  if (args.action === 'inspect') {
+    send({ type: 'status', text: T('videoInspecting') });
+    const r = await videoedit.inspect(fileArg(), { ff, sheetPath: newCheckSheet(), start: args.start, end: args.end, count: args.count, signal });
+    showSheet(r.sheet);
+    return inspectText(r, sees);
+  }
+  if (args.action !== 'render') return T('errorPrefix') + 'action: render / inspect / probe';
+  const { action, file, start, end, count, ...spec } = args;
+  const out = tools.safePath(root, spec.output || `videos/${lang === 'en' ? 'video' : '成片'}-${fileStamp()}.mp4`);
+  if (fs.existsSync(out) && needsConfirm('write_file')) {
+    const ok = await askConfirm({ tool: 'video_edit', title: T('confirmOverwrite', { path: relOf(root, out) }), command: '' });
+    if (!ok) return T('rejectedWrite');
+  }
+  spec.output = out;
+  send({ type: 'status', text: T('videoRendering', { p: 0 }) });
+  const t0 = Date.now();
+  const r = await videoedit.render(spec, { ff, root, signal, onProgress: (p) => send({ type: 'status', text: T('videoRendering', { p }) }) });
+  send({ type: 'video', callId, path: r.abs, plain: true });
+  send({ type: 'status', text: T('videoInspecting') });
+  const ins = await videoedit.inspect(r.abs, { ff, sheetPath: newCheckSheet(), count: Math.max(8, Math.min(20, Math.ceil(r.duration / 3))), signal });
+  showSheet(ins.sheet);
+  const tl = r.timeline.map((x) => `- ${T('videoClipLine', { n: x.clip, at: x.at.toFixed(2), d: x.duration.toFixed(2), src: x.src })}${x.from !== undefined ? ` [${x.from}s–${x.to}s${x.speed !== 1 ? ` ×${x.speed}` : ''}]` : ''}`);
+  return [
+    T('videoRendered', { path: r.abs, sec: r.duration.toFixed(2), w: r.width, h: r.height, secs: Math.round((Date.now() - t0) / 1000) }),
+    T('videoTimeline'),
+    ...tl,
+    ...r.warnings.map((w) => '⚠ ' + w),
+    '',
+    inspectText(ins, sees),
+    T('videoSelfCheck'),
+  ].join('\n');
+}
+const recMarkLabel = (name, args) => {
+  const v = ['url', 'text', 'query', 'selector', 'ref', 'command', 'path', 'label', 'action'].map((k) => args?.[k]).find((x) => typeof x === 'string' && x.trim());
+  return `${name}${v ? ' ' + String(v).replace(/\s+/g, ' ').slice(0, 80) : ''}`;
+};
+async function screenRecordTool(args, root, callId, signal) {
+  const a = args.action;
+  if (a === 'status') {
+    const s = screenrec.status();
+    return s ? T('recStatus', { sec: s.secs.toFixed(1), n: s.frames, area: s.area }) : T('recIdle');
+  }
+  if (a === 'wait') {
+    const sec = Math.max(0.2, Math.min(15, Number(args.seconds) || 1.5));
+    await new Promise((res, rej) => {
+      const t = setTimeout(res, sec * 1000);
+      signal?.addEventListener('abort', () => (clearTimeout(t), rej(Object.assign(new Error('aborted'), { name: 'AbortError' }))), { once: true });
+    });
+    return T('recWaited', { sec });
+  }
+  if (a === 'mark') {
+    const m = screenrec.mark(args.label);
+    return m ? T('recMarked', { t: m.t.toFixed(1), label: m.label }) : T('recNotRecording');
+  }
+  if (a === 'start') {
+    if (screenrec.isRecording()) return T('recAlready');
+    const { ff, error } = await ensureFfmpeg();
+    if (error) return T('errorPrefix') + error;
+    const area = args.area === 'browser' ? 'browser' : 'window';
+    if (area === 'browser' && !(browser.isOpen() && browser.hasPage())) return T('recNoBrowserPage');
+    let rel = String(args.path || `videos/${lang === 'en' ? 'recording' : '录屏'}-${fileStamp()}.mp4`).replace(/^\/+/, '');
+    if (!/\.mp4$/i.test(rel)) rel += '.mp4';
+    const abs = tools.safePath(root, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    const conv = runCtx.getStore()?.conv;
+    const r = screenrec.start({
+      win, browserCapture: browser.visibleCapture, browserRelease: browser.releaseCapture, out: abs, ff, area, fps: args.fps, maxSecs: args.max_secs, convId: conv?.id, untilStop: !!args.until_stop,
+      onAutoStop: (p) => p.then((x) => x && send({ type: 'toast', kind: 'ok', text: T('recAutoStopped', { path: x.abs }), convId: null })).catch((e) => send({ type: 'toast', kind: 'error', text: T('recFailed', { err: e.message }), convId: null })),
+    });
+    browser.setDemo(true);
+    send({ type: 'toast', kind: 'info', text: T('recStartedToast') });
+    return T('recStarted', { path: relOf(root, abs), max: r.maxSecs, area: T(area === 'browser' ? 'recAreaBrowser' : 'recAreaWindow') });
+  }
+  if (a === 'stop') {
+    if (!screenrec.status()) return T('recNotRecording');
+    send({ type: 'status', text: T('recEncoding') });
+    let r;
+    try {
+      r = await screenrec.stop();
+    } catch (e) {
+      return T('errorPrefix') + T('recFailed', { err: /no_browser_frames/.test(e.message) ? T('recNoBrowserFrames') : e.message });
+    }
+    send({ type: 'video', callId, path: r.abs, plain: true });
+    const marks = r.marks.slice(-200).map((m) => `- ${m.t.toFixed(1)}s ${m.label}`);
+    const br = r.browserRect;
+    return [T('recDone', { path: r.abs, sec: r.duration.toFixed(1), w: r.width, h: r.height, n: r.frames }), br ? T('recBrowserRect', { x: br.x, y: br.y, w: br.w, h: br.h }) : '', marks.length ? T('recMarks') : '', ...marks, T('recMarksFile', { path: relOf(root, r.marksFile) })].filter(Boolean).join('\n');
+  }
+  return T('errorPrefix') + 'action: start / mark / wait / stop / status';
+}
+/** 这一轮回答结束：没说要跨轮录的录屏自动停止 */
+function autoStopRecording(convId) {
+  const s = screenrec.status();
+  if (!s || !s.recording || s.convId !== convId || s.untilStop) return;
+  screenrec
+    .stop()
+    .then((x) => x && send({ type: 'toast', kind: 'ok', text: T('recAutoStopped', { path: x.abs }), convId: null }))
+    .catch((e) => send({ type: 'toast', kind: 'error', text: T('recFailed', { err: e.message }), convId: null }));
+}
+
 // ---------- 撤销这次修改：每次任务（一条用户消息触发的整个过程）第一次改某个文件前，记下它原来的样子 ----------
 // 只保留每个对话最近一次任务的记录（userData/checkpoints/<对话>.json）；执行命令造成的改动记不到
 const CHECKPOINT_DIR = () => path.join(app.getPath('userData'), 'checkpoints');
@@ -4212,6 +4454,10 @@ async function executeTool(name, args, root, signal, callId) {
       fs.mkdirSync(mediaDir, { recursive: true });
       return textToSpeech(args, mediaDir, callId, signal);
     }
+    if (name === 'screen_record' || name === 'video_edit') {
+      fs.mkdirSync(mediaDir, { recursive: true });
+      return name === 'screen_record' ? screenRecordTool(args, mediaDir, callId, signal) : videoEditTool(args, mediaDir, callId, signal);
+    }
     if (name === 'ai_visibility' || name === 'geo_content') {
       fs.mkdirSync(defaultWorkspace(), { recursive: true });
       return name === 'geo_content' ? geoContentTool(args, defaultWorkspace(), signal) : aiVisibility(args, defaultWorkspace(), signal);
@@ -4235,6 +4481,8 @@ async function executeTool(name, args, root, signal, callId) {
   if (name === 'ai_visibility') return aiVisibility(args, root, signal);
   if (name === 'geo_content') return geoContentTool(args, root, signal);
   if (name === 'text_to_speech') return textToSpeech(args, root, callId, signal);
+  if (name === 'screen_record') return screenRecordTool(args, root, callId, signal);
+  if (name === 'video_edit') return videoEditTool(args, root, callId, signal);
   if (mcp.isMcpTool(name)) return callMcpTool(name, args, signal);
   if (isMcpAdminTool(name)) return mcpAdminTool(name, args);
   if (name === 'load_skill') return loadSkillTool(args);
@@ -4889,6 +5137,7 @@ async function runLoop(settings, c, msgs, userText, signal) {
         }
         if (!pre.has(call.id)) send({ type: 'tool', id: call.id, name: call.function.name, args, status: 'running' });
         if (run0) run0.tool = { name: call.function.name, args, at: Date.now() };
+        if (call.function.name !== 'screen_record' && screenrec.isRecording()) screenrec.mark(recMarkLabel(call.function.name, args));
         if (result === undefined) {
           try {
             // 点「停止」时立刻结束，不等还没返回的工具（比如卡住的网页）
@@ -4926,6 +5175,21 @@ async function runLoop(settings, c, msgs, userText, signal) {
         saveConv(c);
         if (run0) run0.tool = null;
       }
+      // 工具产出的图（成片缩略图）：作为一条隐藏消息给模型看（工具结果只能是文字）
+      const shots = msg.tool_calls.flatMap((t) => toolImages.get(t.id) || []);
+      for (const t of msg.tool_calls) toolImages.delete(t.id);
+      if (shots.length) {
+        const parts = [];
+        for (const f of shots) {
+          try {
+            parts.push({ type: 'image_url', image_url: { url: attachments.store('data:image/jpeg;base64,' + fs.readFileSync(f).toString('base64')) } });
+          } catch {}
+        }
+        if (parts.length) {
+          msgs.push({ role: 'user', content: [{ type: 'text', text: T('toolImagesMsg') }, ...parts], autoContinue: true, toolImages: true });
+          saveConv(c);
+        }
+      }
     }
   } catch (e) {
     failed = e.name !== 'AbortError';
@@ -4949,6 +5213,7 @@ async function runLoop(settings, c, msgs, userText, signal) {
     const r = runs.get(c.id);
     runs.delete(c.id);
     convsync.changed(c.id);
+    autoStopRecording(c.id);
     // 这个对话的待确认都作废
     for (const [id, cid] of confirmConv) if (cid === c.id) (pendingConfirms.get(id)?.(false), pendingConfirms.delete(id), confirmConv.delete(id));
     // 没赶上的插话（运行刚好结束 / 出错 / 停止）：还给界面放回输入框
@@ -6087,6 +6352,7 @@ function convForPhone(c) {
   for (let i = start; i < all.length; i++) {
     const m = all[i];
     if (c.compact?.upto === i) out.push({ role: 'note', text: T('compactedDivider') });
+    if (m.role === 'user' && m.toolImages) continue; // 给模型看的检查缩略图，不是用户的话
     if (m.role === 'user' && m.expertAsk) out.push({ role: 'note', text: T('expertAskMsg', { name: expertName(m.expertAsk) }) });
     else if (m.role === 'user') out.push({ role: 'user', text: m.attachments ? m.userText || '' : text(m.content), files: (m.attachments || []).map((a) => a.name), images: Array.isArray(m.content) ? m.content.filter((p) => p.type === 'image_url').length : 0 });
     else if (m.role === 'assistant') {
@@ -7296,4 +7562,5 @@ app.on('will-quit', () => {
   mcp.stopAll();
   quickask.dispose();
   screenshot.dispose();
+  screenrec.stop({ discard: true }).catch(() => {});
 });

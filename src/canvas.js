@@ -10,7 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { runFfmpeg, hasAudio, mediaDuration, canDrawText, subtitleFont, filterPath } = require('./ff');
 
 let deps = null; // main.js 传进来的：api、token、模型列表、尺寸换算、图片压缩、ffmpeg、通知……
 const IMAGE_ASPECTS = ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3'];
@@ -566,65 +566,6 @@ function resume() {
 
 // ---------- 合成视频（本机 ffmpeg，不调模型、不扣费） ----------
 const COMPOSE_SIZE = { '16:9': [1280, 720], '9:16': [720, 1280], '1:1': [1080, 1080] };
-function runFfmpeg(ff, args, onLine) {
-  return new Promise((resolve, reject) => {
-    const c = spawn(ff, ['-hide_banner', '-nostdin', ...args], { windowsHide: true });
-    let err = '';
-    c.stderr.on('data', (d) => {
-      err = (err + d.toString()).slice(-8000);
-      onLine?.(d.toString());
-    });
-    c.on('error', reject);
-    c.on('close', (code) => (code === 0 ? resolve(err) : reject(new Error(err.split('\n').filter(Boolean).slice(-3).join(' ') || 'ffmpeg ' + code))));
-  });
-}
-function hasAudio(ff, file) {
-  return new Promise((resolve) => {
-    const c = spawn(ff, ['-hide_banner', '-i', file], { windowsHide: true });
-    let err = '';
-    c.stderr.on('data', (d) => (err += d.toString()));
-    c.on('close', () => resolve(/Stream #.*Audio:/.test(err)));
-    c.on('error', () => resolve(false));
-  });
-}
-/** 片段时长（秒）：从 ffmpeg 的输出里读 Duration；读不到返回 null */
-function mediaDuration(ff, file) {
-  return new Promise((resolve) => {
-    const c = spawn(ff, ['-hide_banner', '-i', file], { windowsHide: true });
-    let err = '';
-    c.stderr.on('data', (d) => (err += d.toString()));
-    c.on('close', () => {
-      const m = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(err);
-      resolve(m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : null);
-    });
-    c.on('error', () => resolve(null));
-  });
-}
-/** 这个 ffmpeg 能不能画字（drawtext 要 libfreetype，有的系统自带 ffmpeg 没编进去） */
-let drawtextOk = null;
-function canDrawText(ff) {
-  if (drawtextOk !== null) return Promise.resolve(drawtextOk);
-  return new Promise((resolve) => {
-    const c = spawn(ff, ['-hide_banner', '-filters'], { windowsHide: true });
-    let out = '';
-    c.stdout.on('data', (d) => (out += d.toString()));
-    c.on('close', () => resolve((drawtextOk = /\sdrawtext\s/.test(out))));
-    c.on('error', () => resolve((drawtextOk = false)));
-  });
-}
-/** 字幕用的中文字体：按系统找一个自带的 */
-function subtitleFont() {
-  const cands =
-    process.platform === 'win32'
-      ? ['C:\\Windows\\Fonts\\msyh.ttc', 'C:\\Windows\\Fonts\\msyhbd.ttc', 'C:\\Windows\\Fonts\\simhei.ttf', 'C:\\Windows\\Fonts\\simsun.ttc']
-      : process.platform === 'darwin'
-        ? ['/System/Library/Fonts/STHeiti Medium.ttc', '/System/Library/Fonts/Hiragino Sans GB.ttc', '/System/Library/Fonts/PingFang.ttc', '/Library/Fonts/Arial Unicode.ttf']
-        : ['/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', '/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc', '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc'];
-  return cands.find((f) => fs.existsSync(f)) || '';
-}
-/** 放进 ffmpeg 滤镜参数里的文件路径：反斜杠换成斜杠，冒号和单引号转义（Windows 的盘符 C: 也要转） */
-const filterPath = (p) => "'" + String(p).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'") + "'";
-
 /** 合成前检查：每个分镜用哪个作品（优先采用的视频，没有就用采用的图片），没作品的跳过 */
 function composePlan(id, shotIds) {
   const p = get(id);
