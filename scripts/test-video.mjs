@@ -140,6 +140,35 @@ ok(mid > 500, `片尾字卡有字（中间白色像素 ${mid}）`);
 const sh5 = await ve.inspect(r5.abs, { ff, sheetPath: path.join(dir, 'out', 'canvas.jpg'), count: 8 });
 if (process.env.KEEP_SHEET) fs.copyFileSync(sh5.sheet, process.env.KEEP_SHEET);
 
+// 5b. 监控风格：时间戳、夜视自动切换、结尾「信号中断」
+const r6 = await ve.render(
+  {
+    output: 'out/cctv.mp4',
+    size: '1280x720',
+    cctv: { date: '永兴元年 腊月初八', cam: '客厅 CAM-01', time: '18:42:05', nosignal: true },
+    clips: [
+      { src: 'rec.mp4', start: 0, end: 2 },
+      { src: 'rec.mp4', start: 2, end: 4, cctv_time: '23:47:31' },
+      { card: { text: '完' }, duration: 1.5 },
+    ],
+  },
+  { ff, root: dir },
+);
+ok(r6.timeline.length === 4 && /信号中断/.test(r6.timeline[2].src) && /完/.test(r6.timeline[3].src), `信号中断插在片尾字卡前面：${r6.timeline.map((x) => x.src).join(' / ')}`);
+const px = (t, vf) => execFileSync(ff, ['-hide_banner', '-loglevel', 'error', '-ss', String(t), '-i', r6.abs, '-frames:v', '1', '-vf', vf, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']);
+// 夜视（23:47）是黑白：中间区域 R、G、B 几乎一样；白天的片段还留着一点颜色
+const sat = (buf) => { let d = 0; for (let k = 0; k < buf.length; k += 3) d += Math.max(buf[k], buf[k + 1], buf[k + 2]) - Math.min(buf[k], buf[k + 1], buf[k + 2]); return d / (buf.length / 3); };
+const daySat = sat(px(1, 'crop=400:300:440:200,scale=40:30'));
+const nightSat = sat(px(3, 'crop=400:300:440:200,scale=40:30'));
+ok(nightSat < daySat * 0.3 && nightSat < 20, `23:47 自动变夜视黑白（偏绿）（白天色差 ${daySat.toFixed(1)}，夜视 ${nightSat.toFixed(1)}）`);
+// 左上角有时间戳文字（白色像素）
+const tl = px(1, 'crop=520:60:0:0').filter((x) => x > 220).length;
+ok(tl > 300, `左上角有日期和时间（白色像素 ${tl}）`);
+// 时间戳在走：同一个片段 0.2 秒和 1.6 秒的左上角不一样
+const stamp1 = px(0.2, 'crop=200:60:330:0');
+const stamp2 = px(1.6, 'crop=200:60:330:0');
+ok(stamp1.some((x, k) => Math.abs(x - stamp2[k]) > 60), '时间戳逐秒在走');
+
 // 6. 出错提示要能看懂
 for (const [spec, re, name] of [
   [{ clips: [{ src: 'nope.mp4' }] }, /不存在/, '文件不存在'],

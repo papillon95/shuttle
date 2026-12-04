@@ -1130,7 +1130,13 @@
       <label class="cvp-f"><span>${esc(T('canvasImageSec'))}</span><input id="cvmSec" type="number" min="1" max="60" value="${cv.imageSec}" title="${esc(T('canvasImageSecTip'))}" /></label>
       <label class="cvp-f"><span>${esc(T('canvasTransition'))}</span><select id="cvmTrans"><option value="fade">${esc(T('canvasTransFade'))}</option><option value="none">${esc(T('canvasTransNone'))}</option></select></label>
       <label class="cvp-f"><span>${esc(T('canvasBg'))}</span><select id="cvmBg"><option value="blur">${esc(T('canvasBgBlur'))}</option><option value="black">${esc(T('canvasBgBlack'))}</option></select></label>
-      <label class="cvp-f cvm-check"><span>${esc(T('canvasMotion'))}</span><label class="cvm-sw"><input type="checkbox" id="cvmMotion" checked /> ${esc(T('canvasMotionTip'))}</label></label></div>
+      <label class="cvp-f cvm-check"><span>${esc(T('canvasMotion'))}</span><label class="cvm-sw"><input type="checkbox" id="cvmMotion" checked /> ${esc(T('canvasMotionTip'))}</label></label>
+      <label class="cvp-f"><span>${esc(T('canvasStyle'))}</span><select id="cvmStyle"><option value="">${esc(T('canvasStyleNormal'))}</option><option value="cctv">${esc(T('canvasStyleCctv'))}</option></select></label></div>
+      <div class="cvm-cctv hidden" id="cvmCctv"><div class="cvp-grid cvm-texts"><label class="cvp-f"><span>${esc(T('canvasCctvDate'))}</span><input id="cvmCcDate" maxlength="30" placeholder="${esc(T('canvasCctvDatePh'))}" /></label>
+      <label class="cvp-f"><span>${esc(T('canvasCctvCam'))}</span><input id="cvmCcCam" maxlength="30" placeholder="CAM-01" /></label>
+      <label class="cvp-f"><span>${esc(T('canvasCctvTime'))}</span><input id="cvmCcTime" maxlength="8" placeholder="18:42:05" /></label></div>
+      <label class="cvm-sw"><input type="checkbox" id="cvmCcNoSig" /> ${esc(T('canvasCctvNoSignal'))}</label>
+      <p class="cvq-note">${esc(T('canvasCctvTip'))}</p></div>
       <div class="cvp-grid cvm-texts"><label class="cvp-f"><span>${esc(T('canvasSeriesTitle'))}</span><input id="cvmTitle" maxlength="30" placeholder="${esc(T('canvasSeriesTitlePh'))}" /></label>
       <label class="cvp-f"><span>${esc(T('canvasEndCard'))}</span><input id="cvmEnd" maxlength="60" placeholder="${esc(T('canvasEndCardPh'))}" /></label>
       <label class="cvp-f"><span>${esc(T('canvasEndSub'))}</span><input id="cvmEndSub" maxlength="80" placeholder="${esc(T('canvasEndSubPh'))}" /></label></div>
@@ -1176,6 +1182,16 @@
         box.querySelector('#cvmTitle').value = proj.title ?? '';
         box.querySelector('#cvmEnd').value = proj.endCard ?? '';
         box.querySelector('#cvmEndSub').value = proj.endSub ?? '';
+        // 监控风格：日期、摄像头、起始时间按项目记住
+        const cc = proj.cctv || {};
+        box.querySelector('#cvmStyle').value = proj.style || '';
+        box.querySelector('#cvmCcDate').value = cc.date ?? '';
+        box.querySelector('#cvmCcCam').value = cc.cam ?? '';
+        box.querySelector('#cvmCcTime').value = cc.time ?? '';
+        box.querySelector('#cvmCcNoSig').checked = !!cc.nosignal;
+        const showStyle = () => box.querySelector('#cvmCctv').classList.toggle('hidden', box.querySelector('#cvmStyle').value !== 'cctv');
+        box.querySelector('#cvmStyle').onchange = showStyle;
+        showStyle();
         const vnow = box.querySelector('#cvmVoiceNow');
         if (vnow) vnow.onclick = () => (closeDlg(null), setTimeout(openVoiceDialog, 50));
         box.querySelector('#cvmVol').value = String(Math.round((pref.musicVolume ?? 0.35) * 100));
@@ -1212,11 +1228,13 @@
             title: box.querySelector('#cvmTitle').value.trim(),
             endCard: box.querySelector('#cvmEnd').value.trim(),
             endSub: box.querySelector('#cvmEndSub').value.trim(),
+            style: box.querySelector('#cvmStyle').value,
+            cctv: { date: box.querySelector('#cvmCcDate').value.trim(), cam: box.querySelector('#cvmCcCam').value.trim(), time: box.querySelector('#cvmCcTime').value.trim(), nosignal: box.querySelector('#cvmCcNoSig').checked },
             music,
             musicVolume: Number(box.querySelector('#cvmVol').value) / 100,
           };
           try {
-            const byProject = { ...(pref.byProject || {}), [cv.p.id]: { title: o.title, endCard: o.endCard, endSub: o.endSub, aspect: o.aspect } };
+            const byProject = { ...(pref.byProject || {}), [cv.p.id]: { title: o.title, endCard: o.endCard, endSub: o.endSub, aspect: o.aspect, style: o.style, cctv: o.cctv } };
             localStorage.setItem('canvasComposePref', JSON.stringify({ transition: o.transition, subtitles: o.subtitles, background: o.background, motion: o.motion, music: o.music, musicVolume: o.musicVolume, byProject }));
           } catch {}
           return o;
@@ -1225,7 +1243,7 @@
     );
     if (!ok || !order.length) return;
     cv.imageSec = ok.sec;
-    const r = await call('compose', cv.p.id, { shotIds: order.map((x) => x.id), aspect: ok.aspect, imageSec: ok.sec, transition: ok.transition, subtitles: ok.subtitles, music: ok.music, musicVolume: ok.musicVolume, background: ok.background, motion: ok.motion, title: ok.title, endCard: ok.endCard, endSub: ok.endSub });
+    const r = await call('compose', cv.p.id, { shotIds: order.map((x) => x.id), aspect: ok.aspect, imageSec: ok.sec, transition: ok.transition, subtitles: ok.subtitles, music: ok.music, musicVolume: ok.musicVolume, background: ok.background, motion: ok.motion, title: ok.title, endCard: ok.endCard, endSub: ok.endSub, ...(ok.style === 'cctv' ? { cctv: ok.cctv } : {}) });
     if (r?.error) showToast(r.error === 'no_ffmpeg' ? T('canvasNeedFfmpeg') : r.error);
     else if (r) showToast(T('canvasComposeStarted'), 'info');
   };

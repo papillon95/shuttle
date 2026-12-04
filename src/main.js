@@ -2994,6 +2994,13 @@ function canvasToolDef() {
           music: { type: 'string', description: en ? 'compose: background music file path' : 'compose：背景音乐文件路径（没有就不加）' },
           subtitles: { type: 'string', enum: ['voice', 'title', 'none'], description: en ? 'compose: voice = narration subtitles (default)' : 'compose：voice 台词字幕（默认）/ title 分镜名 / none' },
           image_sec: { type: 'number', description: en ? 'compose: seconds for an image shot without narration (default 3)' : 'compose：没有台词的图片镜头停几秒（默认 3）' },
+          cctv: {
+            type: 'object',
+            description: en
+              ? 'compose: surveillance-camera style (e.g. "historical scene caught on CCTV"): desaturated / night-vision grain, running timestamp, blinking REC, camera name, hard cuts. Fields: date (top-left text, e.g. "Year 208, Nov 20"), cam (e.g. "Living room CAM-01"), time (start time HH:MM:SS), nosignal (true = "NO SIGNAL" screen at the end). A shot title starting with a time ("23:47 night raid") jumps the clock there; 22:00–06:00 automatically switches to night vision. Write video prompts as a fixed high-angle security camera shot.'
+              : 'compose：监控摄像头风格（做「监控拍到的历史名场面」这类视频）：去色 / 夜视颗粒、逐秒走的时间戳、闪烁的 REC、摄像头名、镜头之间硬切。字段：date 左上日期文字（如「永兴元年 腊月初八」）、cam 摄像头名（如「客厅 CAM-01」）、time 起始时间 HH:MM:SS、nosignal（true = 结尾加「信号中断」画面）。分镜标题以时间开头（如「23:47 深夜开柜」）会把监控时间跳到那个时刻；22 点到早上 6 点自动变成红外夜视黑白。这类视频的画面提示词要写成「监控摄像头固定高机位俯拍、低清晰度」，每个镜头写清楚连续的动作。',
+            properties: { date: { type: 'string' }, cam: { type: 'string' }, time: { type: 'string' }, nosignal: { type: 'boolean' } },
+          },
           seconds: { type: 'number', description: en ? 'wait: at most how many seconds (default 300)' : 'wait：最多等几秒（默认 300）' },
         },
         required: ['action'],
@@ -3149,6 +3156,7 @@ async function canvasTool(args, signal, callId) {
         music: args.music ? (path.isAbsolute(args.music) ? args.music : path.join(proj.dir, args.music)) : '',
         subtitles: ['voice', 'title', 'none'].includes(args.subtitles) ? args.subtitles : 'voice',
         imageSec: args.image_sec || 3, transition: 'fade', motion: true, background: 'blur',
+        ...(args.cctv ? { cctv: typeof args.cctv === 'string' ? (() => { try { return JSON.parse(args.cctv); } catch { return {}; } })() : args.cctv } : {}),
       });
       if (r.error) return T('errorPrefix') + (r.error === 'no_ffmpeg' ? T('canvasNeedFfmpeg') : r.error);
       win?.webContents.send('canvas:event', { type: 'open', id: pr.id });

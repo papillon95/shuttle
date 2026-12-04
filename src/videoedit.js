@@ -86,6 +86,46 @@ function wrapGreedy(text, maxPx, size) {
   }
   return out.map((l) => l.trim()).filter(Boolean);
 }
+// ---------- 监控风格 ----------
+/** "18:42:05" → 一天里的秒数；不合法返回 null */
+function hmsSec(t) {
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(String(t || '').trim());
+  if (!m || +m[1] > 23 || +m[2] > 59 || +(m[3] || 0) > 59) return null;
+  return +m[1] * 3600 + +m[2] * 60 + +(m[3] || 0);
+}
+/** 一行不换行的文字（监控画面角落的标签）；expand：打开 drawtext 的 %{...} 展开（跳秒的时间用） */
+function labelFilter(ctx, text, x, y, size, { expand = false } = {}) {
+  const tf = path.join(ctx.work, `t${ctx.n++}.txt`);
+  fs.writeFileSync(tf, text);
+  return `drawtext=fontfile=${filterPath(ctx.font)}:textfile=${filterPath(tf)}:expansion=${expand ? 'normal' : 'none'}:fontsize=${size}:fontcolor=white:borderw=${Math.max(1, Math.round(size / 15))}:bordercolor=black@0.75:x=${x}:y=${y}`;
+}
+/**
+ * 监控画面：去色 / 夜视、颗粒、四周压暗，左上日期 + 逐秒走的时间，右上闪烁的 REC，左下摄像头名。
+ * base：这段开始时监控上显示的时间（一天里的秒数）；night：红外夜视（黑白偏绿）
+ */
+function cctvFilters(ctx, cc, { base, night, cam }) {
+  const { W, H } = ctx;
+  const size = Math.round(Math.min(W, H) * 0.042);
+  const pad = Math.round(size * 1.1);
+  const out = night
+    ? ['format=gray', 'format=rgb24', 'colorchannelmixer=rr=0.9:gg=1.0:bb=0.9', 'eq=contrast=0.9:brightness=0.01', 'noise=alls=24:allf=t']
+    : ['eq=saturation=0.38:contrast=0.92:brightness=-0.02', 'noise=alls=15:allf=t'];
+  out.push('vignette=PI/4.3');
+  if (!ctx.font) return out;
+  const date = String(cc.date || '').slice(0, 30);
+  let x = pad;
+  if (date) {
+    out.push(labelFilter(ctx, date, pad, pad, size));
+    x = `${pad}+${Math.round(size * ([...date].reduce((n, ch) => n + (wide(ch) ? 1 : 0.55), 0) + 0.8))}`;
+  }
+  out.push(labelFilter(ctx, `%{pts:gmtime:${Math.round(base)}:%H\\:%M\\:%S}`, x, pad, size, { expand: true }));
+  out.push(labelFilter(ctx, 'REC', `w-${Math.round(size * 2.6 + pad)}`, pad, size));
+  out.push(`drawbox=x=iw-${Math.round(size * 3.4 + pad)}:y=${Math.round(pad + size * 0.22)}:w=${Math.round(size * 0.6)}:h=${Math.round(size * 0.6)}:color=red@0.95:t=fill:enable='lt(mod(t,1),0.6)'`);
+  const camName = String(cam || cc.cam || 'CAM-01').slice(0, 30) + (night ? '  [夜视]' : '');
+  out.push(labelFilter(ctx, camName, pad, `h-${Math.round(pad + size * 1.2)}`, size));
+  return out;
+}
+
 /**
  * 一段文字的 drawtext 滤镜（多行）。anchor：'top' 时 y 是第一行顶部，'bottom' 时 y 是最后一行底部。
  * enable：只在某个时间段显示，如 between(t,1,3)
@@ -163,8 +203,15 @@ function unjson(v) {
 }
 function normalizeSpec(spec) {
   const s = { ...spec };
-  for (const k of ['title', 'box', 'subtitle_style', 'voiceover', 'music', 'clips']) s[k] = unjson(s[k]);
+  for (const k of ['title', 'box', 'subtitle_style', 'voiceover', 'music', 'clips', 'cctv']) s[k] = unjson(s[k]);
   if (Array.isArray(s.clips)) s.clips = s.clips.map((c) => { const o = { ...unjson(c) }; for (const k of ['crop', 'box', 'title', 'card']) o[k] = unjson(o[k]); return o; });
+  if (s.cctv === true) s.cctv = {};
+  if (s.cctv && typeof s.cctv === 'object' && s.cctv.nosignal && Array.isArray(s.clips) && !s.clips.some((c) => c.nosignal)) {
+    // 「信号中断」放在最后一个画面片段后面、片尾字卡前面
+    let k = s.clips.length;
+    while (k > 0 && !s.clips[k - 1].src && s.clips[k - 1].card) k--;
+    s.clips.splice(k, 0, { nosignal: true, duration: num(s.cctv.nosignal_duration, 1.6) });
+  }
   return s;
 }
 
@@ -181,7 +228,7 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
   const work = fs.mkdtempSync(path.join(path.dirname(out), '.cut-'));
   const warnings = [];
   const font = (await canDrawText(ff)) ? subtitleFont() : '';
-  const wantsText = spec.title || clips.some((c) => c.subtitle || c.srt || c.title || c.card) || spec.voiceover?.srt;
+  const wantsText = spec.title || spec.cctv || clips.some((c) => c.subtitle || c.srt || c.title || c.card) || spec.voiceover?.srt;
   if (wantsText && !font) warnings.push('这台电脑的 ffmpeg 不能画字或找不到中文字体，标题和字幕这次没加上');
   const ctx = { W, H, work, font, n: 0 };
   const sub = spec.subtitle_style || {};
@@ -197,6 +244,8 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
     return typeof t === 'string' ? { text: t } : t;
   };
   const defBox = spec.box ? boxOf(spec.box, W, H) : null;
+  const cc = spec.cctv && typeof spec.cctv === 'object' ? spec.cctv : null;
+  let cctvClock = cc ? hmsSec(cc.time) ?? 20 * 3600 : 0; // 监控上的时间：每段接着上一段往下走，片段可以用 cctv_time 跳到别的时刻
   const gTrans = spec.transition === 'fade' ? 'fade' : 'none';
 
   try {
@@ -207,7 +256,7 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
       const c = clips[i] || {};
       const label = `第 ${i + 1} 个片段`;
       // 文字卡片（片头、片尾字卡）：没有素材，只有背景和大字
-      const card = !c.src && c.card ? (typeof c.card === 'string' ? { text: c.card } : c.card) : null;
+      const card = c.nosignal ? { text: '信号中断', sub: 'NO SIGNAL', bg: '#1b2430', noise: true, cam: c.cam || cc?.cam } : !c.src && c.card ? (typeof c.card === 'string' ? { text: c.card } : c.card) : null;
       const src = card ? null : resolveFile(root, c.src, label);
       const isImage = card ? false : IMAGE_EXT.has(path.extname(src).toLowerCase());
       const info = card ? { duration: null, audio: false } : await probe(ff, src);
@@ -250,7 +299,7 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
       const args = ['-y'];
       // 0：背景
       if (bgFile) args.push('-loop', '1', '-framerate', String(FPS), '-t', D.toFixed(3), '-i', bgFile);
-      else args.push('-f', 'lavfi', '-i', `color=c=${bgColor}:s=${W}x${H}:r=${FPS}:d=${D.toFixed(3)}`);
+      else args.push('-f', 'lavfi', '-i', `color=c=${card?.bg ? safeColor(card.bg) : bgColor}:s=${W}x${H}:r=${FPS}:d=${D.toFixed(3)}`);
       // 1：素材（文字卡片没有）
       if (!card) {
         if (isImage) args.push('-loop', '1', '-framerate', String(FPS), '-t', D.toFixed(3), '-i', src);
@@ -272,6 +321,8 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
         const small = Math.round(Math.min(W, H) * 0.042);
         post.push(...textFilters(ctx, card.text || '', { size: big, y: Math.round(H * 0.5), anchor: 'bottom', color: card.color || 'white', box: false }));
         if (card.sub) post.push(...textFilters(ctx, card.sub, { size: small, y: Math.round(H * 0.5 + small * 0.9), anchor: 'top', color: card.sub_color || '#d4d4d8', box: false }));
+        if (card.noise) post.unshift('noise=alls=40:allf=t');
+        if (c.nosignal && ctx.font) post.push(labelFilter(ctx, String(card.cam || 'CAM-01').slice(0, 30), Math.round(Math.min(W, H) * 0.046), `h-${Math.round(Math.min(W, H) * 0.096)}`, Math.round(Math.min(W, H) * 0.042)));
         v.push(`[bg]${['format=yuv420p', ...post].join(',')}[pre]`);
         post = [];
       } else {
@@ -325,7 +376,15 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
         fg.push('setsar=1');
         v.push(`[src]${fg.join(',')}[fg]`);
         post = [`overlay=x=${box.x}+(${box.w}-overlay_w)/2:y=${box.y}+(${box.h}-overlay_h)/2:eof_action=repeat`];
+        if (cc) {
+          const jump = hmsSec(c.cctv_time);
+          if (jump !== null) cctvClock = jump;
+          const hour = Math.floor(cctvClock / 3600) % 24;
+          const night = c.night ?? (cc.night === 'auto' || cc.night === undefined ? hour >= 22 || hour < 6 : !!cc.night);
+          post.push(...cctvFilters(ctx, cc, { base: cctvClock, night, cam: c.cam }));
+        }
       }
+      if (cc) cctvClock += D;
       const tt = titleOf(c);
       if (tt && !card) post.push(...textFilters(ctx, tt.text, { size: Math.round(num(tt.size, Math.min(W, H) * 0.065)), y: Math.round(num(tt.y, H * 0.05)), anchor: 'top', color: tt.color || 'white', box: false }));
       if (c.subtitle) post.push(...textFilters(ctx, c.subtitle, { size: subSize, y: subY, color: subColor, box: subBox }));
@@ -345,7 +404,7 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
       const mixIn = [];
       const norm = 'aformat=sample_rates=44100:channel_layouts=stereo';
       if (!card && !isImage && info.audio && !c.mute) {
-        a.push(`[1:a]asetpts=PTS-STARTPTS,${[...atempo(speed), `volume=${clamp(num(c.volume, 1), 0, 4)}`, norm].join(',')}[a1]`);
+        a.push(`[1:a]asetpts=PTS-STARTPTS,${[...atempo(speed), ...(cc ? ['highpass=f=300', 'lowpass=f=3400'] : []), `volume=${clamp(num(c.volume, cc ? 0.7 : 1), 0, 4)}`, norm].join(',')}[a1]`);
         mixIn.push('[a1]');
       }
       if (voice) {
@@ -420,7 +479,7 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
     const vChain = vf.length ? `[0:v]${vf.join(',')},format=yuv420p[v]` : '[0:v]format=yuv420p[v]';
     const aChain = (n) => (mixIn.length > 1 ? `${af.join(';')};${mixIn.join('')}amix=inputs=${mixIn.length}:duration=first${n ? ':normalize=0' : ''},apad[a]` : `${af.join(';')};[x0]apad[a]`);
     const fin = (n) =>
-      runFfmpeg(ff, [...args, '-filter_complex', `${vChain};${aChain(n)}`, '-map', '[v]', '-map', '[a]', '-t', total.toFixed(3), '-r', String(FPS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', out], null, signal);
+      runFfmpeg(ff, [...args, '-filter_complex', `${vChain};${aChain(n)}`, '-map', '[v]', '-map', '[a]', '-t', total.toFixed(3), '-r', String(FPS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', cc ? '24' : '20', ...(cc ? ['-maxrate', `${Math.round((W * H) / 300000)}M`, '-bufsize', `${Math.round((W * H) / 150000)}M`] : []), '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', out], null, signal);
     try {
       await fin(true);
     } catch (e) {

@@ -23,6 +23,7 @@ const VIDEO_EXT = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 const MAX_REFS_IMAGE = 4;
 const MAX_REFS_VIDEO = 7;
 const MAX_PARALLEL = 3;
+const VIDEO_PARALLEL = 2; // 和服务器的「每个账号同时最多 2 条视频」一致
 
 function init(d) {
   deps = d;
@@ -382,28 +383,32 @@ async function quote(id, shotIds, kind) {
   if (q?.ok) remaining = Number(q.data.remaining);
   return { kind, items, skipped, total, remaining };
 }
-// 同时跑的生成任务不超过 MAX_PARALLEL 个，其余排队
-let running = 0;
-const queue = [];
-function enqueue(fn) {
-  return new Promise((resolve) => {
-    queue.push(async () => {
-      running++;
-      try {
-        resolve(await fn());
-      } catch (e) {
-        resolve({ error: e.message });
-      } finally {
-        running--;
-        pump();
-      }
+// 同时跑的生成任务不超过上限，其余排队。图片和视频分开排：
+// 服务器每个账号同时最多生成 VIDEO_PARALLEL 条视频（多了直接拒），视频要一直占着名额到生成完
+function makeQueue(max) {
+  let running = 0;
+  const queue = [];
+  const pump = () => {
+    while (running < max && queue.length) queue.shift()();
+  };
+  return (fn) =>
+    new Promise((resolve) => {
+      queue.push(async () => {
+        running++;
+        try {
+          resolve(await fn());
+        } catch (e) {
+          resolve({ error: e.message });
+        } finally {
+          running--;
+          pump();
+        }
+      });
+      pump();
     });
-    pump();
-  });
 }
-function pump() {
-  while (running < MAX_PARALLEL && queue.length) queue.shift()();
-}
+const enqueue = makeQueue(MAX_PARALLEL);
+const enqueueVideo = makeQueue(VIDEO_PARALLEL);
 /** 开始生成：每个分镜先建一个「排队中」的版本，然后排队提交。返回建好的版本数 */
 function generate(id, shotIds, kind) {
   const p = get(id);
@@ -420,7 +425,8 @@ function generate(id, shotIds, kind) {
     const refShots = st.refs.filter((r) => r.type === 'shot').map((r) => r.id);
     const go = () => {
       const refs = refsFor(p, st.refs, kind === 'image' ? 2048 : 1536);
-      enqueue(() => (kind === 'image' ? runImage(p, s, v, refs) : runVideo(p, s, v, refs)));
+      if (kind === 'image') enqueue(() => runImage(p, s, v, refs));
+      else enqueueVideo(() => runVideo(p, s, v, refs));
     };
     if (refShots.length) waitRefs(p, refShots).then(go);
     else go();
@@ -491,12 +497,22 @@ async function runImage(p, s, v, refs) {
 async function runVideo(p, s, v, refs) {
   v.phase = 'submitting';
   save(p);
-  const r = await deps.api('/aidesk/video/generations', {
-    method: 'POST',
-    token: deps.token(),
-    timeout: 120000,
-    body: { prompt: v.prompt, duration: v.params.duration, resolution: v.params.resolution, aspect_ratio: v.params.aspect, ...(refs.length ? { images: refs } : {}) },
-  });
+  const submit = () =>
+    deps.api('/aidesk/video/generations', {
+      method: 'POST',
+      token: deps.token(),
+      timeout: 120000,
+      body: { prompt: v.prompt, duration: v.params.duration, resolution: v.params.resolution, aspect_ratio: v.params.aspect, ...(refs.length ? { images: refs } : {}) },
+    });
+  let r = await submit();
+  // 别处（对话里、另一个画布）也在生成视频，占满了服务器给的名额：排着等，最多等 30 分钟，不算失败
+  for (let i = 0; !r.ok && r.error === 'video_pending' && i < 90; i++) {
+    v.phase = 'queued';
+    save(p);
+    await new Promise((ok) => setTimeout(ok, 20000));
+    v.phase = 'submitting';
+    r = await submit();
+  }
   if (!r.ok) return finish(p, s, v, { status: 'failed', error: errText(r) });
   v.jobId = r.data.id;
   v.phase = 'generating';
@@ -696,7 +712,11 @@ async function compose(id, opts = {}) {
   const cid = newId('c');
   const file = path.join('exports', `${deps.lang() === 'en' ? 'video' : '合成'}-${stamp()}.mp4`);
   const musicFile = music && fs.existsSync(music) ? music : '';
-  const rec = { id: cid, status: 'running', progress: 0, file, aspect, shots: plan.items.map((x) => x.id), createdAt: Date.now(), transition, subtitles, ...(musicFile ? { music: path.basename(musicFile) } : {}) };
+  // 监控风格：日期、摄像头名、起始时间；分镜标题以时间开头（如「23:47 深夜开柜」）就把监控时间跳到那个时刻
+  const cc = opts.cctv && typeof opts.cctv === 'object' ? opts.cctv : null;
+  const cctv = cc ? { date: String(cc.date || '').trim().slice(0, 30), cam: String(cc.cam || '').trim().slice(0, 30) || 'CAM-01', time: /^\d{1,2}:\d{2}(:\d{2})?$/.test(String(cc.time || '').trim()) ? String(cc.time).trim() : '20:00:00', nosignal: !!cc.nosignal } : null;
+  const timeOf = (t) => (/^\s*(\d{1,2}:\d{2}(?::\d{2})?)(?=\s|$)/.exec(String(t || '')) || [])[1];
+  const rec = { id: cid, status: 'running', progress: 0, file, aspect, shots: plan.items.map((x) => x.id), createdAt: Date.now(), transition, subtitles, ...(cctv ? { style: 'cctv' } : {}), ...(musicFile ? { music: path.basename(musicFile) } : {}) };
   p.data.composes.unshift(rec);
   save(p);
   const ac = new AbortController();
@@ -716,11 +736,12 @@ async function compose(id, opts = {}) {
         const fill = ar && Math.abs(ar - W / H) / (W / H) < 0.12;
         clips.push({
           src: it.path,
-          fit: fill ? 'cover' : 'contain',
+          fit: fill || cctv ? 'cover' : 'contain',
+          ...(cctv && timeOf(it.title) ? { cctv_time: timeOf(it.title) } : {}),
           ...(it.kind === 'image' && !v ? { duration: sec } : {}),
           ...(v ? { voice: path.join(p.dir, v.file) } : {}),
           ...(v && subtitles === 'voice' && v.srt ? { srt: path.join(p.dir, v.srt) } : {}),
-          ...(subtitles === 'title' ? { subtitle: it.title } : {}),
+          ...(subtitles === 'title' ? { subtitle: cctv ? String(it.title).replace(/^\s*\d{1,2}:\d{2}(:\d{2})?\s*/, '') : it.title } : {}),
           // 没配音、也没字幕选项时，有台词就把台词当字幕
           ...(subtitles === 'voice' && !v && s.narration?.trim() ? { subtitle: s.narration.trim() } : {}),
         });
@@ -730,8 +751,10 @@ async function compose(id, opts = {}) {
         output: path.join(p.dir, file),
         size: `${W}x${H}`,
         background: background === 'black' ? 'black' : 'blur',
-        motion: motion ? 'auto' : 'none',
-        transition: transition === 'fade' ? 'fade' : 'none',
+        // 监控画面是固定机位、硬切：不推拉、不淡入淡出
+        motion: motion && !cctv ? 'auto' : 'none',
+        transition: transition === 'fade' && !cctv ? 'fade' : 'none',
+        ...(cctv ? { cctv } : {}),
         ...(String(title || '').trim() ? { title: { text: String(title).trim().slice(0, 30), y: Math.round(H * (portrait ? 0.065 : 0.05)), size: Math.round(Math.min(W, H) * (portrait ? 0.07 : 0.06)) } } : {}),
         subtitle_style: { style: 'outline', size: Math.round(Math.min(W, H) * (portrait ? 0.062 : 0.052)), y: Math.round(H * (portrait ? 0.86 : 0.92)) },
         ...(musicFile ? { music: { src: musicFile, volume: Math.max(0, Math.min(1, Number(musicVolume) || 0.3)) } } : {}),
