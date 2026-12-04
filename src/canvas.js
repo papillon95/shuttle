@@ -465,7 +465,7 @@ function errText(r) {
   const raw = String(r.data?.detail || '');
   if (/Sensitive|sensitive|审核|违规|risk/i.test(raw)) return T('canvasRejected');
   const key = 'err_' + r.error;
-  const t = T(key, { limit: r.data?.limit ?? '' });
+  const t = T(key, { limit: r.data?.limit ?? '', category: r.data?.category ?? '' });
   return (t !== key ? t : T('err_server_error')) + (raw ? `（${raw.slice(0, 160)}）` : '');
 }
 async function runImage(p, s, v, refs) {

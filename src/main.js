@@ -3666,7 +3666,7 @@ async function generateImage(args, root, callId) {
       return T('errorPrefix') + T(kind) + (kind === 'imageRejectRef' || n >= 2 ? T('imageRejectStop') : T('imageRejectRetry'));
     }
     const detail = raw ? `（${raw.slice(0, 200)}）` : '';
-    return T('errorPrefix') + T('err_' + r.error) + detail;
+    return T('errorPrefix') + T('err_' + r.error, { limit: r.data?.limit ?? '', category: r.data?.category ?? '' }) + detail;
   }
   imageRejects.delete(runCtx.getStore()?.conv || conv || noConvKey);
   const img = r.data.images[0];
@@ -3736,7 +3736,7 @@ async function submitVideo(body) {
   if (r.error === 'unauthorized') send({ type: 'auth-expired' });
   const extra = r.error === 'upstream_error' && r.data?.detail ? `（${String(r.data.detail).slice(0, 200)}）` : '';
   const key = 'err_' + r.error;
-  return { error: (T(key) !== key ? T(key, { limit: r.data?.limit ?? '' }) : T('err_server_error')) + extra, code: r.error };
+  return { error: (T(key) !== key ? T(key, { limit: r.data?.limit ?? '', category: r.data?.category ?? '' }) : T('err_server_error')) + extra, code: r.error };
 }
 /** 每 8 秒查一次进度，好了就下载到 abs。返回 { billed, remaining, mb } 或 { error } */
 async function pollVideo(id, abs, onProgress) {
