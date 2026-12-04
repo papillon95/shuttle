@@ -358,7 +358,34 @@ function newConv(workspace) {
 }
 /** 这个对话能读写的其他文件夹（存在的） */
 const extraFoldersOf = (c) => (c?.workspace ? (c.extraFolders || []).filter((f) => f && f !== c.workspace && fs.existsSync(f)) : []);
-tools.setExtraRoots(() => extraFoldersOf(runCtx.getStore()?.conv));
+// 每个对话一个隐藏的临时文件夹：AI 的一次性脚本、中间文件放这里，不混进给用户的文件夹；7 天没动的启动时清掉
+const scratchDir = (c, create = false) => {
+  if (!c?.id) return '';
+  const d = path.join(app.getPath('userData'), 'scratch', String(c.id).replace(/[^a-z0-9]/gi, ''));
+  if (create) fs.mkdirSync(d, { recursive: true });
+  return d;
+};
+function purgeScratch() {
+  try {
+    const root = path.join(app.getPath('userData'), 'scratch');
+    for (const n of fs.readdirSync(root)) {
+      const d = path.join(root, n);
+      if (Date.now() - fs.statSync(d).mtimeMs > 7 * 86400000) fs.rmSync(d, { recursive: true, force: true });
+    }
+  } catch {}
+}
+setTimeout(purgeScratch, 60000);
+tools.setExtraRoots(() => {
+  const c = runCtx.getStore()?.conv;
+  return [...extraFoldersOf(c), ...(c?.id ? [scratchDir(c, true)] : [])];
+});
+function scratchSection(c) {
+  const d = scratchDir(c);
+  if (!d) return '';
+  return lang === 'en'
+    ? `\n\nScratch folder for this conversation (hidden from the user, cleaned up automatically): ${d}\nPut one-off scripts, intermediate and temporary files there (always by full path), not in the folder where the user's results go. The user's folder should only end up with what they asked for. To convert documents (Word/Markdown/HTML/text to PDF or .docx), use convert_document instead of writing scripts or installing software.`
+    : `\n\n本对话的临时文件夹（用户看不到，会自动清理）：${d}\n一次性的脚本、中间文件、临时文件都写到这里（用完整路径），不要放进给用户的文件夹；用户的文件夹里最后只留他要的成品。文档转格式（Word / Markdown / 网页 / 文本转 PDF 或 .docx）直接用 convert_document，不要自己写脚本、装软件去转。`;
+}
 function extraFoldersSection(c) {
   const list = extraFoldersOf(c);
   if (!list.length) return '';
@@ -1368,7 +1395,7 @@ async function callModel(settings, signal, c) {
     : { baseUrl: (settings.serverUrl || DEFAULT_SERVER).replace(/\/$/, '') + '/aidesk/llm', model: effectivePlatformModel(settings), key: token() };
   if (!settings.useOwnKey && !key) throw new PlatformError('unauthorized');
   // 系统提示每次重新生成，这样设置里改的「自定义指令」对已有对话也立即生效
-  const build = () => compactMessages([{ role: 'system', content: systemPrompt(c.workspace, settings.customInstructions) + extraFoldersSection(c) + (c.workspace ? '' : chatWorkSection(c)) + resourcefulSection(!!c.workspace || chatToolsOn()) + (c.planMode ? planModeSection() : '') }, ...c.messages.slice(1)], c);
+  const build = () => compactMessages([{ role: 'system', content: systemPrompt(c.workspace, settings.customInstructions) + extraFoldersSection(c) + scratchSection(c) + (c.workspace ? '' : chatWorkSection(c)) + resourcefulSection(!!c.workspace || chatToolsOn()) + (c.planMode ? planModeSection() : '') }, ...c.messages.slice(1)], c);
   let messages = build();
   const toolDefs = toolDefinitions(settings, c); // 每次调用只算一次
   const toolsChars = JSON.stringify(toolDefs).length;
@@ -2466,7 +2493,7 @@ function toolDefinitionsAll(settings) {
   // 生图始终走平台（扣会员额度），和对话用的是平台模型还是自己的 Key 无关
   const base = [...tools.definitions, ...(currentUser && imageModels().length ? [IMAGE_TOOL, IMAGE_BATCH_TOOL] : []), ...(currentUser && videoModels().length ? [VIDEO_TOOL] : []), ...(currentUser && ttsModels().length ? [TTS_TOOL] : []), ...(currentUser ? [GEO_TOOL, GEO_CONTENT_TOOL] : []), SCREEN_RECORD_TOOL, VIDEO_EDIT_TOOL];
   const expertTool = settings.expertAuto !== false && expertsAvail.length ? [expertToolDef()] : [];
-  return [...base, PLAN_TOOL, ...(settings.memory !== false ? [MEMORY_TOOL] : []), EXPLORE_TOOL, ...expertTool, ...BROWSER_TOOLS, ...(terminal.available().ok ? terminalToolDefs() : []), ...(currentUser ? [canvasToolDef()] : []), SCHEDULE_TOOL, SECRET_TOOL, ...MCP_ADMIN_TOOLS, ...(hasEnabledSkills() ? [SKILL_TOOL] : []), ...(mcp.lazyServers().length ? MCP_LAZY_TOOLS : []), ...mcp.toolDefinitions()];
+  return [...base, PLAN_TOOL, ...(settings.memory !== false ? [MEMORY_TOOL] : []), EXPLORE_TOOL, ...expertTool, ...BROWSER_TOOLS, ...(terminal.available().ok ? terminalToolDefs() : []), ...(currentUser ? [canvasToolDef()] : []), SCHEDULE_TOOL, SECRET_TOOL, CONVERT_TOOL, ...MCP_ADMIN_TOOLS, ...(hasEnabledSkills() ? [SKILL_TOOL] : []), ...(mcp.lazyServers().length ? MCP_LAZY_TOOLS : []), ...mcp.toolDefinitions()];
 }
 
 // ---------- MCP 密钥 ----------
@@ -2592,6 +2619,23 @@ function secretsSection() {
     ? `\n\nSecrets the user saved securely (you only know the names): ${names.join(', ')}. Commands get them as environment variables of the same name (write $NAME, never ask for the value). To put one into a config file, write it with a command, e.g. printf 'KEY=%s\\n' "$NAME" > .env.`
     : `\n\n用户已安全保存的密钥（你只知道名字）：${names.join('、')}。执行命令时它们是同名环境变量（命令里写 $名字，不要向用户要原值）。要写进配置文件时用命令写，例如 printf 'KEY=%s\\n' "$名字" > .env。`;
 }
+const CONVERT_TOOL = {
+  type: 'function',
+  function: {
+    name: 'convert_document',
+    description:
+      '把文档转成 PDF 或 Word（.docx）：Word（.doc / .docx / .rtf / .wps）、Markdown、网页（.html）、文本 → PDF；老版 Word、RTF、网页、文本、Markdown → .docx。用户要「转成 PDF / 转成 Word」时直接用它，不要自己写脚本、装软件。默认存到给用户的文件夹（对话工作文件夹或项目文件夹），和原文件同名。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '要转换的文件（完整路径，或工作文件夹里的相对路径；用户附加的文件也可以）' },
+        to: { type: 'string', enum: ['pdf', 'docx'], description: '转成什么' },
+        output: { type: 'string', description: '输出文件路径（可选，默认和原文件同名、换扩展名，存在给用户的文件夹里）' },
+      },
+      required: ['path', 'to'],
+    },
+  },
+};
 const SECRET_TOOL = {
   type: 'function',
   function: {
@@ -3051,7 +3095,7 @@ function canvasToolDef() {
             type: 'object',
             description: en
               ? 'compose: surveillance-camera style (e.g. "historical scene caught on CCTV"): desaturated / night-vision grain, running timestamp, blinking REC, camera name, hard cuts. Fields: date (top-left text, e.g. "Year 208, Nov 20"), cam (e.g. "Living room CAM-01"), time (start time HH:MM:SS), nosignal (true = "NO SIGNAL" screen at the end). A shot title starting with a time ("23:47 night raid") jumps the clock there; 22:00–06:00 automatically switches to night vision. Write video prompts as a fixed high-angle security camera shot.'
-              : 'compose：监控摄像头风格（做「监控拍到的历史名场面」这类视频）：去色 / 夜视颗粒、逐秒走的时间戳、闪烁的 REC、摄像头名、镜头之间硬切。字段：date 左上日期文字（如「永兴元年 腊月初八」）、cam 摄像头名（如「客厅 CAM-01」）、time 起始时间 HH:MM:SS、nosignal（true = 结尾加「信号中断」画面）。分镜标题以时间开头（如「23:47 深夜开柜」）会把监控时间跳到那个时刻；22 点到早上 6 点自动变成红外夜视黑白。这类视频的画面提示词要写成「监控摄像头固定高机位俯拍、低清晰度」，每个镜头写清楚连续的动作。',
+              : 'compose：监控摄像头风格（做「监控拍到的历史名场面」这类视频）：去色 / 夜视颗粒、逐秒走的时间戳、闪烁的 REC、摄像头名、镜头之间硬切。字段：date 左上日期文字（如「永兴元年 腊月初八」）、cam 摄像头名（如「客厅 CAM-01」）、time 起始时间 HH:MM:SS、nosignal（true = 结尾加「信号中断」画面）。分镜标题以时间开头（如「23:47 深夜开柜」）会把监控时间跳到那个时刻，标题里用方括号写摄像头名（如「[餐桌 CAM-02]」）会换成那个机位；关键动作（比如拿起某样东西）要单独切一个近处的机位拍，画面里只放做这个动作的人或手，不然 AI 视频容易把动作安排给别人；22 点到早上 6 点自动变成红外夜视黑白。这类视频的画面提示词要写成「监控摄像头固定高机位俯拍、低清晰度」，每个镜头写清楚连续的动作。',
             properties: { date: { type: 'string' }, cam: { type: 'string' }, time: { type: 'string' }, nosignal: { type: 'boolean' } },
           },
           seconds: { type: 'number', description: en ? 'wait: at most how many seconds (default 300)' : 'wait：最多等几秒（默认 300）' },
@@ -4726,6 +4770,41 @@ async function confirmCommand(name, command, titleKey, display = command, cwd = 
   return '';
 }
 
+/** convert_document：输入可以是工作文件夹里的、关联文件夹里的或用户附加的文件；输出默认放在给用户的文件夹 */
+async function convertDocumentTool(args, root) {
+  const c = runCtx.getStore()?.conv;
+  const base = root || chatWorkDir(c);
+  const to = args.to === 'docx' ? 'docx' : 'pdf';
+  let input = attachedPath(args.path);
+  if (!input) {
+    try {
+      input = tools.safePath(base, String(args.path || ''));
+    } catch (e) {
+      return T('errorPrefix') + e.message;
+    }
+  }
+  if (!fs.existsSync(input)) return T('errorPrefix') + T('convertMissing', { path: args.path });
+  let output;
+  try {
+    output = args.output ? tools.safePath(base, String(args.output)) : path.join(base, path.basename(input).replace(/\.[^.]+$/, '') + '.' + to);
+  } catch (e) {
+    return T('errorPrefix') + e.message;
+  }
+  if (path.resolve(output) === path.resolve(input)) return T('errorPrefix') + T('convertSame');
+  if (fs.existsSync(output) && needsConfirm('write_file')) {
+    const ok = await askConfirm({ tool: 'write_file', title: T('convertOverwrite', { name: path.basename(output) }), command: output });
+    if (!ok) return T('rejectedWrite');
+  }
+  send({ type: 'status', text: T('converting', { to: to.toUpperCase() }) });
+  try {
+    const r = await require('./docconvert').convert(input, to, output, { BrowserWindow, readDocument: docs.readDocument, tmpDir: scratchDir(c, true) || require('os').tmpdir() });
+    const size = fs.statSync(r.output).size;
+    return T('converted', { path: r.output, size: fmtBytes(size) }) + (r.lossy ? '\n' + T('convertLossy') : '');
+  } catch (e) {
+    return T('errorPrefix') + T('convertFailed', { msg: e.message });
+  }
+}
+
 async function executeTool(name, args, root, signal, callId) {
   if (name === 'read_terminal') return readTerminalTool(args, signal);
   if (name === 'canvas') return canvasTool(args, signal, callId);
@@ -4735,6 +4814,7 @@ async function executeTool(name, args, root, signal, callId) {
   if (name === 'update_plan') return planTool(args);
   if (name === 'memory') return memoryTool(args);
   if (name === 'request_secret') return requestSecretTool(args);
+  if (name === 'convert_document') return convertDocumentTool(args, root);
   if (name === 'explore' && root) return exploreTool(args, root, signal);
   if (!root) {
     // 纯聊天对话（没关联文件夹）
@@ -5669,8 +5749,11 @@ function turnOutputs(c, since, extra = [], recent = null) {
       } else consider(abs);
     }
   };
-  // 工作文件夹 + 这个对话关联的其他文件夹
-  for (const root of [c.workspace, ...extraFoldersOf(c)]) if (root && fs.existsSync(root)) walk(root, 0);
+  // 工作文件夹（没关联文件夹的聊天：Shuttle 给这个对话建的「对话文件」文件夹）+ 这个对话关联的其他文件夹
+  for (const root of [c.workspace || c.workDir, ...extraFoldersOf(c)]) if (root && fs.existsSync(root)) walk(root, 0);
+  // 临时文件夹里的是 AI 的中间文件，不算成品
+  const scratch = scratchDir(c);
+  if (scratch) for (const p of [...found.keys()]) if (p.startsWith(scratch + path.sep)) found.delete(p);
   // 用户这一轮附加的文件不算（那是输入）
   const inputs = new Set(c.attachedFiles || []);
   if (recent) for (const p of inputs) recent.delete(p);

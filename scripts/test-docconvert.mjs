@@ -1,0 +1,35 @@
+// 文档转换：Markdown / 文本 → 网页（转 PDF 的前一步）；macOS 上 .doc / Markdown → .docx。PDF 那一步要 Electron，在客户端里实测
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const dc = require('../src/docconvert.js');
+const docs = require('../src/docs.js');
+let fails = 0;
+const ok = (c, m) => (c ? console.log('✓', m) : (fails++, console.log('✗', m)));
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-'));
+fs.writeFileSync(path.join(dir, '周报.md'), '# 周报\n\n- 完成 **画布**\n\n| 项目 | 状态 |\n|---|---|\n| A | 完成 |\n');
+fs.writeFileSync(path.join(dir, 'a.txt'), '第一行 <b>不是标签</b>\n第二行');
+const h1 = await dc.toHtml(path.join(dir, '周报.md'), dir, {});
+const t1 = fs.readFileSync(h1.html, 'utf8');
+ok(/h1/.test(t1) && /<table>/.test(t1) && /<b>画布<\/b>/.test(t1) && /<meta charset="utf-8">/.test(t1), 'Markdown 转成带标题、表格、粗体的网页');
+const h2 = await dc.toHtml(path.join(dir, 'a.txt'), dir, {});
+ok(/&lt;b&gt;不是标签/.test(fs.readFileSync(h2.html, 'utf8')), '文本里的尖括号被转义，不会当成网页标签');
+let err = '';
+await dc.toHtml(path.join(dir, 'x.xyz'), dir, {}).catch((e) => (err = e.message));
+ok(/unsupported/.test(err), `不支持的格式给出说明：${err}`);
+if (process.platform === 'darwin' && fs.existsSync('/usr/bin/textutil')) {
+  fs.writeFileSync(path.join(dir, 'a.html'), '<html><meta charset="utf-8"><body><h1>劳务合同书</h1><p>甲方：测试公司</p></body></html>');
+  execFileSync('/usr/bin/textutil', ['-convert', 'doc', path.join(dir, 'a.html'), '-output', path.join(dir, '合同.doc')]);
+  const r = await dc.convert(path.join(dir, '合同.doc'), 'docx', path.join(dir, 'out', '合同.docx'), { tmpDir: dir });
+  ok(r.how === 'textutil' && /劳务合同书/.test(await docs.readDocument(r.output)), '.doc 转 .docx，内容完整');
+  const r2 = await dc.convert(path.join(dir, '周报.md'), 'docx', path.join(dir, 'out', '周报.docx'), { tmpDir: dir });
+  ok(/周报/.test(await docs.readDocument(r2.output)) && /画布/.test(await docs.readDocument(r2.output)), 'Markdown 转 .docx');
+  const h3 = await dc.toHtml(path.join(dir, '合同.doc'), dir, { readDocument: docs.readDocument });
+  ok(!h3.lossy && /劳务合同书/.test(fs.readFileSync(h3.html, 'utf8')), '.doc 转网页保留排版（textutil）');
+} else console.log('跳过 .docx 转换（不是 macOS）');
+fs.rmSync(dir, { recursive: true, force: true });
+console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
+process.exit(fails ? 1 : 0);

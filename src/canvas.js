@@ -463,7 +463,8 @@ function refsFor(p, refs, maxSide) {
 function finish(p, s, v, fields) {
   Object.assign(v, fields);
   delete v.phase;
-  if (v.status === 'done' && !s.adopted[v.kind]) s.adopted[v.kind] = v.id; // 还没有采用的作品：第一个成功的自动采用
+  // 新生成成功的版本自动采用（重新生成就是想用新的；不然合成时还在用旧版本，很容易没注意到）。想用旧版可以在版本里切回去
+  if (v.status === 'done') s.adopted[v.kind] = v.id;
   save(p);
 }
 function errText(r) {
@@ -716,6 +717,8 @@ async function compose(id, opts = {}) {
   const cc = opts.cctv && typeof opts.cctv === 'object' ? opts.cctv : null;
   const cctv = cc ? { date: String(cc.date || '').trim().slice(0, 30), cam: String(cc.cam || '').trim().slice(0, 30) || 'CAM-01', time: /^\d{1,2}:\d{2}(:\d{2})?$/.test(String(cc.time || '').trim()) ? String(cc.time).trim() : '20:00:00', nosignal: !!cc.nosignal } : null;
   const timeOf = (t) => (/^\s*(\d{1,2}:\d{2}(?::\d{2})?)(?=\s|$)/.exec(String(t || '')) || [])[1];
+  // 标题里用方括号写摄像头名（如「18:42:11 [餐桌 CAM-02] 拿小梨」）：这个镜头换成那个机位
+  const camOf = (t) => ((/\[([^\]]{1,24})\]/.exec(String(t || '')) || [])[1] || '').trim();
   const rec = { id: cid, status: 'running', progress: 0, file, aspect, shots: plan.items.map((x) => x.id), createdAt: Date.now(), transition, subtitles, ...(cctv ? { style: 'cctv' } : {}), ...(musicFile ? { music: path.basename(musicFile) } : {}) };
   p.data.composes.unshift(rec);
   save(p);
@@ -738,10 +741,11 @@ async function compose(id, opts = {}) {
           src: it.path,
           fit: fill || cctv ? 'cover' : 'contain',
           ...(cctv && timeOf(it.title) ? { cctv_time: timeOf(it.title) } : {}),
+          ...(cctv && camOf(it.title) ? { cam: camOf(it.title) } : {}),
           ...(it.kind === 'image' && !v ? { duration: sec } : {}),
           ...(v ? { voice: path.join(p.dir, v.file) } : {}),
           ...(v && subtitles === 'voice' && v.srt ? { srt: path.join(p.dir, v.srt) } : {}),
-          ...(subtitles === 'title' ? { subtitle: cctv ? String(it.title).replace(/^\s*\d{1,2}:\d{2}(:\d{2})?\s*/, '') : it.title } : {}),
+          ...(subtitles === 'title' ? { subtitle: cctv ? String(it.title).replace(/^\s*\d{1,2}:\d{2}(:\d{2})?\s*/, '').replace(/\[[^\]]*\]\s*/, '') : it.title } : {}),
           // 没配音、也没字幕选项时，有台词就把台词当字幕
           ...(subtitles === 'voice' && !v && s.narration?.trim() ? { subtitle: s.narration.trim() } : {}),
         });
