@@ -407,7 +407,7 @@ async function renderMemory() {
     renderMemory();
   }));
   box.querySelector('.memory-clear').onclick = async () => {
-    if (!confirm(T('memoryClearAsk'))) return;
+    if (!(await uiConfirm(T('memoryClearAsk')))) return;
     await window.api.memoryClear();
     renderMemory();
   };
@@ -648,7 +648,7 @@ function renderUndoBar(cp) {
     const convId = currentConvId;
     let r = await window.api.undoCheckpoint(convId, false);
     if (!r.ok && r.error === 'changed') {
-      if (!confirm(T('undoChangedConfirm', { files: r.changed.join('\n') }))) return;
+      if (!(await uiConfirm(T('undoChangedConfirm', { files: r.changed.join('\n') })))) return;
       r = await window.api.undoCheckpoint(convId, true);
     }
     if (!r.ok) return showToast(T(r.error === 'running' ? 'undoRunning' : 'undoNone'), 'info');
@@ -904,7 +904,7 @@ function expertRow(e) {
   });
   row.querySelector('.x-path-btn')?.addEventListener('click', () => pathEditor(row, e));
   row.querySelector('.x-del')?.addEventListener('click', async () => {
-    if (confirm(T('expertRemoveConfirm', { name: e.name }))) applyExpertsView(await window.api.expertsRemoveCustom(e.id));
+    if ((await uiConfirm(T('expertRemoveConfirm', { name: e.name })))) applyExpertsView(await window.api.expertsRemoveCustom(e.id));
   });
   row.querySelector('.x-editc')?.addEventListener('click', () => {
     const c = expertsAllR.find((x) => x.id === e.id);
@@ -1060,7 +1060,7 @@ $('expertsRefresh').onclick = async (e) => {
 $('expertDefault').onchange = async (e) => (settings = await window.api.saveSettings({ expertDefault: e.target.value }));
 $('expertAuto').onchange = async (e) => (settings = await window.api.saveSettings({ expertAuto: e.target.checked }));
 $('expertAllowEdits').onchange = async (e) => {
-  if (e.target.checked && !confirm(T('expertEditsHint'))) return (e.target.checked = false);
+  if (e.target.checked && !(await uiConfirm(T('expertEditsHint')))) return (e.target.checked = false);
   settings = await window.api.saveSettings({ expertAllowEdits: e.target.checked });
 };
 
@@ -1305,7 +1305,7 @@ function convItem(c, { flat, needConfirm }) {
   };
   el.querySelector('.del').onclick = async (e) => {
     e.stopPropagation();
-    if (!confirm(T('deleteChatConfirm', { title: c.title }))) return;
+    if (!(await uiConfirm(T('deleteChatConfirm', { title: c.title })))) return;
     await window.api.deleteConv(c.id);
     if (c.id === currentConvId) clearLog();
     refreshConvs();
@@ -1453,7 +1453,7 @@ async function batchApply(fn) {
 }
 $('batchDel').onclick = async () => {
   const n = selectedConvs.size;
-  if (!n || !confirm(T('batchDeleteConfirm', { n }))) return;
+  if (!n || !(await uiConfirm(T('batchDeleteConfirm', { n })))) return;
   const r = await batchApply((id) => window.api.deleteConv(id));
   showToast(T('batchDeleted', { n: r.done }) + (r.skipped ? T('batchSkipped', { n: r.skipped }) : ''), 'info');
   setSelectMode(false);
@@ -1656,9 +1656,9 @@ async function pickModel(v) {
   return true;
 }
 // 切到「全部自动执行」先确认风险；取消就退回原来的选项
-function confirmApprovalAll(sel, prev) {
+async function confirmApprovalAll(sel, prev) {
   if (sel.value !== 'all' || prev === 'all') return true;
-  if (confirm(T('approvalAllConfirm'))) return true;
+  if ((await uiConfirm(T('approvalAllConfirm')))) return true;
   sel.value = prev;
   return false;
 }
@@ -1666,7 +1666,7 @@ function markApproval() {
   document.querySelector('.composer .perm')?.classList.toggle('perm-all', $('approvalSel').value === 'all');
 }
 $('approvalSel').onchange = async (e) => {
-  if (!confirmApprovalAll(e.target, settings.approval)) return;
+  if (!(await confirmApprovalAll(e.target, settings.approval))) return;
   settings = await window.api.saveSettings({ approval: e.target.value });
   markApproval();
 };
@@ -1701,7 +1701,7 @@ $('input').addEventListener('input', () => $('suggestHint').classList.toggle('hi
 
 // ---------- 图片上标注「AI生成」：关闭前说明责任，确认后立即保存 ----------
 $('imageWatermark').onchange = async (e) => {
-  if (!e.target.checked && !confirm(T('imageWatermarkOffConfirm'))) {
+  if (!e.target.checked && !(await uiConfirm(T('imageWatermarkOffConfirm')))) {
     e.target.checked = true;
     return;
   }
@@ -2711,6 +2711,9 @@ window.api.onEvent((evt) => {
     case 'confirm':
       showConfirm(evt);
       break;
+    case 'ui-dialog':
+      uiDialog({ title: evt.title, message: evt.message, kind: evt.kind, okText: evt.okText, cancelText: evt.cancelText, checkbox: evt.checkbox, focusCancel: evt.focusCancel }).then((x) => window.api.uiDialogReply(evt.id, x.ok, x.checked));
+      break;
     case 'screenshot':
       addImageDataUrl(evt.dataUrl);
       $('input').focus();
@@ -2877,6 +2880,105 @@ window.api.onEvent((evt) => {
 
 // ---------- 确认弹窗 ----------
 let confirmingId = null;
+// ---------- 通用提示 / 确认框：代替系统自带的 confirm()、alert()（Windows 上的系统弹框很难看） ----------
+// uiConfirm(文字, 选项) → Promise<true/false>；uiAlert(文字) → Promise；uiDialog 返回 { ok, checked }。
+// 文字里第一段是一句短话时，作为标题加粗显示，其余作为正文。会删东西、清空、无法恢复的操作自动用红色按钮。
+const dlgQueue = [];
+let dlgCur = null;
+const DLG_DANGER = /删除|清空|注销|移除|撤销授权|取消.{0,4}授权|无法恢复|无法撤销|会丢|丢掉|丢失|delete|remove|clear all|cannot be undone|revoke|discard|will be lost/i;
+const DLG_ICONS = {
+  question: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9.3 9.2a2.8 2.8 0 0 1 5.4 1c0 1.9-2.7 2.5-2.7 4.1"/><path d="M12 17.6h.01"/></svg>',
+  danger: '<svg viewBox="0 0 24 24"><path d="M10.3 3.9 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4.2"/><path d="M12 17.2h.01"/></svg>',
+  info: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 11v5.5"/><path d="M12 7.6h.01"/></svg>',
+};
+DLG_ICONS.warning = DLG_ICONS.danger;
+function dlgSplit(msg) {
+  const s = String(msg ?? '').trim();
+  const parts = s.split(/\n\s*\n/);
+  if (parts.length > 1 && parts[0].length <= 60 && !parts[0].includes('\n')) return { title: parts[0], body: parts.slice(1).join('\n\n') };
+  if (s.length <= 60 && !s.includes('\n')) return { title: s, body: '' };
+  return { title: '', body: s };
+}
+function dlgOkText(kind, text) {
+  if (kind !== 'danger') return T('dlgOk');
+  if (/删除|delete/i.test(text)) return T('delete');
+  if (/清空|clear/i.test(text)) return T('dlgClear');
+  if (/移除|remove/i.test(text)) return T('dlgRemove');
+  return T('dlgOk');
+}
+function uiDialog(opts = {}) {
+  return new Promise((resolve) => {
+    dlgQueue.push({ opts, resolve });
+    if (!dlgCur) dlgNext();
+  });
+}
+function dlgNext() {
+  dlgCur = dlgQueue.shift() || null;
+  if (!dlgCur) return;
+  const o = dlgCur.opts;
+  const { title, body } = o.title !== undefined ? { title: o.title, body: o.message || '' } : dlgSplit(o.message);
+  const all = `${title}\n${body}`;
+  const kind = o.kind || (o.alert ? 'info' : DLG_DANGER.test(all) ? 'danger' : 'question');
+  $('dlgCard').className = 'card dlg-card ' + kind;
+  $('dlgIcon').innerHTML = DLG_ICONS[kind] || DLG_ICONS.question;
+  $('dlgTitle').textContent = title;
+  $('dlgTitle').classList.toggle('hidden', !title);
+  $('dlgBody').textContent = body;
+  $('dlgBody').classList.toggle('hidden', !body);
+  $('dlgCheckRow').classList.toggle('hidden', !o.checkbox);
+  $('dlgCheck').checked = false;
+  $('dlgCheckLabel').textContent = o.checkbox || '';
+  const ok = $('dlgOk');
+  const cancel = $('dlgCancel');
+  ok.textContent = o.okText || (o.alert ? T('dlgGotIt') : dlgOkText(kind, all));
+  ok.classList.toggle('danger-fill', kind === 'danger');
+  cancel.textContent = o.cancelText || T('cancel');
+  cancel.classList.toggle('hidden', !!o.alert);
+  $('dlgModal').classList.remove('hidden');
+  // 危险操作默认聚焦「取消」，免得顺手按回车就删了
+  setTimeout(() => ((kind === 'danger' || o.focusCancel) && !o.alert ? cancel : ok).focus(), 0);
+}
+function dlgClose(okClicked) {
+  if (!dlgCur) return;
+  const { resolve, opts } = dlgCur;
+  $('dlgModal').classList.add('hidden');
+  resolve({ ok: !!okClicked || !!opts.alert, checked: !!$('dlgCheck').checked && !!okClicked });
+  dlgNext();
+}
+$('dlgOk').onclick = () => dlgClose(true);
+$('dlgCancel').onclick = () => dlgClose(false);
+$('dlgModal').addEventListener('mousedown', (e) => {
+  if (e.target === $('dlgModal')) dlgClose(false);
+});
+// 弹框打开时：Esc 取消、回车按当前聚焦的按钮；不让按键传到下面的界面（比如 Esc 关掉设置）
+document.addEventListener(
+  'keydown',
+  (e) => {
+    if (!dlgCur) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      dlgClose(false);
+    } else if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      e.stopPropagation();
+      const f = document.activeElement;
+      if (f === $('dlgCancel')) dlgClose(false);
+      else if (f === $('dlgCheck')) $('dlgCheck').checked = !$('dlgCheck').checked;
+      else dlgClose(true);
+    } else if (e.key === 'Tab') {
+      // 焦点只在弹框里转
+      const items = [$('dlgCheck'), $('dlgCancel'), $('dlgOk')].filter((x) => x.offsetParent);
+      const i = items.indexOf(document.activeElement);
+      e.preventDefault();
+      items[(i + (e.shiftKey ? items.length - 1 : 1)) % items.length]?.focus();
+    }
+  },
+  true
+);
+const uiConfirm = (message, o = {}) => uiDialog({ message, ...o }).then((r) => r.ok);
+const uiAlert = (message, o = {}) => uiDialog({ message, alert: true, ...o });
+
 function showConfirm(evt) {
   confirmingId = evt.id;
   $('confirmTitle').textContent = evt.title;
@@ -3273,7 +3375,7 @@ async function termEnsureAvail() {
   if (termAvail.ok) return true;
   // 终端组件不在安装包里：第一次用时一键安装（很小，几秒钟）
   if (termAvail.installable) {
-    if (termInstalling || !confirm(T('termNeedInstall'))) return false;
+    if (termInstalling || !(await uiConfirm(T('termNeedInstall')))) return false;
     termInstalling = true;
     showToast(T('termInstalling'), 'info');
     try {
@@ -3459,7 +3561,7 @@ async function refreshRemote() {
     row.className = 'data-row';
     row.innerHTML = `<div><b>${esc(t.name || T('remotePhone'))}</b><div class="hint">${esc(T('remoteTrustedAt', { time: new Date(t.at).toLocaleString(), ip: t.ip || '-' }))}</div></div><button class="ghost danger small" type="button">${esc(T('remoteRevoke'))}</button>`;
     row.querySelector('button').onclick = async () => {
-      if (!confirm(T('remoteRevokeConfirm', { name: t.name || T('remotePhone') }))) return;
+      if (!(await uiConfirm(T('remoteRevokeConfirm', { name: t.name || T('remotePhone') })))) return;
       await window.api.remoteUntrust(t.sid);
       settings = await window.api.getSettings();
       refreshRemote();
@@ -3469,7 +3571,7 @@ async function refreshRemote() {
 }
 $('remoteEnabled').onchange = async (e) => {
   const on = e.target.checked;
-  if (on && !confirm(T('remoteEnableConfirm'))) {
+  if (on && !(await uiConfirm(T('remoteEnableConfirm')))) {
     e.target.checked = false;
     return;
   }
@@ -3508,7 +3610,7 @@ function renderSyncStatus(st) {
 }
 $('convSync').onchange = async (e) => {
   const on = e.target.checked;
-  if (!confirm(T(on ? 'convSyncOnConfirm' : 'convSyncOffConfirm'))) {
+  if (!(await uiConfirm(T(on ? 'convSyncOnConfirm' : 'convSyncOffConfirm')))) {
     e.target.checked = !on;
     return;
   }
@@ -3900,13 +4002,13 @@ document.addEventListener('keydown', (e) => {
 $('backupsBtn').onclick = () => window.api.openBackups();
 $('dataDirBtn').onclick = () => window.api.openDataDir();
 $('clearBackupsBtn').onclick = async () => {
-  if (!confirm(T('clearBackupsConfirm'))) return;
+  if (!(await uiConfirm(T('clearBackupsConfirm')))) return;
   await window.api.dataClear('backups');
   refreshDataInfo();
 };
 $('clearHistoryBtn').onclick = async () => {
-  if (runningConvs.size) return alert(T('waitTask'));
-  if (!confirm(T(settings.convSync ? 'clearHistoryConfirmCloud' : 'clearHistoryConfirm'))) return;
+  if (runningConvs.size) return uiAlert(T('waitTask'));
+  if (!(await uiConfirm(T(settings.convSync ? 'clearHistoryConfirmCloud' : 'clearHistoryConfirm')))) return;
   await window.api.dataClear('history');
   clearLog();
   refreshConvs();
@@ -4063,7 +4165,7 @@ $('registerForm').onsubmit = async (e) => {
   enterApp(r.user);
 };
 $('logoutBtn').onclick = async () => {
-  if (running || !confirm(T('logoutConfirm'))) return;
+  if (running || !(await uiConfirm(T('logoutConfirm')))) return;
   await window.api.logout();
   currentUser = null;
   clearLog();
@@ -4220,7 +4322,7 @@ async function loadMcpTokens() {
       <div class="hint">${oauth ? '' : esc(t.tokenPrefix) + '… · '}${esc(T(oauth ? 'mcpTokenAuthorized' : 'mcpTokenCreated', { t: fmtTime(t.createTime) }))} · ${esc(used)}${!oauth && t.expiresAt ? ' · ' + esc(T('mcpTokenExpires', { t: fmtTime(t.expiresAt) })) : ''}</div></div>
       <button class="ghost small">${esc(T('mcpTokenRevoke'))}</button>`;
     el.querySelector('button').addEventListener('click', async () => {
-      if (!confirm(T('mcpTokenRevokeConfirm', { name: t.name || t.tokenPrefix }))) return;
+      if (!(await uiConfirm(T('mcpTokenRevokeConfirm', { name: t.name || t.tokenPrefix })))) return;
       await window.api.call('DELETE', '/aidesk/mcp-tokens/' + t.id);
       loadMcpTokens();
     });
@@ -4288,9 +4390,9 @@ async function loadTeamMembers() {
       <div class="hint">${esc(exp)}${m.tokenName ? ' · ' + esc(T('teamViaToken', { name: m.tokenName })) : ''}${m.grantedBy ? ' · ' + esc(T('teamGrantedBy', { u: m.grantedBy })) : ''}</div></div>
       ${canRemove ? `<button class="ghost small danger-text">${esc(T('teamRemove'))}</button>` : '<span></span>'}`;
     el.querySelector('button')?.addEventListener('click', async () => {
-      if (!confirm(T('teamRemoveConfirm', { u: m.username, role: T('teamRole_' + m.role) }))) return;
+      if (!(await uiConfirm(T('teamRemoveConfirm', { u: m.username, role: T('teamRole_' + m.role) })))) return;
       const x = await window.api.call('DELETE', '/aidesk/team/members/' + m.userId);
-      if (!x.ok) alert(teamErr(x));
+      if (!x.ok) uiAlert(teamErr(x));
       loadTeam();
     });
     box.appendChild(el);
@@ -4378,7 +4480,7 @@ $('pwSave').onclick = async () => {
   loadDevices();
 };
 $('deleteAccountBtn').onclick = async () => {
-  if (!$('delPassword').value || !confirm(T('deleteAccountConfirm'))) return;
+  if (!$('delPassword').value || !(await uiConfirm(T('deleteAccountConfirm')))) return;
   const r = await window.api.call('POST', '/aidesk/account/delete', { password: $('delPassword').value });
   $('delPassword').value = '';
   if (!r.ok) return formMsg('delMsg', false, errText(r));
@@ -4986,7 +5088,7 @@ $('checkUpdateBtn').onclick = async () => {
   }
 };
 async function restartToUpdate() {
-  if (!(await window.api.restartToUpdate())) alert(T('busyNoRestart'));
+  if (!(await window.api.restartToUpdate())) uiAlert(T('busyNoRestart'));
 }
 $('restartUpdateBtn').onclick = restartToUpdate;
 $('downloadFullBtn').onclick = () => fullUpdateUrl && window.api.openExternal(fullUpdateUrl);
@@ -5212,7 +5314,7 @@ async function renderSecrets() {
     .join('');
   box.querySelectorAll('.memory-del').forEach((b) => (b.onclick = async () => {
     const n = b.closest('.memory-item').dataset.name;
-    if (!confirm(T('savedSecretsDelAsk', { name: n }))) return;
+    if (!(await uiConfirm(T('savedSecretsDelAsk', { name: n })))) return;
     await window.api.secretDelete(n);
     renderSecrets();
   }));
@@ -5411,7 +5513,7 @@ function renderConnectors() {
     el.querySelector('.c-re')?.addEventListener('click', async () => ((mcpStatus = await window.api.mcpRestart(c.code)), renderConnectors()));
     el.querySelector('.c-help')?.addEventListener('click', () => window.api.openExternal(c.helpUrl));
     el.querySelector('.c-rm')?.addEventListener('click', async () => {
-      if (!confirm(T('connRemoveConfirm', { name: cName(c) }))) return;
+      if (!(await uiConfirm(T('connRemoveConfirm', { name: cName(c) })))) return;
       const r = await window.api.connectorRemove(c.code);
       mcpStatus = r.status;
       delete connConfig[c.code];
@@ -5497,7 +5599,7 @@ function renderSkills() {
       renderConnectors();
     };
     el.querySelector('.s-rm')?.addEventListener('click', async () => {
-      if (!confirm(T('skillRemoveConfirm', { name: s.title }))) return;
+      if (!(await uiConfirm(T('skillRemoveConfirm', { name: s.title })))) return;
       skillList = (await window.api.skillsRemove(s.name)).skills;
       renderConnectors();
     });
@@ -5665,7 +5767,7 @@ function renderPlugins() {
       renderConnectors();
     };
     el.querySelector('.s-rm').onclick = async () => {
-      if (!confirm(T('pluginRemoveConfirm', { name: plName(p) }))) return;
+      if (!(await uiConfirm(T('pluginRemoveConfirm', { name: plName(p) })))) return;
       const r = await window.api.pluginsRemove(p.name);
       if (r.ok === false) showToast(r.error);
       else pluginList = r.plugins;
@@ -6030,7 +6132,7 @@ init();
       };
       row.querySelector('.s-edit').onclick = () => openForm(it);
       row.querySelector('.s-del').onclick = async () => {
-        if (!confirm(T('schedDeleteConfirm', { title: it.title }))) return;
+        if (!(await uiConfirm(T('schedDeleteConfirm', { title: it.title })))) return;
         await window.api.schedulesDelete(it.id);
         loadSchedules();
       };

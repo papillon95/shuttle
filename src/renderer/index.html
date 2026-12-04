@@ -678,6 +678,22 @@
     </div>
   </div>
 
+  <!-- 通用提示 / 确认框（代替系统自带的 confirm、alert，Windows 上那种很难看） -->
+  <div class="modal hidden dlg-modal" id="dlgModal" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
+    <div class="card dlg-card" id="dlgCard">
+      <div class="dlg-icon" id="dlgIcon"></div>
+      <div class="dlg-main">
+        <h3 id="dlgTitle"></h3>
+        <div class="dlg-body" id="dlgBody"></div>
+        <label class="dlg-check hidden" id="dlgCheckRow"><input type="checkbox" id="dlgCheck" /><span id="dlgCheckLabel"></span></label>
+      </div>
+      <div class="dlg-acts">
+        <button id="dlgCancel" class="ghost"></button>
+        <button id="dlgOk" class="primary"></button>
+      </div>
+    </div>
+  </div>
+
   <!-- 确认弹窗 -->
   <div class="modal hidden" id="confirmModal">
     <div class="card wide">

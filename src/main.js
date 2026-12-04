@@ -1986,15 +1986,32 @@ const expertNeedsConfirm = (c, ex) => (expertCanEdit(ex) || ex.readOnly !== true
 function trustExpert(c, ex) {
   c.expertTrusted = [...new Set([...(c.expertTrusted || []), ex.id])];
 }
+// 界面里的提示 / 确认框（和其他弹窗一个样式；系统自带的 showMessageBox 在 Windows 上很难看）。
+// 界面还没加载好时退回系统弹框。返回 { ok, checked }
+const uiDialogs = new Map();
+function uiDialog({ title, message = '', kind = 'question', okText, cancelText, checkbox, focusCancel }) {
+  if (!win || win.isDestroyed() || win.webContents.isLoading()) {
+    return dialog
+      .showMessageBox(win && !win.isDestroyed() ? win : undefined, { type: kind === 'danger' ? 'warning' : kind === 'info' ? 'info' : 'question', buttons: [cancelText || T('cancel'), okText || T('continue')], defaultId: focusCancel ? 0 : 1, cancelId: 0, message: title, detail: message, ...(checkbox ? { checkboxLabel: checkbox } : {}) })
+      .then((r) => ({ ok: r.response === 1, checked: !!r.checkboxChecked }));
+  }
+  const id = 'd' + Math.random().toString(36).slice(2);
+  return new Promise((resolve) => {
+    uiDialogs.set(id, resolve);
+    win.webContents.send('agent:event', { type: 'ui-dialog', id, title, message, kind, okText, cancelText, checkbox, focusCancel });
+  });
+}
+ipcMain.handle('ui:dialog-reply', (_e, id, ok, checked) => {
+  const fn = uiDialogs.get(id);
+  uiDialogs.delete(id);
+  fn?.({ ok: !!ok, checked: !!checked });
+});
 /** 电脑上的确认框（带「这个对话里不再问」）：返回 false 取消 / true 继续 / 'trust' 继续且这个对话不再问 */
 async function expertGateDesktop(c, ex) {
   if (!expertNeedsConfirm(c, ex)) return true;
-  const r = await dialog.showMessageBox(win, {
-    type: 'warning', buttons: [T('cancel'), T('continue')], defaultId: 1, cancelId: 0,
-    message: expertConfirmTitle(ex), detail: (c ? c.workspace : loadSettings().workspace) || '', checkboxLabel: T('expertTrustConv'),
-  });
-  if (r.response !== 1) return false;
-  return r.checkboxChecked ? 'trust' : true;
+  const r = await uiDialog({ kind: 'warning', title: expertConfirmTitle(ex), message: (c ? c.workspace : loadSettings().workspace) || '', okText: T('continue'), checkbox: T('expertTrustConv') });
+  if (!r.ok) return false;
+  return r.checked ? 'trust' : true;
 }
 /** 模型调用的 ask_expert 工具 */
 async function expertTool(args, signal) {
@@ -6497,15 +6514,8 @@ remote.init({
       win.show();
       win.focus();
     }
-    const r = await dialog.showMessageBox(win, {
-      type: 'question',
-      buttons: [T('remotePairDeny'), T('remotePairAllow')],
-      defaultId: 0,
-      cancelId: 0,
-      message: T('remotePairTitle'),
-      detail: T('remotePairDetail', { name: name || '-', ip: ip || '-', code }),
-    });
-    return r.response === 1;
+    const r = await uiDialog({ kind: 'warning', title: T('remotePairTitle'), message: T('remotePairDetail', { name: name || '-', ip: ip || '-', code }), okText: T('remotePairAllow'), cancelText: T('remotePairDeny'), focusCancel: true });
+    return r.ok;
   },
   onStatus: (st) => send({ type: 'remote-status', status: st }),
   handlers: {

@@ -398,6 +398,10 @@
       clearHistoryConfirm: '删除全部历史对话？此操作无法撤销。',
       waitTask: '请等当前任务结束后再清空',
       cancel: '取消',
+      dlgOk: '确定',
+      dlgGotIt: '知道了',
+      dlgClear: '清空',
+      dlgRemove: '移除',
       save: '保存',
 
       // 主进程 / 工具结果
@@ -2128,6 +2132,10 @@
       clearHistoryConfirm: 'Delete all chats? This cannot be undone.',
       waitTask: 'Wait for the current task to finish before clearing.',
       cancel: 'Cancel',
+      dlgOk: 'OK',
+      dlgGotIt: 'OK',
+      dlgClear: 'Clear',
+      dlgRemove: 'Remove',
       save: 'Save',
 
       needWorkspace: 'Choose a working folder first',

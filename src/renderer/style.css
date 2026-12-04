@@ -1562,3 +1562,27 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 .anim-badge { position: absolute; left: 10px; top: 10px; font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: rgba(255,255,255,.88); color: #111; }
 .anim-acts { justify-content: flex-start; gap: 8px; }
 @media (max-width: 560px) { .anim-body { grid-template-columns: 1fr; } }
+
+/* ---------- 通用提示 / 确认框 ---------- */
+.modal.dlg-modal { z-index: 40; }
+.dlg-card { width: min(440px, 92vw); padding: 22px 22px 18px; border-radius: 16px; display: grid; grid-template-columns: 40px 1fr; column-gap: 14px; row-gap: 18px; box-shadow: 0 24px 70px rgba(0, 0, 0, 0.26), 0 0 0 1px rgba(0, 0, 0, 0.05); animation: dlg-in 0.16s ease-out; overflow: visible; }
+@keyframes dlg-in { from { opacity: 0; transform: translateY(6px) scale(0.98); } to { opacity: 1; transform: none; } }
+.dlg-icon { width: 40px; height: 40px; border-radius: 12px; display: flex; align-items: center; justify-content: center; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+.dlg-icon svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.dlg-card.danger .dlg-icon { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+.dlg-card.warning .dlg-icon { background: rgba(217, 140, 20, 0.14); color: #c27a0e; }
+.dlg-main { min-width: 0; padding-top: 1px; }
+.dlg-main h3 { margin: 0; font-size: 15.5px; font-weight: 650; line-height: 1.45; color: var(--text); word-break: break-word; }
+.dlg-body { margin-top: 6px; font-size: 13.5px; line-height: 1.65; color: var(--text-soft); white-space: pre-wrap; word-break: break-word; max-height: min(52vh, 420px); overflow: auto; }
+.dlg-main h3.hidden + .dlg-body { margin-top: 2px; color: var(--text); }
+.dlg-check { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; color: var(--text-soft); cursor: pointer; user-select: none; }
+.dlg-check input { margin: 0; width: 15px; height: 15px; accent-color: var(--accent); }
+.dlg-acts { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: 8px; }
+.dlg-acts button { min-width: 84px; height: 34px; padding: 0 16px; border-radius: 9px; font-size: 13.5px; font-weight: 550; transition: background 0.12s, border-color 0.12s, box-shadow 0.12s; }
+.dlg-acts button.ghost { background: var(--panel); color: var(--text-soft); }
+.dlg-acts button.ghost:hover { background: var(--hover); }
+.dlg-acts button.primary:hover { filter: brightness(1.06); }
+.dlg-acts button.primary.danger-fill { background: var(--danger); border-color: var(--danger); color: #fff; }
+.dlg-acts button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px color-mix(in srgb, var(--accent) 30%, transparent); }
+.dlg-acts button.danger-fill:focus-visible { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px color-mix(in srgb, var(--danger) 30%, transparent); }
+.dlg-acts button.ghost:focus-visible { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); box-shadow: none; }

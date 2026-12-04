@@ -131,6 +131,7 @@ contextBridge.exposeInMainWorld('api', {
   memoryDelete: (id) => ipcRenderer.invoke('memory:delete', id),
   memoryClear: () => ipcRenderer.invoke('memory:clear'),
   confirmReply: (id, ok, values) => ipcRenderer.invoke('confirm:reply', id, ok, values),
+  uiDialogReply: (id, ok, checked) => ipcRenderer.invoke('ui:dialog-reply', id, ok, checked),
   openExternal: (url) => ipcRenderer.invoke('open:external', url),
   openTerms: (doc) => ipcRenderer.invoke('open:terms', doc),
   openBackups: () => ipcRenderer.invoke('open:backups'),
