@@ -2943,25 +2943,27 @@ ipcMain.handle('plugins:market', async () => {
 // ---------- 无限画布：给 AI 的工具（拆分镜、填画面描述；生成要用户确认价格） ----------
 function canvasToolDef() {
   const en = lang === 'en';
+  const voices = Object.entries(tts.VOICES).map(([k, v]) => `${k}（${v}）`).join(en ? '; ' : '；');
   return {
     type: 'function',
     function: {
       name: 'canvas',
       description: en
-        ? 'Work with the user\'s Canvas (storyboard projects in Shuttle: each shot card can generate an image and/or a video, keeps all versions, and can be played in order or merged into one MP4). Use it when the user wants a short video / ad / series of shots planned: split the script into shots and fill in each shot\'s image prompt and video prompt (concrete subject, action, scene, lighting, camera). actions: list; read (project); create (name); add_shots (project, shots); update_shot (project, shot, fields); open (show the project to the user); generate (project, kind image|video, shots optional = all with a prompt) - always shows the user the price and asks first. Prefer letting the user review the shots before generating videos (videos are expensive).'
-        : '操作用户的「画布」（Shuttle 里的分镜项目：每张分镜卡可以生成图片和 / 或视频，保留全部版本，能按顺序播放或合成一个 MP4）。用户想做短视频、广告、一组画面时用它：把脚本拆成分镜，给每个分镜写好画面描述（image_prompt）和视频描述（video_prompt），要具体：主体、动作、场景、光线、镜头。action：list 列出项目；read 读项目（project）；create 新建（name）；add_shots 加分镜（project、shots）；update_shot 改一个分镜（project、shot、字段）；open 打开给用户看；generate 生成（project、kind=image|video、shots 不填就是所有写了描述的分镜），一定会先给用户看价格、确认后才生成。视频比较贵，最好先让用户看过分镜再生成视频。',
+        ? 'Work with the user\'s Canvas (storyboard projects in Shuttle: each shot card can generate an image and/or a video, has a line of narration that becomes voice-over and subtitles, and the project can be merged into a finished MP4). Use it when the user wants a short video / ad / skit. Typical flow: 1) add_shots with title, image_prompt, video_prompt and narration (what is said in that shot, short and punchy, one or two sentences); for a recurring character describe it identically in every prompt and give every later shot image_refs=[1] so it matches shot 1; 2) generate kind=image (shows the price and asks the user); 3) optionally generate kind=video for the 2-3 shots that need motion (expensive; ask first); 4) voice (voice, language) to voice all narration; 5) compose (aspect, title, end_card, music) which waits until the MP4 is ready; then check it with video_edit action=inspect. Use wait to wait for running generation (finished images are shown to you), and look to see the adopted images of shots (e.g. check the character after shot 1, then generate the rest). actions: list; read; create (name); add_shots; update_shot (shot, fields); open; generate (kind, shots optional); voice; compose; wait; look (shots optional). Shots can be referred to by id or by number (1 = first). Voices: ' + voices
+        : '操作用户的「画布」（Shuttle 里的分镜项目：每张分镜卡可以生成图片和 / 或视频，还有一句台词，会配成语音并显示成字幕；最后合成完整的 MP4）。用户想做短视频、广告、小短剧时用它。常规流程：1）add_shots：每个分镜写 title、image_prompt、video_prompt 和 narration（这个镜头里说的台词，一两句，口语、有梗）；有固定角色时每个分镜里把角色外形写得一模一样，并且后面的分镜都设 image_refs=[1]，用第 1 个分镜的图当参考，保持角色一致；2）generate kind=image 生成图片（会给用户看价格确认）；3）需要动起来的 2～3 个镜头再 generate kind=video（贵，先问用户）；4）voice 给所有台词配音（voice 选音色，方言也在这里选）；5）compose 合成成片（aspect、title 顶部系列名、end_card 片尾字卡、music 背景音乐），会等到 MP4 做好再返回；之后用 video_edit action=inspect 检查一遍。生成在跑时用 wait 等它完成（做好的图会给你看）；look 看指定分镜当前采用的图（比如先生成第 1 张确认角色，看过没问题再生成其余的）。action：list；read；create（name）；add_shots；update_shot（shot、fields）；open；generate（kind，shots 不填就是全部）；voice；compose；wait；look（shots 不填就是全部）。分镜可以用编号或序号（1 = 第一个）指定。音色：' + voices,
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list', 'read', 'create', 'add_shots', 'update_shot', 'open', 'generate'] },
+          action: { type: 'string', enum: ['list', 'read', 'create', 'add_shots', 'update_shot', 'open', 'generate', 'voice', 'compose', 'wait', 'look'] },
           project: { type: 'string', description: en ? 'Project id or name' : '项目编号或名称' },
           name: { type: 'string', description: en ? 'New project name (create)' : '新项目名称（create）' },
           shots: {
             type: 'array',
-            description: en ? 'add_shots: the shots to add in order; generate: shot ids' : 'add_shots：按顺序要加的分镜；generate：分镜编号列表',
+            description: en ? 'add_shots: the shots to add in order; generate / voice: shot ids or numbers' : 'add_shots：按顺序要加的分镜；generate / voice：分镜编号或序号',
             items: {
               anyOf: [
                 { type: 'string' },
+                { type: 'number' },
                 {
                   type: 'object',
                   properties: {
@@ -2969,6 +2971,9 @@ function canvasToolDef() {
                     mode: { type: 'string', enum: ['image', 'video'], description: en ? 'Which tab the card shows first' : '卡片先显示图片还是视频' },
                     image_prompt: { type: 'string' },
                     video_prompt: { type: 'string' },
+                    narration: { type: 'string', description: en ? 'What is said in this shot (voice-over + subtitles)' : '这个镜头的台词（会配音并显示成字幕）' },
+                    image_refs: { type: 'array', items: { type: 'string' }, description: en ? 'Shots (numbers or ids) whose image is the reference, e.g. [1]' : '用哪些分镜的图当参考（序号或编号），如 [1]' },
+                    video_refs: { type: 'array', items: { type: 'string' } },
                     aspect: { type: 'string', enum: ['16:9', '9:16', '1:1'] },
                     duration: { type: 'number', description: en ? 'Video seconds 1-15' : '视频秒数 1～15' },
                     resolution: { type: 'string', enum: ['480p', '720p', '1080p'] },
@@ -2977,9 +2982,19 @@ function canvasToolDef() {
               ],
             },
           },
-          shot: { type: 'string', description: en ? 'Shot id (update_shot)' : '分镜编号（update_shot）' },
-          fields: { type: 'object', description: en ? 'update_shot: title, mode, image_prompt, video_prompt, aspect, duration, resolution' : 'update_shot：title、mode、image_prompt、video_prompt、aspect、duration、resolution' },
+          shot: { type: 'string', description: en ? 'Shot id or number (update_shot)' : '分镜编号或序号（update_shot）' },
+          fields: { type: 'object', description: en ? 'update_shot: title, mode, image_prompt, video_prompt, narration, image_refs, video_refs, aspect, duration, resolution' : 'update_shot：title、mode、image_prompt、video_prompt、narration、image_refs、video_refs、aspect、duration、resolution' },
           kind: { type: 'string', enum: ['image', 'video'] },
+          voice: { type: 'string', enum: Object.keys(tts.VOICES), description: en ? 'voice: voice for all narration' : 'voice：整个项目的配音音色' },
+          language: { type: 'string', enum: Object.keys(tts.LANGS), description: en ? 'voice: language of the narration (empty = auto)' : 'voice：台词的语言（不填自动）' },
+          aspect: { type: 'string', enum: ['9:16', '16:9', '1:1'], description: en ? 'compose: 9:16 vertical (Douyin / Xiaohongshu), 16:9, 1:1' : 'compose：9:16 竖版（抖音、小红书）/ 16:9 / 1:1' },
+          title: { type: 'string', description: en ? 'compose: series name shown at the top' : 'compose：顶部一直显示的系列名' },
+          end_card: { type: 'string', description: en ? 'compose: end card text, e.g. "Episode 1 · to be continued"' : 'compose：片尾字卡大字，如「第 1 集 完」' },
+          end_sub: { type: 'string', description: en ? 'compose: small line under the end card' : 'compose：片尾字卡下面一行小字，如「下集：年终总结」' },
+          music: { type: 'string', description: en ? 'compose: background music file path' : 'compose：背景音乐文件路径（没有就不加）' },
+          subtitles: { type: 'string', enum: ['voice', 'title', 'none'], description: en ? 'compose: voice = narration subtitles (default)' : 'compose：voice 台词字幕（默认）/ title 分镜名 / none' },
+          image_sec: { type: 'number', description: en ? 'compose: seconds for an image shot without narration (default 3)' : 'compose：没有台词的图片镜头停几秒（默认 3）' },
+          seconds: { type: 'number', description: en ? 'wait: at most how many seconds (default 300)' : 'wait：最多等几秒（默认 300）' },
         },
         required: ['action'],
       },
@@ -2991,16 +3006,56 @@ function canvasFind(ref) {
   const r = String(ref || '').trim();
   return all.find((x) => x.id === r) || all.find((x) => x.name === r) || all.find((x) => r && x.name.includes(r)) || (!r ? all[0] : null);
 }
-function shotFields(f = {}) {
+/** 分镜：编号（s...）或序号（1 = 第一个） */
+function canvasShotId(proj, ref) {
+  const s = String(ref ?? '').trim();
+  if (proj.shots.some((x) => x.id === s)) return s;
+  const n = Number(s.replace(/^#/, ''));
+  return Number.isInteger(n) && n >= 1 && n <= proj.shots.length ? proj.shots[n - 1].id : null;
+}
+function shotFields(f = {}, proj) {
   const out = {};
   if (f.title) out.title = String(f.title);
   if (f.mode) out.mode = f.mode;
+  if (typeof f.narration === 'string') out.narration = f.narration;
   const aspect = ['16:9', '9:16', '1:1'].includes(f.aspect) ? f.aspect : undefined;
-  if (f.image_prompt != null || aspect) out.image = { ...(f.image_prompt != null ? { prompt: String(f.image_prompt) } : {}), ...(aspect ? { aspect } : {}) };
-  if (f.video_prompt != null || aspect || f.duration != null || f.resolution) out.video = { ...(f.video_prompt != null ? { prompt: String(f.video_prompt) } : {}), ...(aspect ? { aspect } : {}), ...(f.duration != null ? { duration: f.duration } : {}), ...(f.resolution ? { resolution: f.resolution } : {}) };
+  const refs = (list) => (proj && Array.isArray(list) ? list.map((x) => canvasShotId(proj, x)).filter(Boolean).map((id) => ({ type: 'shot', id })) : undefined);
+  const ir = refs(f.image_refs);
+  const vr = refs(f.video_refs);
+  if (f.image_prompt != null || aspect || ir) out.image = { ...(f.image_prompt != null ? { prompt: String(f.image_prompt) } : {}), ...(aspect ? { aspect } : {}), ...(ir ? { refs: ir } : {}) };
+  if (f.video_prompt != null || aspect || f.duration != null || f.resolution || vr) out.video = { ...(f.video_prompt != null ? { prompt: String(f.video_prompt) } : {}), ...(aspect ? { aspect } : {}), ...(f.duration != null ? { duration: f.duration } : {}), ...(f.resolution ? { resolution: f.resolution } : {}), ...(vr ? { refs: vr } : {}) };
   return out;
 }
-async function canvasTool(args) {
+/** 把分镜采用的图缩小后给模型看（能看图的模型才发）；返回附上的张数 */
+function canvasShowImages(proj, shotIds, callId) {
+  if (!callId || !currentModelSeesImages(loadSettings())) return 0;
+  const files = [];
+  for (const s of proj.shots) {
+    if (shotIds && !shotIds.includes(s.id)) continue;
+    const v = s.versions.find((x) => x.id === s.adopted.image && x.status === 'done');
+    if (!v?.path || !fs.existsSync(v.path)) continue;
+    try {
+      const img = nativeImage.createFromPath(v.path);
+      const sz = img.getSize();
+      const small = sz.width > 640 ? img.resize({ width: 640, quality: 'good' }) : img;
+      const out = path.join(VIDEO_CHECK_DIR(), `canvas-${s.id}-${v.id}.jpg`);
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      fs.writeFileSync(out, small.toJPEG(80));
+      files.push(out);
+    } catch {}
+    if (files.length >= 8) break;
+  }
+  if (files.length) toolImages.set(callId, files);
+  return files.length;
+}
+/** 等画布里的生成 / 配音都跑完 */
+async function canvasWait(id, maxMs, signal) {
+  const t0 = Date.now();
+  const busy = () => canvas.open(id).shots.some((s) => s.versions.some((v) => v.status === 'running') || s.voice?.status === 'running');
+  while (busy() && Date.now() - t0 < maxMs && !signal?.aborted) await new Promise((r) => setTimeout(r, 2000));
+  return !busy();
+}
+async function canvasTool(args, signal, callId) {
   try {
     const a = args.action;
     if (a === 'list') {
@@ -3024,18 +3079,27 @@ async function canvasTool(args) {
     if (a === 'add_shots') {
       const list = (args.shots || []).filter((x) => x && typeof x === 'object').slice(0, 30);
       if (!list.length) return T('canvasNeedShots');
-      for (const f of list) canvas.addShot(pr.id, shotFields(f));
+      const added = list.map((f) => canvas.addShot(pr.id, shotFields(f)));
+      // 参考图用序号写的（[1] = 第一个分镜）：等分镜都加好、序号都有了再设
+      const proj = canvas.open(pr.id);
+      list.forEach((f, i) => {
+        const ff = shotFields({ image_refs: f.image_refs, video_refs: f.video_refs }, proj);
+        if (ff.image || ff.video) canvas.updateShot(pr.id, added[i], ff);
+      });
       win?.webContents.send('canvas:event', { type: 'open', id: pr.id });
       return T('canvasShotsAdded', { n: list.length }) + '\n\n' + canvas.aiSummary(pr.id);
     }
     if (a === 'update_shot') {
-      canvas.updateShot(pr.id, String(args.shot || ''), shotFields(args.fields || {}));
+      const proj = canvas.open(pr.id);
+      const sid = canvasShotId(proj, args.shot);
+      if (!sid) return T('errorPrefix') + T('canvasNoShot');
+      canvas.updateShot(pr.id, sid, shotFields(args.fields || {}, proj));
       return T('canvasShotUpdated');
     }
+    const proj = canvas.open(pr.id);
+    const ids = (args.shots || []).map((x) => canvasShotId(proj, x)).filter(Boolean);
     if (a === 'generate') {
       const kind = args.kind === 'video' ? 'video' : 'image';
-      const proj = canvas.open(pr.id);
-      const ids = (args.shots || []).filter((x) => typeof x === 'string');
       const q = await canvas.quote(pr.id, ids.length ? ids : proj.shots.map((x) => x.id), kind);
       if (q.error) return T('errorPrefix') + q.error;
       if (!q.items.length) return T('canvasNothingToGen') + (q.skipped.length ? '\n' + q.skipped.map((x) => `${x.title}: ${x.reason}`).join('\n') : '');
@@ -3046,6 +3110,59 @@ async function canvasTool(args) {
       const n = canvas.generate(pr.id, q.items.map((x) => x.id), kind);
       win?.webContents.send('canvas:event', { type: 'open', id: pr.id });
       return T('canvasGenStarted', { n, kind: T(kind === 'image' ? 'canvasImage' : 'canvasVideo') });
+    }
+    if (a === 'voice') {
+      if (args.voice || args.language !== undefined) canvas.setVoiceCfg(pr.id, { voice: args.voice, language: args.language });
+      const q = canvas.voiceQuote(pr.id, ids);
+      if (!q.shots.length) return T('canvasVoiceNothing');
+      const ok = await askConfirm({ tool: 'canvas', title: T('canvasConfirmVoice', { n: q.shots.length, voice: q.voice, total: q.credits != null ? q.credits.toLocaleString() : '?' }), command: q.shots.map((x) => `${x.title}：${x.text}`).join('\n') });
+      if (!ok) return T('canvasGenRejected');
+      canvas.generateVoices(pr.id, q.shots.map((x) => x.id));
+      win?.webContents.send('canvas:event', { type: 'open', id: pr.id });
+      await canvasWait(pr.id, 300000, signal);
+      return T('canvasVoiceFinished') + '\n\n' + canvas.aiSummary(pr.id);
+    }
+    if (a === 'wait') {
+      const before = new Set(proj.shots.flatMap((s) => s.versions.filter((v) => v.status === 'done').map((v) => v.id)));
+      const done = await canvasWait(pr.id, Math.max(10, Math.min(900, Number(args.seconds) || 300)) * 1000, signal);
+      // 这次等出来的新图给模型看
+      const now = canvas.open(pr.id);
+      const fresh = now.shots.filter((s) => s.versions.some((v) => v.kind === 'image' && v.status === 'done' && !before.has(v.id) && v.id === s.adopted.image)).map((s) => s.id);
+      const n = fresh.length ? canvasShowImages(now, fresh, callId) : 0;
+      return (done ? T('canvasAllDone') : T('canvasStillRunning')) + (n ? '\n' + T('canvasImagesShown', { n }) : '') + '\n\n' + canvas.aiSummary(pr.id);
+    }
+    if (a === 'look') {
+      const n = canvasShowImages(proj, ids.length ? ids : null, callId);
+      return n ? T('canvasImagesShown', { n }) : currentModelSeesImages(loadSettings()) ? T('canvasNoImagesYet') : T('canvasCannotSee');
+    }
+    if (a === 'compose') {
+      const plan = canvas.composePlan(pr.id);
+      if (!plan.items.length) return T('errorPrefix') + T('canvasComposeEmpty');
+      if (plan.voiceMissing.length) return T('canvasComposeNeedVoice', { list: plan.voiceMissing.map((x) => x.title).join('、') });
+      if (!findFfmpeg()) {
+        const { error } = await ensureFfmpeg();
+        if (error) return T('errorPrefix') + error;
+      }
+      const r = await canvas.compose(pr.id, {
+        aspect: ['9:16', '16:9', '1:1'].includes(args.aspect) ? args.aspect : '9:16',
+        title: args.title || '', endCard: args.end_card || '', endSub: args.end_sub || '',
+        music: args.music ? (path.isAbsolute(args.music) ? args.music : path.join(proj.dir, args.music)) : '',
+        subtitles: ['voice', 'title', 'none'].includes(args.subtitles) ? args.subtitles : 'voice',
+        imageSec: args.image_sec || 3, transition: 'fade', motion: true, background: 'blur',
+      });
+      if (r.error) return T('errorPrefix') + (r.error === 'no_ffmpeg' ? T('canvasNeedFfmpeg') : r.error);
+      win?.webContents.send('canvas:event', { type: 'open', id: pr.id });
+      send({ type: 'status', text: T('videoRendering', { p: 0 }) });
+      const t0 = Date.now();
+      let rec;
+      while (Date.now() - t0 < 900000 && !signal?.aborted) {
+        await new Promise((res) => setTimeout(res, 1500));
+        rec = canvas.open(pr.id).composes.find((c) => c.id === r.id);
+        if (!rec || rec.status !== 'running') break;
+        send({ type: 'status', text: T('videoRendering', { p: rec.progress || 0 }) });
+      }
+      if (!rec || rec.status !== 'done') return T('errorPrefix') + T('canvasComposeFailedAi', { e: rec?.error || rec?.status || '' });
+      return T('canvasComposeDoneAi', { path: rec.path, sec: rec.seconds || '?', mb: rec.mb }) + (rec.warning ? '\n⚠ ' + rec.warning : '');
     }
     return T('unknownTool', { name: 'canvas.' + a });
   } catch (e) {
@@ -4124,15 +4241,13 @@ function findFfmpeg() {
   }
   return ffmpegPath;
 }
-async function textToSpeech(args, root, callId, signal) {
-  if (!currentUser) return T('imageNeedsPlatform');
-  const m = ttsModels()[0];
-  if (!m) return T('errorPrefix') + T('err_model_unavailable');
-  const res = await tts.run(args || {}, root, {
+/** 配音用的依赖（对话里的配音工具、画布的台词配音共用） */
+function ttsDeps(m, { signal, needConfirm = false, confirm = async () => true, progress = () => {} } = {}) {
+  return {
     model: m,
     lang,
     signal,
-    needConfirm: needsConfirm('write_file'),
+    needConfirm,
     cacheDir: path.join(app.getPath('userData'), 'tts-cache'),
     remaining: async () => {
       const q = await api('/aidesk/billing/quota', { token: token() });
@@ -4146,14 +4261,25 @@ async function textToSpeech(args, root, callId, signal) {
       }
       return { ok: true, audio: Buffer.from(r.data.audio, 'base64'), billed: r.data.billed, remaining: r.data.remaining };
     },
-    confirm: ({ title, body }) => askConfirm({ tool: 'text_to_speech', title, command: body }),
-    progress: (text) => send({ type: 'status', text }),
+    confirm,
+    progress,
     ffmpeg: async (src, dst) => {
       const ff = findFfmpeg();
       if (!ff) return false;
       return new Promise((ok) => require('child_process').execFile(ff, ['-y', '-loglevel', 'error', '-i', src, '-codec:a', 'libmp3lame', '-q:a', '3', dst], { timeout: 300000 }, (e) => ok(!e && fs.existsSync(dst))));
     },
-  });
+  };
+}
+async function textToSpeech(args, root, callId, signal) {
+  if (!currentUser) return T('imageNeedsPlatform');
+  const m = ttsModels()[0];
+  if (!m) return T('errorPrefix') + T('err_model_unavailable');
+  const res = await tts.run(args || {}, root, ttsDeps(m, {
+    signal,
+    needConfirm: needsConfirm('write_file'),
+    confirm: ({ title, body }) => askConfirm({ tool: 'text_to_speech', title, command: body }),
+    progress: (text) => send({ type: 'status', text }),
+  }));
   if (res.billed) send({ type: 'quota', quota: { billed: res.billed, remaining: res.remaining } });
   if (res.rejected) return T('ttsRejected');
   if (res.error) return T('errorPrefix') + res.error;
@@ -4541,7 +4667,7 @@ async function confirmCommand(name, command, titleKey, display = command, cwd = 
 
 async function executeTool(name, args, root, signal, callId) {
   if (name === 'read_terminal') return readTerminalTool(args, signal);
-  if (name === 'canvas') return canvasTool(args);
+  if (name === 'canvas') return canvasTool(args, signal, callId);
   if (name === 'close_terminal') return closeTerminalTool(args);
   if (runCtx.getStore()?.conv?.planMode && !PLAN_MODE_TOOLS.has(name)) return T('planModeBlocked');
   if (name === 'ask_expert') return expertTool(args, signal);
@@ -6055,6 +6181,13 @@ canvas.init({
   watermark: () => loadSettings().imageWatermark !== false,
   findFfmpeg,
   defaultWorkspace,
+  ttsModel: () => (currentUser ? ttsModels()[0] || null : null),
+  // 画布台词配音：价格界面上已经确认过，这里不再弹框
+  tts: async (args, root) => {
+    const tm = currentUser && ttsModels()[0];
+    if (!tm) return { error: T('canvasVoiceUnavailable') };
+    return tts.run(args, root, ttsDeps(tm));
+  },
   trash: (p) => shell.trashItem(p),
   emit: (e) => win?.webContents.send('canvas:event', e),
   quota: (q) => send({ type: 'quota', quota: q }),
@@ -6068,7 +6201,7 @@ canvas.init({
     });
   },
 });
-const CANVAS_METHODS = new Set(['list', 'create', 'open', 'rename', 'remove', 'addShot', 'updateShot', 'deleteShots', 'reorder', 'adopt', 'deleteVersion', 'importAssets', 'deleteAsset', 'assetAsVersion', 'quote', 'generate', 'retrySave', 'composePlan', 'compose', 'cancelCompose', 'deleteCompose', 'exportAdopted']);
+const CANVAS_METHODS = new Set(['list', 'create', 'open', 'rename', 'remove', 'addShot', 'updateShot', 'deleteShots', 'reorder', 'adopt', 'deleteVersion', 'importAssets', 'deleteAsset', 'assetAsVersion', 'quote', 'generate', 'retrySave', 'composePlan', 'compose', 'cancelCompose', 'deleteCompose', 'exportAdopted', 'setVoiceCfg', 'voiceQuote', 'generateVoices']);
 // 画布「AI 帮我写」：把一句简单的想法扩写成详细的图片 / 视频描述（用便宜快速的模型，不进对话记录）
 ipcMain.handle('canvas:polish', async (_e, { kind, title, text, project } = {}) => {
   if (!currentUser && !loadSettings().useOwnKey) return { error: T('needLogin') }; // 用自己 Key 的不登录也能用

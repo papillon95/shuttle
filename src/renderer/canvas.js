@@ -98,6 +98,7 @@
         <button id="cvSelNone" type="button" class="small">${esc(T('canvasSelNone'))}</button>
         <button id="cvGenImg" type="button" class="small">${esc(T('canvasGenSelImg'))}</button>
         <button id="cvGenVid" type="button" class="small">${esc(T('canvasGenSelVid'))}</button>
+        <button id="cvVoice" type="button" class="small">${esc(T('canvasVoiceBtn'))}</button>
         <button id="cvCompose" type="button" class="small">${esc(T('canvasCompose'))}</button>
         <button id="cvPlay" type="button" class="small">${esc(T('canvasPlay'))}</button>
         <div class="spacer"></div>
@@ -352,6 +353,22 @@
     const overlay = run ? `<div class="cvc-run"><i class="cv-spin"></i>${esc(statusText(run))}</div>` : fail ? `<div class="cvc-fail" title="${esc(fail.error || '')}">${esc(T('canvasLastFailed'))}</div>` : '';
     return `<div class="cvc-slot ${kind}"><span class="cvc-tag">${esc(T(kind === 'image' ? 'canvasImage' : 'canvasVideo'))}</span>${media}${overlay}</div>`;
   }
+  // 卡片上的台词：配好了显示时长，台词改过要重配、配音中、失败分别标出来
+  function voiceState(s) {
+    if (!s.narration || !s.narration.trim()) return 'none';
+    const v = s.voice;
+    if (!v) return 'todo';
+    if (v.status === 'running') return 'running';
+    if (v.status === 'failed') return 'failed';
+    if (v.status === 'done' && v.stale) return 'stale';
+    return v.status === 'done' ? 'done' : 'todo';
+  }
+  function lineHtml(s) {
+    const st = voiceState(s);
+    if (st === 'none') return '';
+    const tag = { done: T('canvasVoiceSec', { n: s.voice.duration }), running: T('canvasVoicing'), failed: T('canvasVoiceFailedTag'), stale: T('canvasVoiceStale'), todo: T('canvasVoiceTodo') }[st];
+    return `<div class="cvc-line ${st}" title="${esc(s.narration)}"><span class="cvc-mic">🎙</span><span class="cvc-lt">${esc(s.narration.trim())}</span><span class="cvc-vt">${esc(tag)}</span></div>`;
+  }
   function renderBoard() {
     const shots = cv.p.shots;
     cv.sel = cv.sel.filter((id) => shots.some((s) => s.id === id));
@@ -365,6 +382,7 @@
             <div class="cvc-head"><span class="cvc-no">${String(i + 1).padStart(2, '0')}</span><b class="cvc-t">${esc(s.title)}</b>
               <label class="cvc-sel"><span>${si >= 0 ? esc(T('canvasSelN', { n: si + 1 })) : ''}</span><input type="checkbox" ${si >= 0 ? 'checked' : ''} /></label></div>
             ${slotHtml(s, 'image')}${slotHtml(s, 'video')}
+            ${lineHtml(s)}
             <div class="cvc-foot">${esc(T('canvasVersions', { n: nVer }))}${s.mode === 'video' ? ' · ' + esc(T('canvasVideo')) : ''}</div>
           </div>`;
         })
@@ -582,7 +600,7 @@
     const keep = ae && $('cvPanel').contains(ae) && ae.id ? { id: ae.id, v: ae.value, a: ae.selectionStart, b: ae.selectionEnd } : null;
     // 正在输入，或者面板里的下拉框正开着：只更新会变的部分（整体重画会让下拉弹层对不上已经被替换的选择框）
     const pickOpen = [...document.querySelectorAll('.pick-pop')].length && $('cvPanel').querySelector('.pick-btn.open');
-    if (!force && (pickOpen || (keep && (keep.id === 'cvpPrompt' || keep.id === 'cvpTitle')))) {
+    if (!force && (pickOpen || (keep && (keep.id === 'cvpPrompt' || keep.id === 'cvpTitle' || keep.id === 'cvpLine')))) {
       renderPanelLive(s);
       return;
     }
@@ -593,6 +611,9 @@
     $('cvPanel').innerHTML = `
       <div class="cvp-head"><b>${esc(T('canvasShotSettings'))}</b><div class="spacer"></div><button id="cvpClose" type="button" class="bp-btn"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
       <label class="cvp-f"><span>${esc(T('canvasShotTitle'))}</span><input id="cvpTitle" maxlength="40" value="${esc(s.title)}" /></label>
+      <div class="cvp-f cvp-line"><div class="cvp-lab"><span>${esc(T('canvasLine'))}</span><span class="cvp-hint">${esc(T('canvasLineHint'))}</span></div>
+        <textarea id="cvpLine" rows="3" maxlength="1000" placeholder="${esc(T('canvasLinePh'))}">${esc(s.narration || '')}</textarea>
+        <div class="cvp-voice" id="cvpVoiceRow"></div></div>
       <div class="cv-seg cvp-mode"><button type="button" data-m="image" class="${kind === 'image' ? 'on' : ''}">${esc(T('canvasImage'))}</button><button type="button" data-m="video" class="${kind === 'video' ? 'on' : ''}">${esc(T('canvasVideo'))}</button></div>
       <div class="cvp-f"><div class="cvp-lab"><span>${esc(T(kind === 'image' ? 'canvasImgPrompt' : 'canvasVidPrompt'))}</span><button id="cvpUndo" type="button" class="small ghost hidden">${esc(T('canvasPolishUndo'))}</button><button id="cvpPolish" type="button" class="small cv-ai" title="${esc(T('canvasPolishTip'))}">${esc(T('canvasPolish'))}</button></div><textarea id="cvpPrompt" data-kind="${kind}" rows="6" placeholder="${esc(T(kind === 'image' ? 'canvasImgPromptPh' : 'canvasVidPromptPh'))}">${esc(st.prompt)}</textarea></div>
       <div class="cvp-grid">
@@ -620,6 +641,10 @@
       renderPanel(true);
     };
     $('cvpTitle').oninput = (e) => edit(s, { title: e.target.value });
+    $('cvpLine').oninput = (e) => {
+      edit(s, { narration: e.target.value });
+      renderVoiceRow(shotById(s.id) || s);
+    };
     for (const b of $('cvPanel').querySelectorAll('.cvp-mode button')) {
       b.onclick = () => {
         edit(s, { mode: b.dataset.m });
@@ -674,7 +699,34 @@
     }
   }
   // 面板里会随数据变化的部分：参考素材、价格、版本记录（不碰输入框）
+  // 面板里的配音：试听、生成、重配
+  const hanChars = (t) => [...String(t || '')].reduce((n, ch) => n + (/\p{Script=Han}/u.test(ch) ? 2 : 1), 0);
+  function voiceCost(text) {
+    const c = cv.p.prices?.tts;
+    return c ? Math.ceil((hanChars(text) * c) / 1000) : null;
+  }
+  function renderVoiceRow(s) {
+    const row = $('cvpVoiceRow');
+    if (!row) return;
+    const st = voiceState(s);
+    const cost = voiceCost(s.narration);
+    const genBtn = (label) => `<button id="cvpVoiceGen" type="button" class="small">${esc(label)}${cost ? ` · ${esc(T('canvasAbout', { n: fmtN(cost) }))}` : ''}</button>`;
+    const voiceName = (cv.p.voiceCfg && cv.p.voiceCfg.voice) || 'Cherry';
+    if (st === 'none') row.innerHTML = `<span class="cvp-hint">${esc(T('canvasLineEmpty'))}</span>`;
+    else if (st === 'running') row.innerHTML = `<span class="cvp-voicing">${esc(T('canvasVoicing'))}…</span>`;
+    else if (st === 'done') row.innerHTML = `<audio controls preload="none" src="${fileUrl(s.voice.path)}?v=${esc(s.voice.sig)}"></audio><span class="cvp-hint">${esc(T('canvasVoiceSec', { n: s.voice.duration }))} · ${esc(s.voice.voice || voiceName)}</span>`;
+    else row.innerHTML = `${st === 'failed' ? `<span class="cvp-err">${esc(T('canvasVoiceFailedTag'))}：${esc(s.voice.error || '')}</span>` : st === 'stale' ? `<span class="cvp-hint">${esc(T('canvasVoiceStaleTip'))}</span>` : ''}${genBtn(T('canvasVoiceGenOne', { v: voiceName }))}`;
+    const b = $('cvpVoiceGen');
+    if (b)
+      b.onclick = async () => {
+        flushSave(); // 先把刚打的台词存下来
+        b.disabled = true;
+        const r = await call('generateVoices', cv.p.id, [s.id]);
+        if (r?.error) showToast(r.error);
+      };
+  }
   function renderPanelLive(s) {
+    renderVoiceRow(s);
     const kind = s.mode;
     const st = s[kind];
     const max = kind === 'image' ? 4 : 7;
@@ -1063,7 +1115,7 @@
       order
         .map(
           (it, i) => `<div class="cvm-it" data-i="${i}">${it.kind === 'image' ? `<img src="${fileUrl(it.path)}" />` : it.thumb ? `<img src="${fileUrl(it.thumb)}" />` : '<span class="cvs-v">▶</span>'}
-          <span class="cvm-no">${i + 1}</span><span class="cvm-t">${esc(it.title)}</span><span class="cvm-k">${esc(T(it.kind === 'video' ? 'canvasVideo' : 'canvasImage'))}</span>
+          <span class="cvm-no">${i + 1}</span><span class="cvm-t">${esc(it.title)}${it.narration ? `<small>🎙 ${esc(it.narration)}</small>` : ''}</span><span class="cvm-k">${esc(T(it.kind === 'video' ? 'canvasVideo' : 'canvasImage'))}${it.voice ? ` · ${esc(T('canvasVoiceSec', { n: it.voice }))}` : ''}</span>
           <button type="button" class="small" data-mv="-1" ${i === 0 ? 'disabled' : ''}>↑</button><button type="button" class="small" data-mv="1" ${i === order.length - 1 ? 'disabled' : ''}>↓</button><button type="button" class="small" data-rm>×</button></div>`,
         )
         .join('');
@@ -1072,17 +1124,42 @@
       <p class="cvq-note">${esc(T('canvasComposeTip'))}</p>
       <div class="cvm-list" id="cvmList">${render()}</div>
       ${plan.skipped.length ? `<p class="cvq-skip">${esc(T('canvasComposeSkipped'))}${plan.skipped.map((x) => esc(x.title)).join('、')}</p>` : ''}
-      <div class="cvp-grid"><label class="cvp-f"><span>${esc(T('canvasAspect'))}</span><select id="cvmAspect"><option value="16:9">${esc(T('canvasLandscape'))}</option><option value="9:16">${esc(T('canvasPortrait'))}</option><option value="1:1">${esc(T('canvasSquare'))}</option></select></label>
-      <label class="cvp-f"><span>${esc(T('canvasImageSec'))}</span><input id="cvmSec" type="number" min="1" max="60" value="${cv.imageSec}" /></label>
-      <label class="cvp-f"><span>${esc(T('canvasTransition'))}</span><select id="cvmTrans"><option value="none">${esc(T('canvasTransNone'))}</option><option value="fade">${esc(T('canvasTransFade'))}</option></select></label>
-      <label class="cvp-f"><span>${esc(T('canvasSubtitle'))}</span><select id="cvmSub"><option value="none">${esc(T('canvasSubNone'))}</option><option value="title">${esc(T('canvasSubTitle'))}</option></select></label></div>
+      ${plan.voiceMissing?.length ? `<p class="cvq-skip cvm-novoice">${esc(T('canvasComposeNoVoice', { list: plan.voiceMissing.map((x) => x.title).join('、') }))} <button type="button" class="small primary" id="cvmVoiceNow">${esc(T('canvasVoiceFirst'))}</button></p>` : ''}
+      <div class="cvp-grid cvm-opts"><label class="cvp-f"><span>${esc(T('canvasAspect'))}</span><select id="cvmAspect"><option value="16:9">${esc(T('canvasLandscape'))}</option><option value="9:16">${esc(T('canvasPortrait'))}</option><option value="1:1">${esc(T('canvasSquare'))}</option></select></label>
+      <label class="cvp-f"><span>${esc(T('canvasSubLabel'))}</span><select id="cvmSub"><option value="voice">${esc(T('canvasSubVoice'))}</option><option value="title">${esc(T('canvasSubTitle'))}</option><option value="none">${esc(T('canvasSubNone'))}</option></select></label>
+      <label class="cvp-f"><span>${esc(T('canvasImageSec'))}</span><input id="cvmSec" type="number" min="1" max="60" value="${cv.imageSec}" title="${esc(T('canvasImageSecTip'))}" /></label>
+      <label class="cvp-f"><span>${esc(T('canvasTransition'))}</span><select id="cvmTrans"><option value="fade">${esc(T('canvasTransFade'))}</option><option value="none">${esc(T('canvasTransNone'))}</option></select></label>
+      <label class="cvp-f"><span>${esc(T('canvasBg'))}</span><select id="cvmBg"><option value="blur">${esc(T('canvasBgBlur'))}</option><option value="black">${esc(T('canvasBgBlack'))}</option></select></label>
+      <label class="cvp-f cvm-check"><span>${esc(T('canvasMotion'))}</span><label class="cvm-sw"><input type="checkbox" id="cvmMotion" checked /> ${esc(T('canvasMotionTip'))}</label></label></div>
+      <div class="cvp-grid cvm-texts"><label class="cvp-f"><span>${esc(T('canvasSeriesTitle'))}</span><input id="cvmTitle" maxlength="30" placeholder="${esc(T('canvasSeriesTitlePh'))}" /></label>
+      <label class="cvp-f"><span>${esc(T('canvasEndCard'))}</span><input id="cvmEnd" maxlength="60" placeholder="${esc(T('canvasEndCardPh'))}" /></label>
+      <label class="cvp-f"><span>${esc(T('canvasEndSub'))}</span><input id="cvmEndSub" maxlength="80" placeholder="${esc(T('canvasEndSubPh'))}" /></label></div>
       <div class="cvm-music"><span class="cvm-ml">${esc(T('canvasMusic'))}</span><span id="cvmMusicName" class="cvm-mn"></span>
         <button type="button" class="small" id="cvmMusicPick">${esc(T('canvasMusicPick'))}</button><button type="button" class="small ghost hidden" id="cvmMusicClear">${esc(T('canvasMusicClear'))}</button>
         <label class="cvm-vol hidden" id="cvmVolWrap">${esc(T('canvasMusicVol'))}<input id="cvmVol" type="range" min="5" max="100" step="5" /></label></div>
       <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="primary" data-ok>${esc(T('canvasStartCompose'))}</button></div>`,
-      (box) => {
-        const first = shotById(order[0].id);
-        if (first) box.querySelector('#cvmAspect').value = first.video.aspect || '16:9';
+      (box, closeDlg) => {
+        // 默认比例：按第一个分镜实际用的图片 / 视频的形状（竖的 → 9:16，方的 → 1:1），记住的优先
+        const aspSel = box.querySelector('#cvmAspect');
+        const savedAsp = (() => {
+          try {
+            return ((JSON.parse(localStorage.getItem('canvasComposePref') || '{}').byProject || {})[cv.p.id] || {}).aspect;
+          } catch {
+            return '';
+          }
+        })();
+        aspSel.value = savedAsp || '16:9';
+        if (!savedAsp) {
+          const it0 = order[0];
+          const probe = it0.kind === 'image' ? Object.assign(new Image(), { src: fileUrl(it0.path) }) : Object.assign(document.createElement('video'), { src: fileUrl(it0.path), preload: 'metadata' });
+          const apply = () => {
+            const w = probe.naturalWidth || probe.videoWidth;
+            const h = probe.naturalHeight || probe.videoHeight;
+            if (w && h) aspSel.value = h > w * 1.2 ? '9:16' : w > h * 1.2 ? '16:9' : '1:1';
+          };
+          probe.onload = apply;
+          probe.onloadedmetadata = apply;
+        }
         // 转场、字幕、背景音乐：记住上次的选择
         let pref = {};
         try {
@@ -1090,7 +1167,17 @@
         } catch {}
         let music = pref.music || '';
         box.querySelector('#cvmTrans').value = pref.transition || 'fade';
-        box.querySelector('#cvmSub').value = pref.subtitles || 'none';
+        // 有台词就默认台词字幕；标题、片尾按项目记住
+        const hasLines = order.some((it) => it.narration);
+        box.querySelector('#cvmSub').value = hasLines ? 'voice' : pref.subtitles && pref.subtitles !== 'voice' ? pref.subtitles : 'none';
+        box.querySelector('#cvmBg').value = pref.background || 'blur';
+        box.querySelector('#cvmMotion').checked = pref.motion !== false;
+        const proj = (pref.byProject || {})[cv.p.id] || {};
+        box.querySelector('#cvmTitle').value = proj.title ?? '';
+        box.querySelector('#cvmEnd').value = proj.endCard ?? '';
+        box.querySelector('#cvmEndSub').value = proj.endSub ?? '';
+        const vnow = box.querySelector('#cvmVoiceNow');
+        if (vnow) vnow.onclick = () => (closeDlg(null), setTimeout(openVoiceDialog, 50));
         box.querySelector('#cvmVol').value = String(Math.round((pref.musicVolume ?? 0.35) * 100));
         const showMusic = () => {
           box.querySelector('#cvmMusicName').textContent = music ? music.split(/[\\/]/).pop() : T('canvasMusicNone');
@@ -1120,11 +1207,17 @@
             sec: Number(box.querySelector('#cvmSec').value) || 3,
             transition: box.querySelector('#cvmTrans').value,
             subtitles: box.querySelector('#cvmSub').value,
+            background: box.querySelector('#cvmBg').value,
+            motion: box.querySelector('#cvmMotion').checked,
+            title: box.querySelector('#cvmTitle').value.trim(),
+            endCard: box.querySelector('#cvmEnd').value.trim(),
+            endSub: box.querySelector('#cvmEndSub').value.trim(),
             music,
             musicVolume: Number(box.querySelector('#cvmVol').value) / 100,
           };
           try {
-            localStorage.setItem('canvasComposePref', JSON.stringify({ transition: o.transition, subtitles: o.subtitles, music: o.music, musicVolume: o.musicVolume }));
+            const byProject = { ...(pref.byProject || {}), [cv.p.id]: { title: o.title, endCard: o.endCard, endSub: o.endSub, aspect: o.aspect } };
+            localStorage.setItem('canvasComposePref', JSON.stringify({ transition: o.transition, subtitles: o.subtitles, background: o.background, motion: o.motion, music: o.music, musicVolume: o.musicVolume, byProject }));
           } catch {}
           return o;
         };
@@ -1132,10 +1225,61 @@
     );
     if (!ok || !order.length) return;
     cv.imageSec = ok.sec;
-    const r = await call('compose', cv.p.id, { shotIds: order.map((x) => x.id), aspect: ok.aspect, imageSec: ok.sec, transition: ok.transition, subtitles: ok.subtitles, music: ok.music, musicVolume: ok.musicVolume });
+    const r = await call('compose', cv.p.id, { shotIds: order.map((x) => x.id), aspect: ok.aspect, imageSec: ok.sec, transition: ok.transition, subtitles: ok.subtitles, music: ok.music, musicVolume: ok.musicVolume, background: ok.background, motion: ok.motion, title: ok.title, endCard: ok.endCard, endSub: ok.endSub });
     if (r?.error) showToast(r.error === 'no_ffmpeg' ? T('canvasNeedFfmpeg') : r.error);
     else if (r) showToast(T('canvasComposeStarted'), 'info');
   };
+
+  // ---------- 台词配音（整个项目一个音色） ----------
+  async function openVoiceDialog() {
+    if (typeof currentUser !== 'undefined' && !currentUser) return showToast(T('needLogin'), 'info');
+    flushSave();
+    const withLine = cv.p.shots.filter((s) => s.narration && s.narration.trim());
+    if (!withLine.length) return showToast(T('canvasVoiceNoLines'), 'info');
+    const groups = { mandarin: [], dialect: [], english: [] };
+    for (const v of cv.p.voices || []) (/英语/.test(v.label) ? groups.english : /话|粤语|闽南/.test(v.label) ? groups.dialect : groups.mandarin).push(v);
+    const opt = (v) => `<option value="${esc(v.id)}">${esc(v.id)} · ${esc(v.label)}</option>`;
+    let q = await call('voiceQuote', cv.p.id, null);
+    const listHtml = () =>
+      withLine
+        .map((s) => {
+          const need = q?.shots?.some((x) => x.id === s.id);
+          return `<div class="cvv-it"><b>${esc(s.title)}</b><span>${esc(s.narration.trim())}</span><i class="${need ? 'need' : 'ok'}">${esc(need ? T('canvasVoiceWill') : T('canvasVoiceSec', { n: s.voice?.duration || 0 }))}</i></div>`;
+        })
+        .join('');
+    const sumText = () => (q?.shots?.length ? T('canvasVoiceSum', { n: q.shots.length, cost: q.credits != null ? fmtN(q.credits) : '?' }) : T('canvasVoiceAllDone'));
+    const ok = await showModal(
+      `<h3>${esc(T('canvasVoiceTitle'))}</h3><p class="cvq-note">${esc(T('canvasVoiceTip'))}</p>
+      <label class="cvp-f"><span>${esc(T('canvasVoicePick'))}</span><select id="cvvVoice">
+        <optgroup label="${esc(T('canvasVoiceMandarin'))}">${groups.mandarin.map(opt).join('')}</optgroup>
+        <optgroup label="${esc(T('canvasVoiceDialect'))}">${groups.dialect.map(opt).join('')}</optgroup>
+        <optgroup label="${esc(T('canvasVoiceEnglish'))}">${groups.english.map(opt).join('')}</optgroup></select></label>
+      <div class="cvv-list" id="cvvList">${listHtml()}</div>
+      <p class="cvq-note" id="cvvSum">${esc(sumText())}</p>
+      <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="primary" data-ok id="cvvGo">${esc(T('canvasVoiceGo'))}</button></div>`,
+      (box) => {
+        const sel = box.querySelector('#cvvVoice');
+        sel.value = (cv.p.voiceCfg && cv.p.voiceCfg.voice) || 'Cherry';
+        const go = box.querySelector('#cvvGo');
+        go.disabled = !q?.shots?.length;
+        // 换音色：所有台词都要按新音色重配，价格跟着变
+        sel.onchange = async () => {
+          await call('setVoiceCfg', cv.p.id, { voice: sel.value });
+          q = await call('voiceQuote', cv.p.id, null);
+          box.querySelector('#cvvList').innerHTML = listHtml();
+          box.querySelector('#cvvSum').textContent = sumText();
+          go.disabled = !q?.shots?.length;
+        };
+        return () => ({ voice: sel.value });
+      },
+    );
+    if (!ok) return;
+    await call('setVoiceCfg', cv.p.id, { voice: ok.voice });
+    const r = await call('generateVoices', cv.p.id, null);
+    if (r?.error) showToast(r.error);
+    else if (r?.started) showToast(T('canvasVoiceStarted', { n: r.started }), 'info');
+  }
+  $('cvVoice').onclick = openVoiceDialog;
 
   // ---------- 播放已采用作品 ----------
   let player = null;

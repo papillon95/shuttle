@@ -101,7 +101,46 @@ ok(i3.silence.length >= 1, `找到没声音 ${JSON.stringify(i3.silence)}`);
 ok(i3.freeze.length >= 1, `找到画面不动 ${JSON.stringify(i3.freeze)}`);
 ok(i3.changes.some(([a]) => Math.abs(a - 2) < 0.2) && i3.changes.length <= 3, `找到画面变化的时间（约 2 秒） ${JSON.stringify(i3.changes)}`);
 
-// 5. 出错提示要能看懂
+// 5. 画布用的组合：竖版、模糊背景、图片推近 / 平移、视频片段、配音 + 字幕（描边样式）、片尾字卡、音乐避让人声
+const r5 = await ve.render(
+  {
+    output: 'out/canvas.mp4',
+    size: '9:16',
+    background: 'blur',
+    motion: 'auto',
+    title: '猫咪打工人',
+    subtitle_style: { style: 'outline' },
+    transition: 'fade',
+    clips: [
+      { src: 'pic.png', voice: 'vo.mp3', srt: 'vo.srt' },
+      { src: 'rec.mp4', start: 0, end: 2, voice: 'vo.mp3', srt: 'vo.srt' },
+      { src: 'pic.png', duration: 2 },
+      { card: { text: '第 1 集 完', sub: '下集见' }, title: '' },
+    ],
+    music: { src: 'long.mp3', volume: 0.3 },
+  },
+  { ff, root: dir },
+);
+const i5 = await ve.probe(ff, r5.abs);
+ok(i5.width === 1080 && i5.height === 1920 && i5.audio, `画布组合能出片（${i5.width}x${i5.height}）`);
+// 图片 4.45 + 视频（2 秒素材，配音 4 秒 → 盖住配音 4.5）+ 图片 2 + 字卡 2.5
+ok(near(r5.timeline[0].duration, 4.5, 0.1) && near(r5.timeline[1].duration, 4.5, 0.1) && near(r5.timeline[3].duration, 2.5), `时长按配音走：${r5.timeline.map((x) => x.duration).join(' / ')}`);
+ok(near(i5.duration, 13.5, 0.4), `总长约 13.5 秒（${i5.duration}）`);
+// 推近：同一张图前后两帧不一样（静止的图会完全一样）
+const fr = (t, f) => execFileSync(ff, ['-hide_banner', '-loglevel', 'error', '-ss', String(t), '-i', r5.abs, '-frames:v', '1', '-vf', 'crop=540:540:270:690,scale=32:32', '-f', 'rawvideo', '-pix_fmt', 'gray', '-']);
+const diff = (a, b) => a.reduce((n, x, k) => n + Math.abs(x - b[k]), 0) / a.length;
+ok(diff(fr(0.5), fr(3.8)) > 2, `图片有推近动效（前后两帧差 ${diff(fr(0.5), fr(3.8)).toFixed(1)}）`);
+ok(diff(fr(9.6), fr(10.6)) > 1, `第二张图也在动（${diff(fr(9.6), fr(10.6)).toFixed(1)}）`);
+// 模糊背景：竖版上方不是纯黑
+const top = execFileSync(ff, ['-hide_banner', '-loglevel', 'error', '-ss', '6', '-i', r5.abs, '-frames:v', '1', '-vf', 'crop=1080:200:0:100,scale=1:1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'])[0];
+ok(top > 25, `视频片段上方是模糊背景而不是黑边（亮度 ${top}）`);
+// 字卡：画面中间有白字
+const mid = execFileSync(ff, ['-hide_banner', '-loglevel', 'error', '-ss', '12.5', '-i', r5.abs, '-frames:v', '1', '-vf', 'crop=1080:300:0:800', '-f', 'rawvideo', '-pix_fmt', 'gray', '-']).filter((x) => x > 200).length;
+ok(mid > 500, `片尾字卡有字（中间白色像素 ${mid}）`);
+const sh5 = await ve.inspect(r5.abs, { ff, sheetPath: path.join(dir, 'out', 'canvas.jpg'), count: 8 });
+if (process.env.KEEP_SHEET) fs.copyFileSync(sh5.sheet, process.env.KEEP_SHEET);
+
+// 6. 出错提示要能看懂
 for (const [spec, re, name] of [
   [{ clips: [{ src: 'nope.mp4' }] }, /不存在/, '文件不存在'],
   [{ clips: [{ src: 'rec.mp4', start: 8, end: 3 }] }, /start\/end/, 'start/end 反了'],

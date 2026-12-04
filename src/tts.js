@@ -173,6 +173,8 @@ function subLines(sentence) {
     }
   }
   if (cur) lines.push(cur);
+  // 最后剩一两个字（比如「……举爪爪：喵！」里的「喵」）单独成一条，按字数分到的时间只有零点几秒，一闪就没了：并到上一条
+  if (lines.length > 1 && [...lines[lines.length - 1].replace(/[，,、：:\s]/g, '')].length <= 4) lines.splice(-2, 2, lines[lines.length - 2] + lines[lines.length - 1]);
   // 中文字幕习惯不带标点：行尾的去掉，行内的换成空格
   return lines.map((l) => l.replace(/[，,、：:]$/, '').replace(/[，、：]/g, ' ').replace(/\s{2,}/g, ' ').trim());
 }

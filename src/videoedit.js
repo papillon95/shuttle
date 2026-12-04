@@ -50,7 +50,16 @@ function probe(ff, file) {
 
 // ---------- 文字：自动换行，每行一个 drawtext（居中） ----------
 const wide = (ch) => /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u3000-\u303f]/.test(ch);
+/** 自动换行：先按最大宽度算要几行，再按平均宽度重排，免得第二行只剩一两个字 */
 function wrap(text, maxPx, size) {
+  const greedy = wrapGreedy(text, maxPx, size);
+  if (greedy.length < 2) return greedy;
+  const total = [...String(text).replace(/\n/g, '')].reduce((a, ch) => a + (wide(ch) ? size : size * 0.56), 0);
+  const target = Math.min(maxPx, total / greedy.length + size * 1.2);
+  const even = wrapGreedy(text, target, size);
+  return even.length === greedy.length ? even : greedy;
+}
+function wrapGreedy(text, maxPx, size) {
   const out = [];
   for (const para of String(text).replace(/\r/g, '').split('\n')) {
     let line = '';
@@ -91,7 +100,7 @@ function textFilters(ctx, text, { size, y, anchor = 'bottom', color = 'white', b
     fs.writeFileSync(tf, line);
     const style = box
       ? `box=1:boxcolor=black@0.5:boxborderw=${Math.round(size * 0.3)}`
-      : `borderw=${Math.max(2, Math.round(size / 14))}:bordercolor=black@0.55`;
+      : `borderw=${Math.max(2, Math.round(size / 11))}:bordercolor=black@0.8:shadowx=0:shadowy=${Math.max(1, Math.round(size / 18))}:shadowcolor=black@0.45`;
     return `drawtext=fontfile=${filterPath(ctx.font)}:textfile=${filterPath(tf)}:expansion=none:fontsize=${size}:fontcolor=${safeColor(color)}:${style}:x=(w-text_w)/2:y=${Math.round(top + i * lh + (lh - size) / 2)}${enable ? `:enable='${enable}'` : ''}`;
   });
 }
@@ -155,7 +164,7 @@ function unjson(v) {
 function normalizeSpec(spec) {
   const s = { ...spec };
   for (const k of ['title', 'box', 'subtitle_style', 'voiceover', 'music', 'clips']) s[k] = unjson(s[k]);
-  if (Array.isArray(s.clips)) s.clips = s.clips.map((c) => { const o = { ...unjson(c) }; for (const k of ['crop', 'box', 'title']) o[k] = unjson(o[k]); return o; });
+  if (Array.isArray(s.clips)) s.clips = s.clips.map((c) => { const o = { ...unjson(c) }; for (const k of ['crop', 'box', 'title', 'card']) o[k] = unjson(o[k]); return o; });
   return s;
 }
 
@@ -172,15 +181,16 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
   const work = fs.mkdtempSync(path.join(path.dirname(out), '.cut-'));
   const warnings = [];
   const font = (await canDrawText(ff)) ? subtitleFont() : '';
-  const wantsText = spec.title || clips.some((c) => c.subtitle || c.srt || c.title) || spec.voiceover?.srt;
+  const wantsText = spec.title || clips.some((c) => c.subtitle || c.srt || c.title || c.card) || spec.voiceover?.srt;
   if (wantsText && !font) warnings.push('这台电脑的 ffmpeg 不能画字或找不到中文字体，标题和字幕这次没加上');
   const ctx = { W, H, work, font, n: 0 };
   const sub = spec.subtitle_style || {};
   const subSize = Math.round(num(sub.size, Math.min(W, H) * 0.05));
   const subY = Math.round(num(sub.y, H - H * 0.07)); // 字幕最后一行的底部
   const subColor = sub.color || 'white';
+  const subBox = sub.style !== 'outline'; // outline：白字黑描边（短视频常见），默认半透明黑底
   const bgFile = spec.background && !/^#|^[a-z]+$/i.test(spec.background) ? resolveFile(root, spec.background, '背景图') : '';
-  const bgColor = bgFile ? '' : safeColor(spec.background || 'black');
+  const bgColor = bgFile ? '' : spec.background === 'blur' ? '#111111' : safeColor(spec.background || 'black');
   const titleOf = (c) => {
     const t = c.title !== undefined ? c.title : spec.title;
     if (!t) return null;
@@ -196,14 +206,16 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
     for (let i = 0; i < clips.length; i++) {
       const c = clips[i] || {};
       const label = `第 ${i + 1} 个片段`;
-      const src = resolveFile(root, c.src, label);
-      const isImage = IMAGE_EXT.has(path.extname(src).toLowerCase());
-      const info = isImage ? { duration: null, audio: false } : await probe(ff, src);
-      if (!isImage && !info.duration) throw new Error(`${label} 读不出时长，可能不是视频文件：${c.src}`);
+      // 文字卡片（片头、片尾字卡）：没有素材，只有背景和大字
+      const card = !c.src && c.card ? (typeof c.card === 'string' ? { text: c.card } : c.card) : null;
+      const src = card ? null : resolveFile(root, c.src, label);
+      const isImage = card ? false : IMAGE_EXT.has(path.extname(src).toLowerCase());
+      const info = card ? { duration: null, audio: false } : await probe(ff, src);
+      if (!card && !isImage && !info.duration) throw new Error(`${label} 读不出时长，可能不是视频文件：${c.src}`);
       let speed = clamp(num(c.speed, 1), 0.25, 16);
       let start = 0;
       let raw = 0;
-      if (!isImage) {
+      if (!card && !isImage) {
         start = clamp(num(c.start, 0), 0, info.duration);
         const end = clamp(num(c.end, info.duration), 0, info.duration);
         if (end - start < 0.05) throw new Error(`${label} 的 start/end 不对：start=${c.start} end=${c.end}，素材只有 ${info.duration.toFixed(2)} 秒`);
@@ -216,72 +228,129 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
         if (!vi.duration) throw new Error(`${label} 的配音读不出时长：${c.voice}`);
         voice = { abs: vabs, dur: vi.duration, delay: clamp(num(c.voice_delay, 0.15), 0, 10) };
       }
-      // 时长：图片默认 3 秒；视频 = 截取长度 / 速度；有配音时至少盖住配音（fit=speed 时改速度让画面正好和配音一样长）
+      // 时长：图片默认 3 秒、文字卡片 2.5 秒；视频 = 截取长度 / 速度；有配音时至少盖住配音（fit=speed 时改速度让画面正好和配音一样长）
       let D;
-      if (isImage) D = num(c.duration, voice ? voice.dur + voice.delay + 0.3 : 3);
+      if (card || isImage) D = num(c.duration, voice ? voice.dur + voice.delay + 0.35 : card ? 2.5 : 3);
       else {
         if (voice && c.fit === 'speed') speed = clamp(raw / (voice.dur + voice.delay + 0.2), 0.25, 16);
         D = raw / speed;
         if (c.duration !== undefined) D = num(c.duration, D);
-        else if (voice) D = Math.max(D, voice.dur + voice.delay + 0.3);
+        else if (voice) D = Math.max(D, voice.dur + voice.delay + 0.35);
       }
       D = clamp(D, 0.2, 3600);
       const box = c.box ? boxOf(c.box, W, H) : defBox || boxOf(null, W, H);
       const fit = c.fit === 'cover' ? 'cover' : 'contain';
+      const blur = !card && (c.background ?? spec.background) === 'blur';
+      // 画面动效：图片慢慢推近 / 拉远 / 平移，免得静止的图看着呆；auto 时图片按顺序轮换几种，视频不动
+      const MOTIONS = ['zoom_in', 'pan_right', 'zoom_out', 'pan_left'];
+      let motion = c.motion ?? spec.motion ?? 'none';
+      if (motion === 'auto') motion = isImage ? MOTIONS[i % MOTIONS.length] : 'none';
+      if (!['zoom_in', 'zoom_out', 'pan_left', 'pan_right', 'pan_up', 'pan_down'].includes(motion)) motion = 'none';
 
       const args = ['-y'];
       // 0：背景
       if (bgFile) args.push('-loop', '1', '-framerate', String(FPS), '-t', D.toFixed(3), '-i', bgFile);
       else args.push('-f', 'lavfi', '-i', `color=c=${bgColor}:s=${W}x${H}:r=${FPS}:d=${D.toFixed(3)}`);
-      // 1：素材
-      if (isImage) args.push('-loop', '1', '-framerate', String(FPS), '-t', D.toFixed(3), '-i', src);
-      else args.push('-ss', start.toFixed(3), '-t', raw.toFixed(3), '-i', src);
-      // 2：配音（可选）；最后：静音垫底，保证每段都有同样长度的音轨
+      // 1：素材（文字卡片没有）
+      if (!card) {
+        if (isImage) args.push('-loop', '1', '-framerate', String(FPS), '-t', D.toFixed(3), '-i', src);
+        else args.push('-ss', start.toFixed(3), '-t', raw.toFixed(3), '-i', src);
+      }
+      // 配音（可选）；最后：静音垫底，保证每段都有同样长度的音轨
+      const voiceIdx = card ? 1 : 2;
       if (voice) args.push('-i', voice.abs);
-      const silentIdx = voice ? 3 : 2;
+      const silentIdx = voiceIdx + (voice ? 1 : 0);
       args.push('-f', 'lavfi', '-t', D.toFixed(3), '-i', 'anullsrc=r=44100:cl=stereo');
 
       const v = [];
-      v.push(bgFile ? `[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${FPS}[bg]` : `[0:v]setsar=1,fps=${FPS}[bg]`);
-      const fg = [];
-      if (c.crop) {
-        const cw = Math.max(2, Math.round(num(c.crop.w, 0)));
-        const ch = Math.max(2, Math.round(num(c.crop.h, 0)));
-        if (!c.crop.w || !c.crop.h) throw new Error(`${label} 的 crop 要有 x、y、w、h（素材像素）`);
-        fg.push(`crop=${cw}:${ch}:${Math.max(0, Math.round(num(c.crop.x, 0)))}:${Math.max(0, Math.round(num(c.crop.y, 0)))}`);
+      v.push(bgFile ? `[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${FPS}[base]` : `[0:v]setsar=1,fps=${FPS}[base]`);
+      let post;
+      if (card) {
+        v.push('[base]null[bg]');
+        post = [];
+        const big = Math.round(num(card.size, Math.min(W, H) * 0.085));
+        const small = Math.round(Math.min(W, H) * 0.042);
+        post.push(...textFilters(ctx, card.text || '', { size: big, y: Math.round(H * 0.5), anchor: 'bottom', color: card.color || 'white', box: false }));
+        if (card.sub) post.push(...textFilters(ctx, card.sub, { size: small, y: Math.round(H * 0.5 + small * 0.9), anchor: 'top', color: card.sub_color || '#d4d4d8', box: false }));
+        v.push(`[bg]${['format=yuv420p', ...post].join(',')}[pre]`);
+        post = [];
+      } else {
+        // 素材：裁切、变速、补帧到足够长
+        const pre = [];
+        let sw = info.width || 1280;
+        let sh = info.height || 720;
+        if (c.crop) {
+          const cw = Math.max(2, Math.round(num(c.crop.w, 0)));
+          const ch = Math.max(2, Math.round(num(c.crop.h, 0)));
+          if (!c.crop.w || !c.crop.h) throw new Error(`${label} 的 crop 要有 x、y、w、h（素材像素）`);
+          pre.push(`crop=${cw}:${ch}:${Math.max(0, Math.round(num(c.crop.x, 0)))}:${Math.max(0, Math.round(num(c.crop.y, 0)))}`);
+          sw = cw;
+          sh = ch;
+        }
+        if (!isImage) pre.push(`setpts=(PTS-STARTPTS)/${speed.toFixed(4)}`);
+        pre.push(`fps=${FPS}`, 'setsar=1', `tpad=stop_mode=clone:stop_duration=${(D + 1).toFixed(3)}`);
+        v.push(`[1:v]${pre.join(',')}${blur ? ',split=2[src][srcb]' : '[src]'}`);
+        // 模糊背景：同一画面铺满、虚化、压暗，竖版里放横版素材时上下不再是黑边
+        if (blur) v.push(`[srcb]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=28:2,eq=brightness=-0.10:saturation=0.85,setsar=1[bgb]`, `[base][bgb]overlay=0:0:shortest=1[bg]`);
+        else v.push('[base]null[bg]');
+        // 前景放进框里的大小：铺满（cover）就是框的大小，完整显示（contain）按比例算
+        let fw;
+        let fh;
+        if (fit === 'cover') (fw = box.w), (fh = box.h);
+        else {
+          const k = Math.min(box.w / sw, box.h / sh);
+          fw = even(sw * k);
+          fh = even(sh * k);
+        }
+        const fg = [];
+        if (motion === 'none') {
+          if (fit === 'cover') fg.push(`scale=${fw}:${fh}:force_original_aspect_ratio=increase`, `crop=${fw}:${fh}`);
+          else fg.push(`scale=${fw}:${fh}`);
+        } else {
+          // 先放大 2 倍再用 zoompan 取景（直接在原尺寸上缩放，画面会一抖一抖）
+          const N = Math.max(1, Math.round(D * FPS));
+          const A = 0.12;
+          const cx = 'iw/2-(iw/zoom/2)';
+          const cy = 'ih/2-(ih/zoom/2)';
+          const zp = {
+            zoom_in: [`1+${A}*on/${N}`, cx, cy],
+            zoom_out: [`${1 + A}-${A}*on/${N}`, cx, cy],
+            pan_right: [`${1 + A}`, `(iw-iw/zoom)*on/${N}`, cy],
+            pan_left: [`${1 + A}`, `(iw-iw/zoom)*(1-on/${N})`, cy],
+            pan_down: [`${1 + A}`, cx, `(ih-ih/zoom)*on/${N}`],
+            pan_up: [`${1 + A}`, cx, `(ih-ih/zoom)*(1-on/${N})`],
+          }[motion];
+          fg.push(`scale=${fw * 2}:${fh * 2}:force_original_aspect_ratio=increase`, `crop=${fw * 2}:${fh * 2}`, `zoompan=z='${zp[0]}':x='${zp[1]}':y='${zp[2]}':d=1:s=${fw}x${fh}:fps=${FPS}`);
+        }
+        fg.push('setsar=1');
+        v.push(`[src]${fg.join(',')}[fg]`);
+        post = [`overlay=x=${box.x}+(${box.w}-overlay_w)/2:y=${box.y}+(${box.h}-overlay_h)/2:eof_action=repeat`];
       }
-      if (!isImage) fg.push(`setpts=(PTS-STARTPTS)/${speed.toFixed(4)}`);
-      fg.push(`fps=${FPS}`);
-      if (fit === 'cover') fg.push(`scale=${box.w}:${box.h}:force_original_aspect_ratio=increase`, `crop=${box.w}:${box.h}`);
-      else fg.push(`scale=${box.w}:${box.h}:force_original_aspect_ratio=decrease:force_divisible_by=2`);
-      fg.push('setsar=1', `tpad=stop_mode=clone:stop_duration=${(D + 1).toFixed(3)}`);
-      v.push(`[1:v]${fg.join(',')}[fg]`);
-      const post = [`overlay=x=${box.x}+(${box.w}-overlay_w)/2:y=${box.y}+(${box.h}-overlay_h)/2:eof_action=repeat`];
       const tt = titleOf(c);
-      if (tt) post.push(...textFilters(ctx, tt.text, { size: Math.round(num(tt.size, Math.min(W, H) * 0.065)), y: Math.round(num(tt.y, H * 0.05)), anchor: 'top', color: tt.color || 'white', box: false }));
-      if (c.subtitle) post.push(...textFilters(ctx, c.subtitle, { size: subSize, y: subY, color: subColor }));
+      if (tt && !card) post.push(...textFilters(ctx, tt.text, { size: Math.round(num(tt.size, Math.min(W, H) * 0.065)), y: Math.round(num(tt.y, H * 0.05)), anchor: 'top', color: tt.color || 'white', box: false }));
+      if (c.subtitle) post.push(...textFilters(ctx, c.subtitle, { size: subSize, y: subY, color: subColor, box: subBox }));
       if (c.srt) {
         const cues = parseSrt(fs.readFileSync(resolveFile(root, c.srt, `${label} 的字幕`), 'utf8'));
         const off = voice ? voice.delay : 0;
-        for (const q of cues) post.push(...textFilters(ctx, q.text, { size: subSize, y: subY, color: subColor, enable: `between(t,${(q.start + off).toFixed(2)},${(q.end + off).toFixed(2)})` }));
+        for (const q of cues) post.push(...textFilters(ctx, q.text, { size: subSize, y: subY, color: subColor, box: subBox, enable: `between(t,${(q.start + off).toFixed(2)},${(q.end + off).toFixed(2)})` }));
       }
       const trans = c.transition || gTrans;
       const fd = Math.min(0.35, D / 4);
       if (trans === 'fade') post.push(`fade=t=in:st=0:d=${fd.toFixed(2)}`, `fade=t=out:st=${(D - fd).toFixed(3)}:d=${fd.toFixed(2)}`);
       post.push('format=yuv420p');
-      v.push(`[bg][fg]${post.join(',')}[v]`);
+      v.push(card ? `[pre]${post.join(',')}[v]` : `[bg][fg]${post.join(',')}[v]`);
 
       // 声音：素材原声（没静音、有声音时）+ 配音 + 静音垫底
       const a = [];
       const mixIn = [];
       const norm = 'aformat=sample_rates=44100:channel_layouts=stereo';
-      if (!isImage && info.audio && !c.mute) {
+      if (!card && !isImage && info.audio && !c.mute) {
         a.push(`[1:a]asetpts=PTS-STARTPTS,${[...atempo(speed), `volume=${clamp(num(c.volume, 1), 0, 4)}`, norm].join(',')}[a1]`);
         mixIn.push('[a1]');
       }
       if (voice) {
         const ms = Math.round(voice.delay * 1000);
-        a.push(`[2:a]${[norm, `volume=${clamp(num(c.voice_volume, 1), 0, 4)}`, ...(ms ? [`adelay=${ms}|${ms}`] : [])].join(',')}[a2]`);
+        a.push(`[${voiceIdx}:a]${[norm, `volume=${clamp(num(c.voice_volume, 1), 0, 4)}`, ...(ms ? [`adelay=${ms}|${ms}`] : [])].join(',')}[a2]`);
         mixIn.push('[a2]');
       }
       a.push(`[${silentIdx}:a]${norm}[a0]`);
@@ -298,7 +367,7 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
         await run(false);
       }
       segs.push(seg);
-      timeline.push({ clip: i + 1, at: +at.toFixed(2), duration: +D.toFixed(2), src: c.src, ...(isImage ? {} : { from: +start.toFixed(2), to: +(start + raw).toFixed(2), speed: +speed.toFixed(2) }) });
+      timeline.push({ clip: i + 1, at: +at.toFixed(2), duration: +D.toFixed(2), src: card ? `[card] ${card.text || ''}` : c.src, ...(voice ? { voice: +voice.dur.toFixed(2) } : {}), ...(card || isImage ? {} : { from: +start.toFixed(2), to: +(start + raw).toFixed(2), speed: +speed.toFixed(2) }) });
       at += D;
       onProgress?.(Math.round(((i + 1) / (clips.length + 1)) * 100));
     }
@@ -338,7 +407,13 @@ async function render(spec, { ff, root, signal, onProgress } = {}) {
       const mabs = resolveFile(root, mu.src, '背景音乐');
       args.push('-stream_loop', '-1', '-i', mabs);
       const vol = clamp(num(mu.volume, 0.25), 0, 2);
-      af.push(`[${idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${vol},afade=t=out:st=${Math.max(0, total - 2).toFixed(2)}:d=2[x${idx}]`);
+      const m = `[${idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${vol},afade=t=out:st=${Math.max(0, total - 2).toFixed(2)}:d=2`;
+      // 有人声（配音）时音乐自动让一让：说话时压低，停下来再回来
+      const duck = mu.duck !== false && clips.some((c) => c.voice);
+      if (duck) {
+        af[0] = af[0].replace(/\[x0\]$/, ',asplit=2[x0][key]');
+        af.push(`${m}[mraw]`, `[mraw][key]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=400[x${idx}]`);
+      } else af.push(`${m}[x${idx}]`);
       mixIn.push(`[x${idx}]`);
       idx++;
     }

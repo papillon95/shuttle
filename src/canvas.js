@@ -10,7 +10,9 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { runFfmpeg, hasAudio, mediaDuration, canDrawText, subtitleFont, filterPath } = require('./ff');
+const { runFfmpeg } = require('./ff');
+const videoedit = require('./videoedit');
+const tts = require('./tts');
 
 let deps = null; // main.js 传进来的：api、token、模型列表、尺寸换算、图片压缩、ffmpeg、通知……
 const IMAGE_ASPECTS = ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3'];
@@ -41,6 +43,7 @@ function safeName(s) {
 
 // ---------- 项目读写 ----------
 const cache = new Map(); // id -> { dir, data }
+const voicing = new Set(); // 正在配音的分镜
 function writeJson(file, data) {
   const tmp = file + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
@@ -67,7 +70,11 @@ function normalize(d) {
   d.assets ||= [];
   d.shots ||= [];
   d.composes ||= [];
+  // 配音设置（整个项目一个音色，方言也在这里选）
+  d.voiceCfg = { voice: 'Cherry', language: '', ...(d.voiceCfg || {}) };
   for (const s of d.shots) {
+    if (typeof s.narration !== 'string') s.narration = '';
+    if (s.voice && s.voice.status === 'running' && !voicing.has(s.id)) s.voice.status = 'failed'; // 上次没配完就关了软件
     s.mode ||= 'image';
     s.image = { prompt: '', aspect: '16:9', quality: 'standard', refs: [], ...(s.image || {}) };
     s.video = { prompt: '', aspect: '16:9', resolution: '480p', duration: 5, refs: [], ...(s.video || {}) };
@@ -96,11 +103,16 @@ function view(p) {
     ...d,
     dir: p.dir,
     assets: d.assets.map((a) => ({ ...a, path: abs(a.file) })),
-    shots: d.shots.map((s) => ({ ...s, versions: s.versions.map((v) => ({ ...v, path: abs(v.file) })) })),
+    shots: d.shots.map((s) => ({
+      ...s,
+      versions: s.versions.map((v) => ({ ...v, path: abs(v.file) })),
+      ...(s.voice ? { voice: { ...s.voice, path: abs(s.voice.file), srtPath: abs(s.voice.srt), stale: !!s.voice.sig && s.voice.sig !== voiceSig(s, d.voiceCfg) } } : {}),
+    })),
+    voices: Object.entries(tts.VOICES).map(([id, label]) => ({ id, label })),
     composes: d.composes.map((c) => ({ ...c, path: abs(c.file) })),
     // 价格：界面上实时显示「预计扣多少额度」
-    prices: { image: Number(imageModel()?.credits || 0) || null, video: videoModel()?.credits || null, hdFactor: deps.hdFactor },
-    billedTotal: d.shots.reduce((n, s) => n + s.versions.reduce((m, v) => m + (Number(v.billed) || 0), 0), 0),
+    prices: { image: Number(imageModel()?.credits || 0) || null, video: videoModel()?.credits || null, hdFactor: deps.hdFactor, tts: Number(deps.ttsModel?.()?.credits || 0) || null },
+    billedTotal: d.shots.reduce((n, s) => n + s.versions.reduce((m, v) => m + (Number(v.billed) || 0), 0) + (Number(s.voice?.billed) || 0), 0),
   };
 }
 function emit(p) {
@@ -184,7 +196,7 @@ async function remove(id) {
 // ---------- 分镜 ----------
 function newShot(d, fields = {}) {
   const n = d.shots.length + 1;
-  return normalize({ shots: [{ id: newId('s'), title: fields.title || T('canvasShotName', { n: String(n).padStart(2, '0') }), mode: fields.mode, image: fields.image, video: fields.video, versions: [], adopted: {} }] }).shots[0];
+  return normalize({ shots: [{ id: newId('s'), title: fields.title || T('canvasShotName', { n: String(n).padStart(2, '0') }), mode: fields.mode, image: fields.image, video: fields.video, narration: typeof fields.narration === 'string' ? fields.narration.slice(0, 1000) : '', versions: [], adopted: {} }] }).shots[0];
 }
 function addShot(id, fields = {}, afterId) {
   const p = get(id);
@@ -206,6 +218,7 @@ function updateShot(id, shotId, patch = {}) {
   const s = shotOf(p, shotId);
   if (typeof patch.title === 'string') s.title = patch.title.slice(0, 40);
   if (patch.mode === 'image' || patch.mode === 'video') s.mode = patch.mode;
+  if (typeof patch.narration === 'string') s.narration = patch.narration.slice(0, 1000);
   if (patch.image) {
     const im = patch.image;
     if (typeof im.prompt === 'string') s.image.prompt = im.prompt.slice(0, 4000);
@@ -402,11 +415,24 @@ function generate(id, shotIds, kind) {
     const v = { id: newId('v'), kind, status: 'running', phase: 'queued', progress: 0, prompt: st.prompt, params: kind === 'image' ? { aspect: st.aspect, quality: st.quality } : { aspect: st.aspect, resolution: st.resolution, duration: st.duration }, refs: st.refs.length, createdAt: Date.now(), billed: 0, estimate: creditsOf(s, kind) };
     s.versions.unshift(v);
     n++;
-    const refs = refsFor(p, st.refs, kind === 'image' ? 2048 : 1536);
-    enqueue(() => (kind === 'image' ? runImage(p, s, v, refs) : runVideo(p, s, v, refs)));
+    // 参考的是别的分镜的图、而那张图还在生成（比如一起生成全部分镜，后面的都参考第 1 张定角色）：
+    // 等它出来再提交，不然参考图是空的，角色就对不上了。在排队之外等，免得占着并发名额
+    const refShots = st.refs.filter((r) => r.type === 'shot').map((r) => r.id);
+    const go = () => {
+      const refs = refsFor(p, st.refs, kind === 'image' ? 2048 : 1536);
+      enqueue(() => (kind === 'image' ? runImage(p, s, v, refs) : runVideo(p, s, v, refs)));
+    };
+    if (refShots.length) waitRefs(p, refShots).then(go);
+    else go();
   }
   if (n) save(p);
   return n;
+}
+/** 等这些分镜的图片都生成完（最多 10 分钟） */
+async function waitRefs(p, shotIds) {
+  const t0 = Date.now();
+  const busy = () => shotIds.some((id) => p.data.shots.find((x) => x.id === id)?.versions.some((v) => v.kind === 'image' && v.status === 'running'));
+  while (busy() && Date.now() - t0 < 600000) await new Promise((r) => setTimeout(r, 1500));
 }
 function refFile(p, r) {
   if (r.type === 'asset') {
@@ -564,34 +590,108 @@ function resume() {
   }
 }
 
+// ---------- 台词配音：每个分镜一段台词，用整个项目的音色配成语音（平台配音，按字数扣额度），同时生成按真实时长对齐的字幕 ----------
+const voiceSig = (s, cfg) => crypto.createHash('sha1').update(`${String(s.narration || '').trim()}|${cfg.voice}|${cfg.language || ''}`).digest('hex').slice(0, 12);
+/** 这个分镜的配音能不能直接用（有台词、配好了、台词和音色都没改过） */
+function voiceReady(p, s) {
+  return !!(s.narration?.trim() && s.voice?.status === 'done' && s.voice.sig === voiceSig(s, p.data.voiceCfg) && s.voice.file && fs.existsSync(path.join(p.dir, s.voice.file)));
+}
+function setVoiceCfg(id, cfg = {}) {
+  const p = get(id);
+  if (cfg.voice && tts.VOICES[cfg.voice]) p.data.voiceCfg.voice = cfg.voice;
+  if (cfg.language !== undefined) p.data.voiceCfg.language = tts.LANGS[cfg.language] ? cfg.language : '';
+  save(p);
+  return view(p).voiceCfg;
+}
+/** 配音报价：这些分镜要配多少字、预计扣多少额度（已经配好且没改过的跳过） */
+function voiceQuote(id, shotIds) {
+  const p = get(id);
+  const list = (shotIds?.length ? shotIds.map((x) => p.data.shots.find((s) => s.id === x)) : p.data.shots).filter((s) => s && s.narration?.trim() && !voiceReady(p, s));
+  const chars = list.reduce((n, s) => n + tts.billedChars(s.narration), 0);
+  const credits = Number(deps.ttsModel?.()?.credits || 0);
+  return { shots: list.map((s) => ({ id: s.id, title: s.title, text: s.narration })), chars, credits: credits ? Math.ceil((chars * credits) / 1000) : null, voice: p.data.voiceCfg.voice };
+}
+/** 生成配音（后台一个个做，界面实时看到状态）；shotIds 为空 = 所有需要配的 */
+function generateVoices(id, shotIds) {
+  const p = get(id);
+  if (!deps.tts) throw new Error(T('canvasVoiceUnavailable'));
+  const q = voiceQuote(id, shotIds);
+  const todo = q.shots.map((x) => p.data.shots.find((s) => s.id === x.id)).filter((s) => s && !voicing.has(s.id));
+  for (const s of todo) {
+    voicing.add(s.id);
+    s.voice = { ...(s.voice || {}), status: 'running', error: '' };
+  }
+  if (todo.length) save(p);
+  (async () => {
+    for (const s of todo) {
+      const cfg = p.data.voiceCfg;
+      const sig = voiceSig(s, cfg);
+      try {
+        const rel = path.join('shots', s.id, `voice-${sig}.wav`);
+        const r = await deps.tts({ text: s.narration, voice: cfg.voice, language: cfg.language || undefined, path: rel, subtitles: true }, p.dir);
+        if (r.error || r.failed || r.rejected) throw new Error(r.error || (r.failed ? r.failed.map((f) => f.error).join('；') : T('canvasVoiceFailed')));
+        // 旧的配音文件放进废纸篓（台词改过、换了音色）
+        const old = s.voice?.file && s.voice.file !== rel ? [s.voice.file, s.voice.srt].filter(Boolean) : [];
+        s.voice = { status: 'done', sig, file: path.relative(p.dir, r.abs), srt: r.srtAbs ? path.relative(p.dir, r.srtAbs) : '', duration: +Number(r.seconds || 0).toFixed(2), voice: cfg.voice, billed: (Number(s.voice?.billed) || 0) + (Number(r.billed) || 0), at: Date.now() };
+        for (const f of old) if (fs.existsSync(path.join(p.dir, f))) deps.trash(path.join(p.dir, f)).catch(() => {});
+        if (r.remaining != null) deps.quota?.({ billed: r.billed, remaining: r.remaining });
+      } catch (e) {
+        s.voice = { ...(s.voice || {}), status: 'failed', error: String(e.message || e).slice(0, 300) };
+      } finally {
+        voicing.delete(s.id);
+        save(p);
+      }
+    }
+  })();
+  return { started: todo.length };
+}
+
 // ---------- 合成视频（本机 ffmpeg，不调模型、不扣费） ----------
-const COMPOSE_SIZE = { '16:9': [1280, 720], '9:16': [720, 1280], '1:1': [1080, 1080] };
-/** 合成前检查：每个分镜用哪个作品（优先采用的视频，没有就用采用的图片），没作品的跳过 */
+const COMPOSE_SIZE = { '16:9': [1920, 1080], '9:16': [1080, 1920], '1:1': [1080, 1080] };
+
+/** 合成前检查：每个分镜用哪个作品（优先采用的视频，没有就用采用的图片），没作品的跳过；有台词但配音还没好的列出来 */
 function composePlan(id, shotIds) {
   const p = get(id);
   const items = [];
   const skipped = [];
-  for (const sid of shotIds) {
+  const voiceMissing = [];
+  for (const sid of shotIds || p.data.shots.map((s) => s.id)) {
     const s = p.data.shots.find((x) => x.id === sid);
     if (!s) continue;
     const vid = s.versions.find((x) => x.id === s.adopted.video && x.status === 'done');
     const img = s.versions.find((x) => x.id === s.adopted.image && x.status === 'done');
     const use = vid || img;
-    if (!use || !fs.existsSync(path.join(p.dir, use.file))) skipped.push({ id: s.id, title: s.title });
-    else items.push({ id: s.id, title: s.title, kind: use.kind, path: path.join(p.dir, use.file), thumb: use.thumb ? path.join(p.dir, use.thumb) : '', duration: use.kind === 'video' ? Number(use.params?.duration) || null : null });
+    if (!use || !fs.existsSync(path.join(p.dir, use.file))) {
+      skipped.push({ id: s.id, title: s.title });
+      continue;
+    }
+    const ready = voiceReady(p, s);
+    if (s.narration?.trim() && !ready) voiceMissing.push({ id: s.id, title: s.title });
+    items.push({
+      id: s.id, title: s.title, kind: use.kind, path: path.join(p.dir, use.file), thumb: use.thumb ? path.join(p.dir, use.thumb) : '',
+      duration: use.kind === 'video' ? Number(use.params?.duration) || null : null,
+      narration: s.narration || '', voice: ready ? Number(s.voice.duration) || null : null,
+    });
   }
-  return { items, skipped, ffmpeg: !!deps.findFfmpeg() };
+  return { items, skipped, voiceMissing, ffmpeg: !!deps.findFfmpeg() };
 }
-const composing = new Map(); // composeId -> 子进程控制
-// transition：none / fade（每段开头结尾淡入淡出）；subtitles：none / title（画面下方显示分镜名称）；
-// music：背景音乐文件（循环或截断到视频长度，结尾淡出，和原声混在一起），musicVolume 0～1
-async function compose(id, { shotIds, aspect = '16:9', imageSec = 3, transition = 'none', subtitles = 'none', music = '', musicVolume = 0.35 } = {}) {
+const composing = new Map(); // composeId -> AbortController
+/**
+ * 合成成片（用 videoedit 剪辑引擎）：
+ * - 每个分镜一段；有配音的按配音长短决定这段多长（视频比配音短就停在最后一帧），字幕跟着配音一句句出
+ * - 图片慢慢推近 / 平移（motion）；画面比例和成片不一样时用同一画面的模糊版铺底（background=blur）
+ * - 顶部系列名（title）、片尾字卡（endCard / endSub）、淡入淡出、背景音乐（有人声时自动压低）
+ * subtitles：voice 台词字幕（默认）/ title 分镜名 / none
+ */
+async function compose(id, opts = {}) {
+  const { shotIds, aspect = '16:9', imageSec = 3, transition = 'fade', subtitles = 'voice', music = '', musicVolume = 0.3, title = '', endCard = '', endSub = '', motion = true, background = 'blur' } = opts;
   const ff = deps.findFfmpeg();
   if (!ff) return { error: 'no_ffmpeg' };
   const p = get(id);
   const plan = composePlan(id, shotIds);
   if (plan.items.length < 1) return { error: T('canvasComposeEmpty') };
   const [W, H] = COMPOSE_SIZE[aspect] || COMPOSE_SIZE['16:9'];
+  const portrait = H > W;
   const sec = Math.max(1, Math.min(60, Number(imageSec) || 3));
   const cid = newId('c');
   const file = path.join('exports', `${deps.lang() === 'en' ? 'video' : '合成'}-${stamp()}.mp4`);
@@ -599,75 +699,61 @@ async function compose(id, { shotIds, aspect = '16:9', imageSec = 3, transition 
   const rec = { id: cid, status: 'running', progress: 0, file, aspect, shots: plan.items.map((x) => x.id), createdAt: Date.now(), transition, subtitles, ...(musicFile ? { music: path.basename(musicFile) } : {}) };
   p.data.composes.unshift(rec);
   save(p);
-  const work = path.join(p.dir, 'exports', `.tmp-${cid}`);
+  const ac = new AbortController();
+  composing.set(cid, ac);
+  const imgAr = async (f) => {
+    const i = await videoedit.probe(ff, f);
+    return i.width && i.height ? i.width / i.height : null;
+  };
   (async () => {
     try {
-      fs.mkdirSync(work, { recursive: true });
-      // 每段先统一成同样的尺寸、帧率、音频格式（比例不同的加黑边，不裁切），最后无损拼接
-      const baseVf = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p`;
-      // 字幕：要 ffmpeg 能画字、系统里有中文字体，否则这次不加并记一句提示
-      let font = '';
-      if (subtitles === 'title') {
-        font = (await canDrawText(ff)) ? subtitleFont() : '';
-        if (!font) rec.warning = T('canvasSubSkipped');
+      const clips = [];
+      for (const it of plan.items) {
+        const s = p.data.shots.find((x) => x.id === it.id);
+        const v = voiceReady(p, s) ? s.voice : null;
+        // 图片和成片比例差不多：铺满（不留边）；差得多：完整显示 + 模糊背景
+        const ar = it.kind === 'image' ? await imgAr(it.path) : null;
+        const fill = ar && Math.abs(ar - W / H) / (W / H) < 0.12;
+        clips.push({
+          src: it.path,
+          fit: fill ? 'cover' : 'contain',
+          ...(it.kind === 'image' && !v ? { duration: sec } : {}),
+          ...(v ? { voice: path.join(p.dir, v.file) } : {}),
+          ...(v && subtitles === 'voice' && v.srt ? { srt: path.join(p.dir, v.srt) } : {}),
+          ...(subtitles === 'title' ? { subtitle: it.title } : {}),
+          // 没配音、也没字幕选项时，有台词就把台词当字幕
+          ...(subtitles === 'voice' && !v && s.narration?.trim() ? { subtitle: s.narration.trim() } : {}),
+        });
       }
-      const segs = [];
-      let total = 0;
-      for (let i = 0; i < plan.items.length; i++) {
-        if (rec.status === 'cancelled') throw new Error('cancelled');
-        const it = plan.items[i];
-        const out = path.join(work, `seg${String(i).padStart(3, '0')}.mp4`);
-        const dur = it.kind === 'image' ? sec : (await mediaDuration(ff, it.path)) || Number(it.duration) || 5;
-        total += dur;
-        let vf = baseVf;
-        if (font && it.title) {
-          const tf = path.join(work, `t${i}.txt`); // 文字放文件里，不用处理各种转义
-          fs.writeFileSync(tf, it.title);
-          // 字号按画面短边算（竖屏也不会太大）；白字加半透明黑底，任何画面上都看得清
-          const fs_ = Math.round(Math.min(W, H) * 0.065);
-          vf += `,drawtext=fontfile=${filterPath(font)}:textfile=${filterPath(tf)}:fontsize=${fs_}:fontcolor=white:box=1:boxcolor=black@0.45:boxborderw=${Math.round(fs_ * 0.35)}:x=(w-text_w)/2:y=h-text_h-${Math.round(H * 0.08)}`;
-        }
-        const fd = Math.min(0.4, dur / 4);
-        if (transition === 'fade' && dur > 0.5) vf += `,fade=t=in:st=0:d=${fd},fade=t=out:st=${(dur - fd).toFixed(3)}:d=${fd}`;
-        const af = transition === 'fade' && dur > 0.5 ? ['-af', `afade=t=in:st=0:d=${fd},afade=t=out:st=${(dur - fd).toFixed(3)}:d=${fd}`] : [];
-        const enc = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-shortest', out];
-        if (it.kind === 'image') {
-          await runFfmpeg(ff, ['-y', '-loop', '1', '-t', String(sec), '-i', it.path, '-f', 'lavfi', '-t', String(sec), '-i', 'anullsrc=r=44100:cl=stereo', '-vf', vf, ...af, '-map', '0:v', '-map', '1:a', ...enc]);
-        } else if (await hasAudio(ff, it.path)) {
-          await runFfmpeg(ff, ['-y', '-i', it.path, '-vf', vf, ...af, '-map', '0:v:0', '-map', '0:a:0', ...enc.filter((x) => x !== '-shortest')]);
-        } else {
-          await runFfmpeg(ff, ['-y', '-i', it.path, '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-vf', vf, ...af, '-map', '0:v:0', '-map', '1:a', ...enc]);
-        }
-        segs.push(out);
-        rec.progress = Math.round(((i + 1) / (plan.items.length + (musicFile ? 2 : 1))) * 100);
-        save(p);
-      }
-      const listFile = path.join(work, 'list.txt');
-      fs.writeFileSync(listFile, segs.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
-      // 拼接时重新编码一次（很快，十几秒的片子不到 1 秒）：直接 -c copy 拼接时，图片段后面接 AI 视频段，
-      // 图片段只剩第一帧、后面被视频顶上，片尾多出一段黑屏（时间戳对不上）
-      const joinArgs = (out) => ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', out];
-      if (!musicFile) await runFfmpeg(ff, joinArgs(path.join(p.dir, file)));
-      else {
-        // 先拼好，再混背景音乐：音乐循环到够长、按视频长度截断，结尾 2 秒淡出；原声保留
-        const joined = path.join(work, 'joined.mp4');
-        await runFfmpeg(ff, joinArgs(joined));
-        rec.progress = Math.round((plan.items.length / (plan.items.length + 2)) * 100) + 5;
-        save(p);
-        const vol = Math.max(0, Math.min(1, Number(musicVolume) || 0.35)).toFixed(2);
-        const fadeAt = Math.max(0, total - 2).toFixed(2);
-        const mix = (norm) => [`[1:a]volume=${vol},afade=t=out:st=${fadeAt}:d=2[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=0${norm ? ':normalize=0' : ''}[a]`];
-        const args = (norm) => ['-y', '-i', joined, '-stream_loop', '-1', '-i', musicFile, '-filter_complex', ...mix(norm), '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-shortest', '-movflags', '+faststart', path.join(p.dir, file)];
-        // 老版本 ffmpeg 不认 normalize 参数：去掉再试一次
-        await runFfmpeg(ff, args(true)).catch(() => runFfmpeg(ff, args(false)));
-      }
+      if (String(endCard || '').trim()) clips.push({ card: { text: String(endCard).trim().slice(0, 60), sub: String(endSub || '').trim().slice(0, 80) }, duration: 2.5, title: '' });
+      const spec = {
+        output: path.join(p.dir, file),
+        size: `${W}x${H}`,
+        background: background === 'black' ? 'black' : 'blur',
+        motion: motion ? 'auto' : 'none',
+        transition: transition === 'fade' ? 'fade' : 'none',
+        ...(String(title || '').trim() ? { title: { text: String(title).trim().slice(0, 30), y: Math.round(H * (portrait ? 0.065 : 0.05)), size: Math.round(Math.min(W, H) * (portrait ? 0.07 : 0.06)) } } : {}),
+        subtitle_style: { style: 'outline', size: Math.round(Math.min(W, H) * (portrait ? 0.062 : 0.052)), y: Math.round(H * (portrait ? 0.86 : 0.92)) },
+        ...(musicFile ? { music: { src: musicFile, volume: Math.max(0, Math.min(1, Number(musicVolume) || 0.3)) } } : {}),
+        clips,
+      };
+      const r = await videoedit.render(spec, {
+        ff,
+        root: p.dir,
+        signal: ac.signal,
+        onProgress: (pct) => {
+          rec.progress = Math.min(99, Math.round(pct));
+          save(p);
+        },
+      });
+      if (r.warnings?.length) rec.warning = r.warnings.join('；');
       const mb = (fs.statSync(path.join(p.dir, file)).size / 1048576).toFixed(1);
-      Object.assign(rec, { status: 'done', progress: 100, mb, doneAt: Date.now() });
+      Object.assign(rec, { status: 'done', progress: 100, mb, seconds: +Number(r.duration || 0).toFixed(1), doneAt: Date.now() });
       deps.notifyDone(T('canvasComposeDoneTitle'), T('canvasComposeDoneBody', { name: p.data.name, mb }), p.data.id);
     } catch (e) {
-      Object.assign(rec, { status: rec.status === 'cancelled' ? 'cancelled' : 'failed', error: String(e.message || e).slice(0, 300) });
+      Object.assign(rec, { status: rec.status === 'cancelled' || ac.signal.aborted ? 'cancelled' : 'failed', error: String(e.message || e).slice(0, 300) });
     } finally {
-      fs.rmSync(work, { recursive: true, force: true });
+      composing.delete(cid);
       save(p);
     }
   })();
@@ -678,6 +764,7 @@ function cancelCompose(id, cid) {
   const rec = p.data.composes.find((x) => x.id === cid);
   if (rec && rec.status === 'running') {
     rec.status = 'cancelled';
+    composing.get(cid)?.abort();
     save(p);
   }
   return true;
@@ -721,16 +808,36 @@ function aiSummary(id) {
   const p = get(id);
   const d = p.data;
   const rows = d.shots.map((s, i) => {
-    const vi = s.versions.find((x) => x.id === s.adopted.image);
-    const vv = s.versions.find((x) => x.id === s.adopted.video);
+    const vi = s.versions.find((x) => x.id === s.adopted.image && x.status === 'done');
+    const vv = s.versions.find((x) => x.id === s.adopted.video && x.status === 'done');
     const run = s.versions.filter((x) => x.status === 'running').map((x) => x.kind);
-    return `${i + 1}. [${s.id}] ${s.title}  ${T('canvasMode')}:${s.mode}\n   ${T('canvasImage')}: ${s.image.prompt || '—'}  (${s.image.aspect}${vi ? ', ' + T('canvasHasAdopted') : ''})\n   ${T('canvasVideo')}: ${s.video.prompt || '—'}  (${s.video.resolution}, ${s.video.duration}s, ${s.video.aspect}${vv ? ', ' + T('canvasHasAdopted') : ''})${run.length ? '\n   ' + T('canvasRunningKinds', { k: run.join('/') }) : ''}`;
+    const fail = s.versions.find((x) => x.status === 'failed' && !s.versions.some((y) => y.kind === x.kind && y.status === 'done'));
+    const refs = (k) => s[k].refs.map((r) => (r.type === 'shot' ? `#${d.shots.findIndex((x) => x.id === r.id) + 1}` : T('canvasAsset'))).join(',');
+    const vo = s.voice;
+    const voice = !s.narration?.trim() ? '' : voiceReady(p, s) ? `${T('canvasVoiceDone', { sec: vo.duration })} ${path.join(p.dir, vo.file)}` : vo?.status === 'running' ? T('canvasVoiceRunning') : vo?.status === 'failed' ? T('canvasVoiceFailedShort', { e: vo.error || '' }) : T('canvasVoiceNone');
+    return [
+      `${i + 1}. [${s.id}] ${s.title}  ${T('canvasMode')}:${s.mode}`,
+      `   ${T('canvasImage')}: ${s.image.prompt || '—'}  (${s.image.aspect}${s.image.refs.length ? ', ' + T('canvasRefsShort', { r: refs('image') }) : ''})${vi ? `\n     ${T('canvasAdoptedFile')}: ${path.join(p.dir, vi.file)}` : ''}`,
+      `   ${T('canvasVideo')}: ${s.video.prompt || '—'}  (${s.video.resolution}, ${s.video.duration}s, ${s.video.aspect}${s.video.refs.length ? ', ' + T('canvasRefsShort', { r: refs('video') }) : ''})${vv ? `\n     ${T('canvasAdoptedFile')}: ${path.join(p.dir, vv.file)}` : ''}`,
+      s.narration?.trim() ? `   ${T('canvasNarration')}: ${s.narration.trim()}  [${voice}]` : '',
+      run.length ? '   ' + T('canvasRunningKinds', { k: run.join('/') }) : '',
+      fail ? `   ${T('canvasLastFailed', { k: fail.kind, e: String(fail.error || '').slice(0, 120) })}` : '',
+    ].filter(Boolean).join('\n');
   });
-  return `${T('canvasProject')}: ${d.name} [${d.id}]\n${T('canvasFolder')}: ${p.dir}\n${T('canvasAssetsCount', { n: d.assets.length })}\n\n${rows.join('\n') || T('canvasNoShots')}`;
+  const last = d.composes.find((c) => c.status === 'done');
+  return [
+    `${T('canvasProject')}: ${d.name} [${d.id}]`,
+    `${T('canvasFolder')}: ${p.dir}`,
+    `${T('canvasAssetsCount', { n: d.assets.length })}  ${T('canvasVoiceCfg', { v: d.voiceCfg.voice })}`,
+    last ? `${T('canvasLastCompose')}: ${path.join(p.dir, last.file)}` : '',
+    '',
+    rows.join('\n') || T('canvasNoShots'),
+  ].filter((x, i) => x || i === 4).join('\n');
 }
 
 module.exports = {
   init, root, list, create, open, rename, remove, addShot, updateShot, deleteShots, reorder, adopt, deleteVersion,
   importAssets, deleteAsset, assetAsVersion, quote, generate, retrySave, resume, composePlan, compose, cancelCompose, deleteCompose,
+  setVoiceCfg, voiceQuote, generateVoices, voiceReady,
   exportAdopted, aiSummary, IMAGE_ASPECTS, VIDEO_ASPECTS, VIDEO_RES,
 };

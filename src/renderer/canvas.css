@@ -223,3 +223,33 @@ body.canvas-on .maincol, body.canvas-on #sidePane { display: none !important; }
 .cvm-mn { flex: 1; min-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cvm-vol { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; }
 .cvm-vol input { width: 110px; }
+
+/* ---------- 台词 / 配音 ---------- */
+.cvc-line { display: flex; align-items: center; gap: 6px; margin: 6px 10px 0; padding: 5px 8px; border-radius: 8px; background: var(--tool-bg); font-size: 12px; color: var(--text-soft); min-width: 0; }
+.cvc-line .cvc-mic { flex: none; font-size: 11px; }
+.cvc-line .cvc-lt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cvc-line .cvc-vt { flex: none; font-size: 11px; padding: 1px 6px; border-radius: 6px; background: var(--panel); color: var(--muted); }
+.cvc-line.done .cvc-vt { color: #1d7a3e; background: rgba(29, 122, 62, 0.1); }
+.cvc-line.running .cvc-vt { color: var(--accent); }
+.cvc-line.failed .cvc-vt, .cvc-line.stale .cvc-vt { color: #b45309; background: rgba(217, 119, 6, 0.12); }
+.cvp-line textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 64px; line-height: 1.55; }
+.cvp-voice { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; min-height: 30px; }
+.cvp-voice audio { height: 30px; flex: 1; min-width: 160px; }
+.cvp-voicing { font-size: 12.5px; color: var(--accent); }
+.cvp-err { font-size: 12px; color: var(--danger); flex-basis: 100%; }
+.cvv-list { max-height: 300px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; margin: 10px 0 6px; }
+.cvv-it { display: grid; grid-template-columns: 110px 1fr auto; gap: 10px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.cvv-it:last-child { border-bottom: none; }
+.cvv-it b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cvv-it span { color: var(--text-soft); line-height: 1.5; }
+.cvv-it i { font-style: normal; font-size: 11.5px; padding: 1px 7px; border-radius: 6px; white-space: nowrap; }
+.cvv-it i.need { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.cvv-it i.ok { color: #1d7a3e; background: rgba(29, 122, 62, 0.1); }
+.cvm-t small { display: block; font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
+.cvm-novoice { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.cvm-sw { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-soft); height: 32px; }
+.cvm-texts { margin-top: 2px; }
+
+.cvm-opts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cvm-opts .cvp-f > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cvm-texts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
