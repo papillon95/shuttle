@@ -4698,10 +4698,27 @@ function renderCheckinModal() {
   $('checkinGo').textContent = c.today ? T('checkinDone') : T('checkinGo', { n: fmtTok(todayReward) });
 }
 $('checkinBtn').onclick = async () => {
-  if (!checkin) await refreshCheckin();
+  // 每次打开都重新问服务器：可能已经在别的电脑 / 手机上签过了，或者已经过了零点
+  if (checkin) {
+    renderCheckinModal();
+    $('checkinModal').classList.remove('hidden');
+  }
+  await refreshCheckin();
+  if (!checkin) return;
   renderCheckinModal();
   $('checkinModal').classList.remove('hidden');
 };
+// 切回 Shuttle 时刷新签到状态（在别的设备签了、或者跨了天，按钮马上变过来）；最多 1 分钟问一次
+{
+  let lastCk = 0;
+  const again = () => {
+    if (!currentUser || document.hidden || Date.now() - lastCk < 60000) return;
+    lastCk = Date.now();
+    refreshCheckin();
+  };
+  window.addEventListener('focus', again);
+  document.addEventListener('visibilitychange', again);
+}
 $('checkinClose').onclick = () => $('checkinModal').classList.add('hidden');
 $('checkinModal').addEventListener('click', (e) => e.target === $('checkinModal') && $('checkinModal').classList.add('hidden'));
 $('checkinGo').onclick = async () => {
@@ -4711,6 +4728,7 @@ $('checkinGo').onclick = async () => {
     $('checkinGo').disabled = false;
     return showToast(errText(r), 'error');
   }
+  if (!r.ok) showToast(T('checkinAlready'), 'info'); // 今天已经在别的设备上签过了
   if (r.ok) {
     showToast(r.data.bonus ? T('checkinGotBonus', { n: fmtTok(r.data.reward), d: r.data.streak, bonus: fmtTok(r.data.bonus) }) : T('checkinGot', { n: fmtTok(r.data.reward) }), 'ok');
     if (r.data.quota) {
