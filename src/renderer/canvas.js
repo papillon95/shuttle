@@ -366,7 +366,7 @@
   function lineHtml(s) {
     const st = voiceState(s);
     if (st === 'none') return '';
-    const tag = { done: T('canvasVoiceSec', { n: s.voice.duration }), running: T('canvasVoicing'), failed: T('canvasVoiceFailedTag'), stale: T('canvasVoiceStale'), todo: T('canvasVoiceTodo') }[st];
+    const tag = { done: T('canvasVoiceSec', { n: s.voice?.duration ?? 0 }), running: T('canvasVoicing'), failed: T('canvasVoiceFailedTag'), stale: T('canvasVoiceStale'), todo: T('canvasVoiceTodo') }[st];
     return `<div class="cvc-line ${st}" title="${esc(s.narration)}"><span class="cvc-mic">🎙</span><span class="cvc-lt">${esc(s.narration.trim())}</span><span class="cvc-vt">${esc(tag)}</span></div>`;
   }
   function renderBoard() {
