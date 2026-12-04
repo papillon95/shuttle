@@ -23,6 +23,7 @@ const browser = require('./browser');
 const terminal = require('./terminal');
 const canvas = require('./canvas');
 const screenrec = require('./screenrec');
+const deskrec = require('./deskrec');
 const videoedit = require('./videoedit');
 const scheduler = require('./scheduler');
 const memory = require('./memory');
@@ -1755,12 +1756,15 @@ const SCREEN_RECORD_TOOL = {
       '录屏：录下 Shuttle 窗口（连同内置浏览器里的网页），或只录内置浏览器的网页，存成 MP4，用来做演示视频、操作教程、产品宣传的素材。只录本程序窗口，不录桌面和其他程序。' +
       'action=start 开始；录制期间照常用工具操作（在内置浏览器里打开页面、点击、输入、滚动……），每次调用工具都会自动记一个时间点；操作之间用 action=wait 停一两秒，观众才看得清。' +
       'action=mark 手动记时间点（如「开始演示搜索」）；action=stop 结束并生成视频，返回时长、尺寸和全部时间点（同时存成同名 .marks.json），之后用 video_edit 剪。' +
-      '默认这一轮回答结束时自动停止；要跨多轮录（比如让用户自己操作一段）就 until_stop=true，并提醒用户说「停止录屏」。',
+      '默认这一轮回答结束时自动停止；要跨多轮录（比如让用户自己操作一段）就 until_stop=true，并提醒用户说「停止录屏」。' +
+      '录整个屏幕或其他程序（area=screen / app）：你操作不了其他程序，一般是用户自己操作、你负责录和剪。开始前会弹框让用户确认（会录到屏幕上的所有内容），录制时屏幕顶上有「正在录屏」条和停止按钮；这种录制会一直录到用户点停止或你 action=stop，之后用 action=stop 拿到视频。macOS 第一次需要用户在系统设置里允许 Shuttle 录屏。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['start', 'mark', 'wait', 'stop', 'status'] },
-        area: { type: 'string', enum: ['window', 'browser'], description: 'start：window 整个窗口（默认），browser 只录内置浏览器的网页（演示网站时更干净）' },
+        action: { type: 'string', enum: ['start', 'mark', 'wait', 'stop', 'status', 'list'] },
+        area: { type: 'string', enum: ['window', 'browser', 'screen', 'app'], description: 'start：window 整个 Shuttle 窗口（默认）；browser 只录内置浏览器的网页（演示网站时更干净）；screen 整个屏幕；app 其他程序的某个窗口（用 app 填名字）' },
+        app: { type: 'string', description: 'area=app：要录的窗口，填程序名或窗口标题里的字（如「微信」「Excel」「Chrome」）；不确定先 action=list 看有哪些' },
+        screen: { type: 'number', description: 'area=screen：有多个显示器时录第几个（1 开始，默认主显示器）' },
         path: { type: 'string', description: 'start：保存路径（相对当前文件夹），默认 videos/录屏-时间.mp4' },
         fps: { type: 'number', description: 'start：每秒截几帧，2～15，默认 8（画面变化快时调高）' },
         max_secs: { type: 'number', description: 'start：最长录多少秒，默认 300，最多 1800，到了自动停止' },
@@ -1781,6 +1785,7 @@ const VIDEO_EDIT_TOOL = {
       'action=inspect：看一个视频（录屏、素材或成片）：抽帧拼成一张带时间的缩略图给你看，并列出黑屏、没声音、画面长时间不动的时间段；可用 start/end 只看一段、count 抽几帧（最多 30）。剪之前先用它弄清楚录屏里每段在干什么、哪里是没用的等待画面。' +
       'action=render：按剪辑单出成片。clips 按顺序拼接，每个片段：src 视频或图片；start/end 截取（秒）；crop {x,y,w,h} 裁出画面的一部分（素材像素，放大局部）；speed 变速（0.25～16，等待画面可以 4～8 倍）；duration 强制时长（图片默认 3 秒）；box {x,y,w,h} 放进成片的哪块区域（不填 = 全屏；竖版里放横版录屏常用）；fit contain 完整显示（默认）/ cover 铺满裁切；subtitle 这一段的字幕；voice 配音文件（片段自动加长到盖住配音，fit=speed 时改速度让画面正好和配音一样长）；srt 这段配音的字幕（text_to_speech 打开 subtitles 生成的 .srt）；title 这段单独的标题（"" 表示这段不要标题）；mute 去掉原声；transition fade 淡入淡出。' +
       '整片：size 9:16（默认）/16:9/1:1/4:5/3:4/4:3 或 1080x1920；background 背景色（#1b1f2a）或背景图；title 整片顶部标题（文字或 {text,y,size,color}）；box 所有片段默认放的区域；transition fade；subtitle_style {size,y（字幕底部位置）,color}；voiceover {src,srt,delay} 整片配音 + 字幕；music {src,volume（默认 0.25）} 背景音乐（循环、结尾淡出）。' +
+      '构图：素材和成片比例不同时（比如竖版里放网页录屏），先用 inspect 看清有内容的区域，用 crop 只裁这块再放大，让主体占满画面宽度；别把整页原样缩小放进去，留下大片空白，文字也会小得看不清。' +
       '做法：先定脚本和配音（text_to_speech，subtitles=true），再按配音长度安排画面。render 完会自动抽帧给你看并报告问题：一定要逐格对照剪辑意图检查（片段内容对不对、字幕有没有挡住重要内容、配音和画面对不对得上、有没有黑屏或长时间不动），有问题改剪辑单重新 render，没问题再交给用户。action=probe 只读时长、尺寸、有没有声音。',
     parameters: {
       type: 'object',
@@ -4263,6 +4268,75 @@ const recMarkLabel = (name, args) => {
   const v = ['url', 'text', 'query', 'selector', 'ref', 'command', 'path', 'label', 'action'].map((k) => args?.[k]).find((x) => typeof x === 'string' && x.trim());
   return `${name}${v ? ' ' + String(v).replace(/\s+/g, ' ').slice(0, 80) : ''}`;
 };
+function recResultText(r, root) {
+  const marks = r.marks.slice(-200).map((m) => `- ${m.t.toFixed(1)}s ${m.label}`);
+  const br = r.browserRect;
+  return [
+    r.frames == null ? T('recDoneDesk', { path: r.abs, sec: r.duration.toFixed(1), w: r.width, h: r.height }) : T('recDone', { path: r.abs, sec: r.duration.toFixed(1), w: r.width, h: r.height, n: r.frames }),
+    r.source ? T('recDeskSource', { name: r.source }) : '',
+    br ? T('recBrowserRect', { x: br.x, y: br.y, w: br.w, h: br.h }) : '',
+    marks.length ? T('recMarks') : '',
+    ...marks,
+    T('recMarksFile', { path: relOf(root, r.marksFile) }),
+  ].filter(Boolean).join('\n');
+}
+/** 录整个屏幕 / 其他程序的窗口：先确认（会录到屏幕上所有内容），再开始；一直录到用户点停止或 AI stop */
+async function startDesktopRecording(args, root, callId) {
+  if (screenrec.isRecording()) return T('recAlready');
+  const { ff, error } = await ensureFfmpeg();
+  if (error) return T('errorPrefix') + error;
+  let perm = deskrec.permission();
+  if (perm === 'denied' || perm === 'restricted') {
+    const r = await uiDialog({ kind: 'warning', title: T('recDeskPermTitle'), message: T('recDeskPermBody'), okText: T('recDeskOpenSettings') });
+    if (r.ok) deskrec.openPermissionSettings();
+    return T('recDeskNoPermission');
+  }
+  let list;
+  try {
+    list = await deskrec.listSources(); // macOS 第一次会在这里弹系统授权
+  } catch (e) {
+    return T('errorPrefix') + T('recFailed', { err: e.message });
+  }
+  perm = deskrec.permission();
+  if (perm !== 'granted' && process.platform === 'darwin') return T('recDeskNoPermission');
+  let source;
+  if (args.area === 'screen') {
+    const screens = list.filter((x) => x.kind === 'screen');
+    const n = Math.round(Number(args.screen) || 0);
+    source = n >= 1 ? screens[n - 1] : screens.find((x) => x.primary) || screens[0];
+    if (!source) return T('errorPrefix') + T('recDeskNoScreen');
+  } else {
+    const q = String(args.app || '').trim().toLowerCase();
+    const wins = list.filter((x) => x.kind === 'window');
+    if (!q) return T('recDeskNeedApp', { list: wins.slice(0, 30).map((x) => x.name).join('、') });
+    source = wins.find((x) => x.name.toLowerCase() === q) || wins.find((x) => x.name.toLowerCase().includes(q));
+    if (!source) return T('recDeskNoApp', { q: args.app, list: wins.slice(0, 30).map((x) => x.name).join('、') });
+  }
+  const what = source.kind === 'screen' ? T('recDeskWhatScreen') : T('recDeskWhatApp', { name: source.name });
+  // 不管审批设置，每次都要用户点头：会录到屏幕上的所有内容
+  const ok = await uiDialog({ kind: 'warning', title: T('recDeskConfirmTitle', { what }), message: T(source.kind === 'screen' ? 'recDeskConfirmScreen' : 'recDeskConfirmApp'), okText: T('recDeskStart') });
+  if (!ok.ok) return T('recDeskDeclined');
+  let rel = String(args.path || `videos/${lang === 'en' ? 'recording' : '录屏'}-${fileStamp()}.mp4`).replace(/^\/+/, '');
+  if (!/\.mp4$/i.test(rel)) rel += '.mp4';
+  const abs = tools.safePath(root, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  const conv = runCtx.getStore()?.conv;
+  const onAutoStop = (p) => {
+    send({ type: 'toast', kind: 'info', text: T('recEncoding'), convId: null });
+    p.then((x) => {
+      if (!x || x.discarded) return;
+      // 用户在别的程序里点了停止：把 Shuttle 叫回前面，告诉他录好了
+      if (win && !win.isDestroyed()) (win.isMinimized() && win.restore(), win.show());
+      send({ type: 'toast', kind: 'ok', text: T('recDeskSaved', { path: x.abs }), convId: null });
+    }).catch((e) => send({ type: 'toast', kind: 'error', text: T('recFailed', { err: e.message }), convId: null }));
+  };
+  try {
+    await screenrec.startDesktop({ source, out: abs, ff, maxSecs: args.max_secs || 600, convId: conv?.id, fps: args.fps, onAutoStop, info: { what, stopText: T('recBadgeStop') } });
+  } catch (e) {
+    return T('errorPrefix') + T('recFailed', { err: /capture_(timeout|failed)|NotAllowed|Permission/i.test(e.message) ? T('recDeskCaptureFailed') : e.message });
+  }
+  return T('recDeskStarted', { what, path: relOf(root, abs), max: Math.round((args.max_secs || 600) / 60) });
+}
 async function screenRecordTool(args, root, callId, signal) {
   const a = args.action;
   if (a === 'status') {
@@ -4281,6 +4355,15 @@ async function screenRecordTool(args, root, callId, signal) {
     const m = screenrec.mark(args.label);
     return m ? T('recMarked', { t: m.t.toFixed(1), label: m.label }) : T('recNotRecording');
   }
+  if (a === 'list') {
+    const perm = deskrec.permission();
+    if (perm === 'denied' || perm === 'restricted') return T('recDeskNoPermission');
+    const list = await deskrec.listSources();
+    const screens = list.filter((x) => x.kind === 'screen');
+    const wins = list.filter((x) => x.kind === 'window');
+    return [T('recDeskScreens', { n: screens.length }), ...screens.map((x, i) => `- ${i + 1}. ${x.name}${x.width ? ` ${x.width}x${x.height}` : ''}${x.primary ? ' ' + T('recDeskPrimary') : ''}`), T('recDeskWindows', { n: wins.length }), ...wins.slice(0, 60).map((x) => `- ${x.name}`)].join('\n');
+  }
+  if (a === 'start' && (args.area === 'screen' || args.area === 'app')) return startDesktopRecording(args, root, callId);
   if (a === 'start') {
     if (screenrec.isRecording()) return T('recAlready');
     const { ff, error } = await ensureFfmpeg();
@@ -4301,7 +4384,11 @@ async function screenRecordTool(args, root, callId, signal) {
     return T('recStarted', { path: relOf(root, abs), max: r.maxSecs, area: T(area === 'browser' ? 'recAreaBrowser' : 'recAreaWindow') });
   }
   if (a === 'stop') {
-    if (!screenrec.status()) return T('recNotRecording');
+    if (!screenrec.status()) {
+      // 用户已经点了屏幕上的「停止」：把那次的结果交给 AI
+      const l = screenrec.takeLast();
+      return l ? recResultText(l, root) : T('recNotRecording');
+    }
     send({ type: 'status', text: T('recEncoding') });
     let r;
     try {
@@ -4309,12 +4396,11 @@ async function screenRecordTool(args, root, callId, signal) {
     } catch (e) {
       return T('errorPrefix') + T('recFailed', { err: /no_browser_frames/.test(e.message) ? T('recNoBrowserFrames') : e.message });
     }
+    screenrec.takeLast();
     send({ type: 'video', callId, path: r.abs, plain: true });
-    const marks = r.marks.slice(-200).map((m) => `- ${m.t.toFixed(1)}s ${m.label}`);
-    const br = r.browserRect;
-    return [T('recDone', { path: r.abs, sec: r.duration.toFixed(1), w: r.width, h: r.height, n: r.frames }), br ? T('recBrowserRect', { x: br.x, y: br.y, w: br.w, h: br.h }) : '', marks.length ? T('recMarks') : '', ...marks, T('recMarksFile', { path: relOf(root, r.marksFile) })].filter(Boolean).join('\n');
+    return recResultText(r, root);
   }
-  return T('errorPrefix') + 'action: start / mark / wait / stop / status';
+  return T('errorPrefix') + 'action: start / mark / wait / stop / status / list';
 }
 /** 这一轮回答结束：没说要跨轮录的录屏自动停止 */
 function autoStopRecording(convId) {

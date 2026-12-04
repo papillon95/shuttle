@@ -9,11 +9,14 @@ const path = require('path');
 const crypto = require('crypto');
 const { nativeImage } = require('electron');
 const { runFfmpeg } = require('./ff');
+const deskrec = require('./deskrec');
+const { probe } = require('./videoedit');
 
 let rec = null; // 同一时间只录一个
+let last = null; // 最近一次录完的结果（用户点屏幕上的「停止」结束时，AI 之后还能拿到）
 
 const isRecording = () => !!rec && !rec.stopping;
-const status = () => (rec ? { recording: !rec.stopping, convId: rec.convId, secs: (Date.now() - rec.t0) / 1000, frames: rec.frames.length, area: rec.area, untilStop: rec.untilStop } : null);
+const status = () => (rec ? { recording: !rec.stopping, convId: rec.convId, secs: (Date.now() - rec.t0) / 1000, frames: rec.frames.length, area: rec.area, untilStop: rec.untilStop, source: rec.source?.name } : null);
 
 /** 把网页截图贴到窗口截图的对应位置（两张图都是本机原生像素格式，按行复制） */
 function composite(main, web, rect, scale) {
@@ -100,6 +103,39 @@ function start({ win, browserCapture, browserRelease, out, ff, area = 'window', 
   return { out, area: rec.area, maxSecs: rec.maxSecs };
 }
 
+/**
+ * 录整个屏幕 / 其他程序的窗口（deskrec.js）：source 是 deskrec.listSources 里的一项。
+ * 默认一直录到 stop（用户在别的程序里操作，AI 这一轮早就回答完了）；用户点屏幕上的「停止」也会结束。
+ */
+async function startDesktop({ source, out, ff, maxSecs = 600, convId, untilStop = true, onAutoStop, info, fps = 15 }) {
+  if (rec) throw new Error('already_recording');
+  const framesDir = fs.mkdtempSync(path.join(path.dirname(out), '.rec-'));
+  const r = (rec = {
+    desktop: true, source, out, ff, framesDir, convId, untilStop, onAutoStop,
+    area: source.kind === 'screen' ? 'screen' : 'app',
+    webm: path.join(framesDir, 'raw.webm'),
+    maxSecs: Math.max(5, Math.min(3600, Number(maxSecs) || 600)),
+    t0: Date.now(), frames: [], marks: [],
+  });
+  try {
+    await deskrec.start({ source, file: r.webm, fps: Math.max(5, Math.min(30, Number(fps) || 15)), info, onBadgeStop: () => r.onAutoStop?.(stop()) });
+  } catch (e) {
+    fs.rmSync(framesDir, { recursive: true, force: true });
+    if (rec === r) rec = null;
+    throw e;
+  }
+  r.t0 = Date.now();
+  r.timer = setTimeout(() => r.onAutoStop?.(stop()), r.maxSecs * 1000);
+  return { out, area: r.area, maxSecs: r.maxSecs };
+}
+
+/** 取最近一次还没交给 AI 的录屏结果（只取一次） */
+function takeLast() {
+  const x = last;
+  last = null;
+  return x;
+}
+
 /** 打个时间点（剪辑时按它找片段） */
 function mark(label) {
   if (!rec || rec.stopping) return null;
@@ -121,6 +157,20 @@ function stop({ discard = false } = {}) {
   r.stopping = (async () => {
     const end = (Date.now() - r.t0) / 1000;
     try {
+      if (r.desktop) {
+        const bytes = await deskrec.stop();
+        if (discard) return { discarded: true };
+        if (!bytes) throw new Error('no_frames');
+        fs.mkdirSync(path.dirname(r.out), { recursive: true });
+        // 画面没变化时系统不发新帧：补齐到 30 帧/秒，末尾补帧再按真实时长截断
+        await runFfmpeg(r.ff, ['-y', '-i', r.webm, '-vf', `scale=trunc(iw/2)*2:trunc(ih/2)*2,tpad=stop_mode=clone:stop_duration=5,fps=30,format=yuv420p`, '-t', end.toFixed(3), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-movflags', '+faststart', r.out]);
+        const info = await probe(r.ff, r.out);
+        const marksFile = r.out.replace(/\.mp4$/i, '') + '.marks.json';
+        fs.writeFileSync(marksFile, JSON.stringify({ duration: +end.toFixed(2), width: info.width, height: info.height, source: r.source.name, marks: r.marks }, null, 1));
+        const res = { abs: r.out, duration: end, frames: null, width: info.width, height: info.height, browserRect: null, source: r.source.name, marks: r.marks, marksFile };
+        last = res;
+        return res;
+      }
       if (discard) return { discarded: true };
       if (!r.frames.length) throw new Error(r.area === 'browser' ? 'no_browser_frames' : `no_frames${r.lastError ? ': ' + r.lastError : ''}`);
       // 按真实时间：每帧显示到下一帧出现为止，最后一帧显示到停止时
@@ -143,7 +193,9 @@ function stop({ discard = false } = {}) {
       const marksFile = r.out.replace(/\.mp4$/i, '') + '.marks.json';
       const browserRect = r.area === 'window' ? r.browserRect || null : null;
       fs.writeFileSync(marksFile, JSON.stringify({ duration: +end.toFixed(2), width: W, height: H, ...(browserRect ? { browserRect } : {}), marks: r.marks }, null, 1));
-      return { abs: r.out, duration: end, frames: r.frames.length, width: W, height: H, browserRect, marks: r.marks, marksFile };
+      const res = { abs: r.out, duration: end, frames: r.frames.length, width: W, height: H, browserRect, marks: r.marks, marksFile };
+      last = res;
+      return res;
     } finally {
       fs.rmSync(r.framesDir, { recursive: true, force: true });
       if (rec === r) rec = null;
@@ -152,4 +204,4 @@ function stop({ discard = false } = {}) {
   return r.stopping;
 }
 
-module.exports = { start, stop, mark, status, isRecording };
+module.exports = { start, startDesktop, stop, mark, status, isRecording, takeLast };
