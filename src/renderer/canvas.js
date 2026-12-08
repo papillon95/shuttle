@@ -1152,6 +1152,23 @@
     const [qs, qa] = await Promise.all([call('produceQuote', cv.p.id, { stage: 'sample' }), call('produceQuote', cv.p.id, { stage: 'all' })]);
     if (!qs || !qa) return;
     if (qa.error) return showToast(qa.error);
+    // 要做的都做好了（报价是 0）：不再让人在两个「0 额度」的选项里选，直接问要不要合成成片（本机合成，不扣额度）
+    const doneShot = (s) => s.versions.some((v) => (v.id === s.adopted.video || v.id === s.adopted.image) && v.status === 'done');
+    const blank = qa.targets.map((id) => cv.p.shots.find((s) => s.id === id)).filter((s) => s && !doneShot(s));
+    if (!qa.total && blank.length < qa.targets.length) {
+      const ok = await showModal(
+        `<h3>${esc(T('canvasProduceBtn'))}</h3><p class="cvpd-done">${esc(T('canvasPDAllDone', { n: qa.targets.length - blank.length }))}</p>
+         ${blank.length ? `<p class="cvq-note">${esc(T('canvasPDBlank', { list: blank.map((s) => s.title).join('、') }))}</p>` : ''}
+         <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="primary" data-ok>${esc(T('canvasPDComposeNow'))}</button></div>`,
+      );
+      if (!ok) return;
+      // 合成按钮按当前勾选的镜头合成；这里是「全部」，先清掉勾选（合成按钮一点下去就读完勾选了）
+      const sel = cv.sel;
+      cv.sel = [];
+      $('cvCompose').click();
+      cv.sel = sel;
+      return;
+    }
     // 已经有做好的视频（样片看过了）：默认做全片
     const hasVideo = cv.p.shots.some((s) => s.versions.some((v) => v.kind === 'video' && v.status === 'done'));
     let stage = prefer || (hasVideo ? 'all' : 'sample');

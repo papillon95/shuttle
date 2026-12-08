@@ -248,6 +248,16 @@ try {
       const p = (await window.api.canvasCall('open', '${pid}')).data; const s = p.shots[0]; const adoptedOld = !!window.__cmpId && s.adopted.image === window.__cmpId;
       return (cols === 2 && /重新生成|Regenerate/.test(gen) && /约|about/.test(gen) && adoptedOld) || { cols, gen, adoptedOld };`);
   });
+  await check('画布：镜头都做好了时一键出片只问要不要合成（不扣额度），点了打开合成窗口', async () => {
+    await run(`const p = (await window.api.canvasCall('open', '${pid}')).data; await window.api.canvasCall('updateShot', '${pid}', p.shots[1].id, { narration: '' }); // 去掉上一项写的台词：不然要配音，不算「都做好了」
+      await canvasUI.open('${pid}'); await new Promise(r => setTimeout(r, 300));
+      document.getElementById('cvProduce').click(); for (let i = 0; i < 40 && !document.querySelector('#cvModalBox .cvpd-done'); i++) await new Promise(r => setTimeout(r, 150)); return true`);
+    await shot('produce-all-done');
+    return run(`const box = document.getElementById('cvModalBox'); const done = !!box.querySelector('.cvpd-done'); const opts = box.querySelectorAll('.cvpd-opt').length; const blank = /二/.test(box.textContent);
+      box.querySelector('[data-ok]').click(); for (let i = 0; i < 40 && !document.querySelector('#cvModalBox select, #cvModalBox .cvc-opt, #cvModalBox input'); i++) await new Promise(r => setTimeout(r, 150));
+      const composeOpen = !document.getElementById('cvModal').classList.contains('hidden'); document.querySelector('#cvModalBox [data-close]')?.click(); await new Promise(r => setTimeout(r, 150));
+      return (done && opts === 0 && blank && composeOpen) || { done, opts, blank, composeOpen };`);
+  });
   await check('画布：设置盖在上面时 Esc 只关设置', () =>
     run(`openSettings('about'); await new Promise(r => setTimeout(r, 200)); document.activeElement?.blur();
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); await new Promise(r => setTimeout(r, 150));

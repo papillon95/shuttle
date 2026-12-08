@@ -140,6 +140,7 @@ if (DRY) {
     '打补丁、签名、上传，更新版本清单',
     '下载线上补丁，核对 SHA-256 和签名',
     ...(mode === 'full' ? ['打 macOS（arm64 + x64）和 Windows x64 安装包', '上传安装包，写入版本表，更新清单里的下载地址（minShell 不变）'] : []),
+    '清理 COS 里的旧安装包和旧补丁（只留清单里在用的安装包、这次和上一个补丁；版本表记录不动）',
     `生成发布说明 dist/RELEASE-v${VERSION}.md`,
     `提交版本号并推送 master`,
     `同步公开仓库 main，打标签 v${VERSION}`,
@@ -238,6 +239,45 @@ if (mode === 'full') {
   );
   console.log(C.g(`  ✓ 清单里的下载地址已换成 ${VERSION}，minShell 仍是 ${m.minShell}`));
 }
+
+// ---------- 清理旧版本文件 ----------
+// 旧安装包、旧补丁放着没用还占空间（客户端只按清单下载当前这一个补丁）。只留：清单里在用的安装包、这次的补丁，
+// 再多留上一个补丁（刚好有人在拿旧清单下载，不至于下一半 404）。版本表里的记录不动。清理失败不影响发版
+await (async () => {
+  try {
+    const COS = (await import('cos-nodejs-sdk-v5')).default;
+    const cos = new COS({ SecretId: COS_ID, SecretKey: COS_KEY });
+    const B = { Bucket: BUCKET, Region: REGION };
+    const m = await (await fetch(`${BASE}${MANIFEST_KEY}?t=${Date.now()}`)).json();
+    if (m.version !== VERSION) return console.log(C.r(`  ! 线上清单是 ${m.version}，不是 ${VERSION}，跳过清理`));
+    const dirOf = (u) => new URL(u).pathname.slice(1).split('/').slice(0, 3).join('/') + '/';
+    const list = async (Prefix) => {
+      const out = [];
+      let Marker = '';
+      for (;;) {
+        const r = await new Promise((res, rej) => cos.getBucket({ ...B, Prefix, Marker, MaxKeys: 1000 }, (e, d) => (e ? rej(e) : res(d))));
+        out.push(...r.Contents);
+        if (r.IsTruncated !== 'true') return out;
+        Marker = r.NextMarker;
+      }
+    };
+    const patches = await list('shuttle/patches/');
+    const verOf = (k) => /^shuttle\/patches\/v(\d+\.\d+\.\d+)\//.exec(k)?.[1];
+    const prev = [...new Set(patches.map((o) => verOf(o.Key)).filter((v) => v && newer(VERSION, v)))].sort((a, b) => (newer(a, b) ? -1 : 1))[0];
+    const keep = [dirOf(m.patch.url), ...Object.values(m.full || {}).map(dirOf), ...(prev ? [`shuttle/patches/v${prev}/`] : [])];
+    const del = [...patches, ...(await list('shuttle/releases/'))].filter((o) => !keep.some((d) => o.Key.startsWith(d)));
+    if (!del.length) return console.log(C.d('  没有要清理的旧版本文件'));
+    let n = 0;
+    for (let i = 0; i < del.length; i += 500) {
+      const r = await new Promise((res, rej) => cos.deleteMultipleObject({ ...B, Objects: del.slice(i, i + 500).map((o) => ({ Key: o.Key })) }, (e, d) => (e ? rej(e) : res(d))));
+      n += (r.Deleted || []).length;
+    }
+    const mbs = del.reduce((a, o) => a + Number(o.Size), 0) / 1048576;
+    console.log(C.g(`  ✓ 清理了 ${n} 个旧版本文件（${mbs.toFixed(1)} MB），留着：${[...new Set(keep)].join('、')}`));
+  } catch (e) {
+    console.log(C.r(`  ! 清理旧版本文件失败（不影响发版）：${e.message}`));
+  }
+})();
 
 // ---------- 发布说明 ----------
 say('生成发布说明');
