@@ -1446,6 +1446,15 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 
 /* 回答中途插话：还没被 AI 看到时淡一点 */
 .msg.user.steer-pending { opacity: .55; }
+/* 运行中排队的消息（输入框上方） */
+.msg-queue { margin: 0 0 8px; border: 1px dashed var(--border); border-radius: 12px; background: var(--panel); padding: 6px 8px; font-size: 13px; }
+.msg-queue .mq-head { font-size: 12px; color: var(--muted); padding: 0 2px 4px; }
+.msg-queue .mq-item { display: flex; align-items: center; gap: 6px; padding: 4px 2px; opacity: .75; }
+.msg-queue .mq-item + .mq-item { border-top: 1px solid var(--border); }
+.msg-queue .mq-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.msg-queue .mq-text small { margin-left: 6px; color: var(--muted); }
+.msg-queue button { border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 4px; border-radius: 6px; }
+.msg-queue button:hover { color: var(--text); background: var(--hover, rgba(127,127,127,.12)); }
 /* 重新回答只在最新一条回复上；运行中不显示编辑 / 重新回答 */
 .reply-acts:not(.latest) .ra-regen, .reply-acts:not(.latest) .ra-model, body.busy .ra-regen, body.busy .ra-model, body.busy .ua-edit { display: none; }
 /* 在气泡里改写提问 */

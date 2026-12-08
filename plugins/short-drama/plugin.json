@@ -2,8 +2,8 @@
   "name": "short-drama",
   "displayName": "短剧 / 动画短片",
   "displayNameEn": "Short Drama",
-  "version": "0.1.0",
-  "description": "把一句想法做成有头有尾的短剧：先定剧本和角色，再出分镜和动态预览，满意了才花钱出视频。每一步都先给你看、报价，不自动重做。",
-  "descriptionEn": "Turn an idea into a short drama: script and characters first, then storyboard and an animatic preview; video only after you approve. Every paid step is priced up front and nothing is redone without asking.",
+  "version": "0.3.0",
+  "description": "把一句想法做成有头有尾的短剧：先定剧本和角色，再出分镜和 1 镜样片，满意了再一次做完全片。开工前一次报清价格，不自动重做。",
+  "descriptionEn": "Turn an idea into a short drama: script and characters first, then storyboard and a one-shot sample; the whole film is made in one go after you approve. Prices are shown once up front and nothing is redone without asking.",
   "author": "Shuttle"
 }

@@ -83,7 +83,7 @@ function normalize(d) {
     if (!MOTIONS.includes(s.motion)) s.motion = 'auto';
     s.hold = Math.max(0, Math.min(10, Number(s.hold) || 0));
     s.image = { prompt: '', aspect: '16:9', quality: 'standard', refs: [], ...(s.image || {}) };
-    s.video = { prompt: '', aspect: '16:9', resolution: '480p', duration: 5, refs: [], ...(s.video || {}) };
+    s.video = { prompt: '', aspect: '16:9', resolution: '720p', duration: 5, refs: [], ...(s.video || {}) };
     for (const k of ['image', 'video']) s[k].waitCast = cleanNames(s[k].waitCast);
     s.versions ||= [];
     s.adopted ||= {};
@@ -106,6 +106,8 @@ let emitTimers = new Map();
 function view(p) {
   const abs = (f) => (f ? path.join(p.dir, f) : '');
   const d = p.data;
+  // 排队的视频：第几位（服务器同时只做 2 条，其余排队，不算失败）
+  const queued = d.shots.flatMap((s) => s.versions.filter((v) => v.kind === 'video' && v.status === 'running' && v.phase === 'queued')).sort((a, b) => a.createdAt - b.createdAt).map((v) => v.id);
   return {
     ...d,
     dir: p.dir,
@@ -113,9 +115,10 @@ function view(p) {
     cast: d.cast.map((c) => ({ ...c, path: abs(d.assets.find((a) => a.id === c.asset)?.file) })),
     shots: d.shots.map((s) => ({
       ...s,
-      versions: s.versions.map((v) => ({ ...v, path: abs(v.file) })),
+      versions: s.versions.map((v) => ({ ...v, path: abs(v.file), ...(queued.includes(v.id) ? { queuePos: queued.indexOf(v.id) + 1 } : {}) })),
       videoStale: videoStale(s),
       ...(s.voice ? { voice: { ...s.voice, path: abs(s.voice.file), srtPath: abs(s.voice.srt), stale: !!s.voice.sig && s.voice.sig !== sigOf(p, s) } } : {}),
+      ...(videoTalks(p, s) ? { nativeVoice: true } : {}),
     })),
     voices: Object.entries(tts.VOICES).map(([id, label]) => ({ id, label })),
     composes: d.composes.map((c) => ({ ...c, path: abs(c.file) })),
@@ -632,12 +635,27 @@ async function runImage(p, s, v, refs) {
   deps.quota({ billed: r.data.billed, remaining: r.data.remaining });
   finish(p, s, v, { status: 'done', file, billed: Number(r.data.billed) || v.estimate, size: img.size || size, doneAt: Date.now() });
 }
-// 分镜有台词（会另外配音、按配音出字幕）：视频模型自己会编人声，说的话和时间都跟配音对不上。
+// 视频提示词里写了谁说什么（「@兔子 说：「……」」）：让视频模型自己配人声、口型对得上，合成时用视频原声，不再叠配音
+const SPEAKS_RE = /(说|喊|问|叫|嚷|嘟囔|嘀咕|答|笑道|骂)[^：:\n「“"]{0,8}[：:]\s*[「“"『]|\b(says?|said|shouts?|asks?|whispers?|yells?)\b[^\n"“]{0,20}["“]/i;
+const promptSpeaks = (prompt) => SPEAKS_RE.test(String(prompt || ''));
+/** 这个分镜的台词由采用的视频自己说（视频提示词里写了台词）：不用另配音，合成用原声 */
+function videoTalks(p, s) {
+  if (!s?.narration?.trim()) return false;
+  const vv = s.versions.find((x) => x.id === s.adopted.video && x.status === 'done' && x.kind === 'video');
+  return !!(vv && promptSpeaks(vv.prompt));
+}
+/** 字幕用的台词：去掉「兔子：」说话人和括号里的动作提示 */
+function lineText(p, s) {
+  const ls = linesOf(p, s);
+  const t = ls ? ls.map((l) => l.text).join(' ') : String(s.narration || '').replace(STAGE, '');
+  return t.replace(/\s+/g, ' ').trim();
+}
+// 分镜有台词、视频提示词里没写谁说话（台词另外配音、按配音出字幕）：视频模型自己会编人声，说的话和时间都跟配音对不上。
 // 提交时在提示词后面加一句不要开口说话（只发给模型，卡片上的提示词不变）
 const NO_SPEECH_ZH = '（人物不开口说话、没有对白和口型，只保留环境声和动作声；台词会另外配音）';
 const NO_SPEECH_EN = ' (No one speaks: no dialogue or lip movement, only ambient and action sounds; the lines are voiced separately.)';
 function videoPromptFor(s, prompt) {
-  if (!s.narration?.trim() || /不开口|没有对白|no dialogue|no one speaks/i.test(prompt)) return prompt;
+  if (!s.narration?.trim() || promptSpeaks(prompt) || /不开口|没有对白|no dialogue|no one speaks/i.test(prompt)) return prompt;
   return prompt + (/[\u4e00-\u9fff]/.test(prompt) ? NO_SPEECH_ZH : NO_SPEECH_EN);
 }
 async function runVideo(p, s, v, refs) {
@@ -750,6 +768,8 @@ function resume() {
       }
     }
     if (changed) save(p);
+    // 一键出片没跑完就关了软件：接着跑（已经生成的不会再生成，被打断的不自动重来）
+    if (p.data.pipeline?.status === 'running') runPipeline(p).catch(() => {});
   }
 }
 
@@ -791,7 +811,7 @@ function setVoiceCfg(id, cfg = {}) {
 /** 配音报价：这些分镜要配多少字、预计扣多少额度（已经配好且没改过的跳过）；有角色表时 text 里每行标出谁、用哪个音色 */
 function voiceQuote(id, shotIds) {
   const p = get(id);
-  const list = (shotIds?.length ? shotIds.map((x) => p.data.shots.find((s) => s.id === x)) : p.data.shots).filter((s) => s && s.narration?.trim() && !voiceReady(p, s));
+  const list = (shotIds?.length ? shotIds.map((x) => p.data.shots.find((s) => s.id === x)) : p.data.shots).filter((s) => s && s.narration?.trim() && !voiceReady(p, s) && !videoTalks(p, s));
   const said = (s) => {
     const ls = linesOf(p, s);
     return ls ? ls.map((l) => l.text).join('') : s.narration;
@@ -907,12 +927,14 @@ function composePlan(id, shotIds) {
       skipped.push({ id: s.id, title: s.title });
       continue;
     }
-    const ready = voiceReady(p, s);
-    if (s.narration?.trim() && !ready) voiceMissing.push({ id: s.id, title: s.title });
+    const talks = use.kind === 'video' && videoTalks(p, s);
+    const ready = !talks && voiceReady(p, s);
+    if (s.narration?.trim() && !ready && !talks) voiceMissing.push({ id: s.id, title: s.title });
     items.push({
       id: s.id, title: s.title, kind: use.kind, path: path.join(p.dir, use.file), thumb: use.thumb ? path.join(p.dir, use.thumb) : '',
       duration: use.kind === 'video' ? Number(use.params?.duration) || null : null,
       narration: s.narration || '', voice: ready ? Number(s.voice.duration) || null : null,
+      ...(talks ? { native: true } : {}),
     });
   }
   return { items, skipped, sheets, voiceMissing, ffmpeg: !!deps.findFfmpeg() };
@@ -971,7 +993,9 @@ async function compose(id, opts = {}) {
       const clips = [];
       for (const it of plan.items) {
         const s = p.data.shots.find((x) => x.id === it.id);
-        const v = voiceReady(p, s) ? s.voice : null;
+        // 视频自己说台词：用原声（不压低），不叠配音；字幕用台词文字
+        const talks = !!it.native;
+        const v = !talks && voiceReady(p, s) ? s.voice : null;
         // 图片和成片比例差不多：铺满（不留边）；差得多：完整显示 + 模糊背景
         const ar = it.kind === 'image' ? await imgAr(it.path) : null;
         const fill = ar && Math.abs(ar - W / H) / (W / H) < 0.12;
@@ -989,8 +1013,8 @@ async function compose(id, opts = {}) {
           ...(v ? { voice: path.join(p.dir, v.file), volume: 0.25 } : {}),
           ...(v && subtitles === 'voice' && v.srt ? { srt: path.join(p.dir, v.srt) } : {}),
           ...(subtitles === 'title' ? { subtitle: cctv ? String(it.title).replace(/^\s*\d{1,2}:\d{2}(:\d{2})?\s*/, '').replace(/\[[^\]]*\]\s*/, '') : it.title } : {}),
-          // 没配音、也没字幕选项时，有台词就把台词当字幕
-          ...(subtitles === 'voice' && !v && s.narration?.trim() ? { subtitle: s.narration.trim() } : {}),
+          // 没配音（含视频自己说台词）时，按台词出字幕，去掉说话人和动作提示
+          ...(subtitles === 'voice' && !v && s.narration?.trim() && lineText(p, s) ? { subtitle: lineText(p, s) } : {}),
         });
       }
       if (String(endCard || '').trim()) clips.push({ card: { text: String(endCard).trim().slice(0, 60), sub: String(endSub || '').trim().slice(0, 80) }, duration: 2.5, title: '' });
@@ -1073,6 +1097,278 @@ function exportAdopted(id) {
   return { dir, n };
 }
 
+// ---------- 一键出片：先样片、再全片（画布自己按顺序跑，不用 AI 在对话里一步步调） ----------
+// 生图 → 生视频 → 质检 → 配音（只配视频不自己说的台词）→ 合成 → 成片质检。
+// 只花报价时用户确认过的钱：失败的、关掉软件被打断的都不自动重来，最后列出来、标好重做价格，用户点了才重做。
+// 质检不过默认也不重做；用户开了「质检不过自动重做一次」才重做，每镜最多一次。
+const qa = require('./canvas-qa');
+const piping = new Set(); // 正在跑流水线的项目
+/** 流水线要处理的分镜：sample = 1 个关键镜头；all = 全部（定妆图分镜只出图、不进成片） */
+function produceTargets(p, stage, shotIds) {
+  const shots = p.data.shots;
+  // 定妆图分镜：角色表用过的；还没设角色表时，被别的镜头当参考图、自己又没视频没台词的也算
+  const sheets = sheetShotIds(p);
+  const referred = new Set(shots.flatMap((s) => s.image.refs.filter((r) => r.type === 'shot' && r.id !== s.id).map((r) => r.id)));
+  for (const s of shots) if (referred.has(s.id) && !s.video.prompt.trim() && !s.narration?.trim()) sheets.add(s.id);
+  let targets = shotIds?.length ? shotIds.filter((id) => shots.some((s) => s.id === id)) : shots.filter((s) => !sheets.has(s.id)).map((s) => s.id);
+  if (stage === 'sample') {
+    const key = targets.find((id) => shotOf(p, id).video.prompt.trim()) || targets[0];
+    targets = key ? [key] : [];
+  }
+  // 这些分镜参考的别的分镜（比如定妆图）也要有图
+  const refShots = new Set();
+  for (const id of targets) for (const r of shotOf(p, id).image.refs) if (r.type === 'shot') refShots.add(r.id);
+  return { targets, imageIds: [...new Set([...refShots, ...targets])] };
+}
+/** 看图质检用的参照：这一镜参考的定妆图（角色名）或别的分镜图（分镜名），最多 3 张 */
+function qaSheets(p, s) {
+  const out = [];
+  for (const r of s.image.refs) {
+    const f = refFile(p, r);
+    if (!f || !fs.existsSync(f)) continue;
+    const name = r.type === 'asset' ? p.data.cast.find((c) => c.asset === r.id)?.name || T('canvasAsset') : p.data.shots.find((x) => x.id === r.id)?.title || '';
+    out.push({ name, path: f });
+  }
+  return out.slice(0, 3);
+}
+const QA_CREDITS = 4000; // 看图质检一张约 3700 token（实测 10 张平均），按 4000 估
+const doneOf = (s, kind) => s.versions.find((v) => v.id === s.adopted[kind] && v.status === 'done' && v.kind === kind);
+const runningOf = (s, kind) => s.versions.some((v) => v.kind === kind && v.status === 'running');
+// 这次流水线开始后失败过的（含被关软件打断的）：不自动再来，等用户点重做
+const failedSince = (s, kind, t) => s.versions.some((v) => v.kind === kind && v.status === 'failed' && v.createdAt >= t);
+function needImage(p, id, since = Infinity) {
+  const s = shotOf(p, id);
+  return !!s.image.prompt.trim() && !doneOf(s, 'image') && !runningOf(s, 'image') && !failedSince(s, 'image', since);
+}
+function needVideo(p, id, since = Infinity) {
+  const s = shotOf(p, id);
+  return !!s.video.prompt.trim() && !doneOf(s, 'video') && !runningOf(s, 'video') && !failedSince(s, 'video', since);
+}
+/** 报价：图片、视频、配音分开列，总价一次说清；样片时顺带估一下全片 */
+async function produceQuote(id, opts = {}) {
+  const p = get(id);
+  const stage = opts.stage === 'sample' ? 'sample' : 'all';
+  const { targets, imageIds } = produceTargets(p, stage, opts.shotIds);
+  if (!targets.length) return { error: T('canvasComposeEmpty') };
+  const one = async (st) => {
+    const t = produceTargets(p, st, opts.shotIds);
+    const img = await quote(id, t.imageIds.filter((x) => needImage(p, x)), 'image');
+    const vid = videoModel() ? await quote(id, t.targets.filter((x) => needVideo(p, x)), 'video') : { items: [], total: 0 };
+    // 配音：视频提示词里写了台词的镜头视频自己说，不另配
+    const vIds = t.targets.filter((x) => !promptSpeaks(shotOf(p, x).video.prompt));
+    const vq = vIds.length ? voiceQuote(id, vIds) : { shots: [], credits: 0 }; // 空列表在 voiceQuote 里是「全部」
+    // 看图质检：要做视频、还没视频的镜头每张图查一次（有看图模型时）
+    const qaN = deps.imageQa ? t.targets.filter((x) => shotOf(p, x).video.prompt.trim() && !doneOf(shotOf(p, x), 'video') && !doneOf(shotOf(p, x), 'image')?.qa).length : 0;
+    return { img, vid, voice: { n: vq.shots.length, credits: vq.credits || 0 }, qa: { n: qaN, credits: qaN * QA_CREDITS }, total: (img.total || 0) + (vid.total || 0) + (vq.credits || 0) + qaN * QA_CREDITS, remaining: img.remaining ?? vid.remaining ?? null, shots: t.targets.length };
+  };
+  const cur = await one(stage);
+  if (cur.img.error) return { error: cur.img.error };
+  const full = stage === 'sample' ? await one('all') : null;
+  const perShot = cur.vid.items?.length ? Math.round(cur.vid.total / cur.vid.items.length) : 0;
+  return {
+    stage, targets, imageIds,
+    image: { n: cur.img.items.length, credits: cur.img.total || 0, items: cur.img.items },
+    video: { n: cur.vid.items?.length || 0, credits: cur.vid.total || 0, items: cur.vid.items || [], perShot },
+    voice: cur.voice, qa: cur.qa, total: cur.total, remaining: cur.remaining,
+    ...(full ? { full: { total: full.total, shots: full.shots } } : {}),
+  };
+}
+/** 开始一键出片：记进项目文件（关掉软件再打开接着跑） */
+function startProduce(id, opts = {}) {
+  const p = get(id);
+  if (p.data.pipeline?.status === 'running' && piping.has(id)) return { error: T('canvasPipeBusy') };
+  const stage = opts.stage === 'sample' ? 'sample' : 'all';
+  const { targets, imageIds } = produceTargets(p, stage, opts.shotIds);
+  if (!targets.length) return { error: T('canvasComposeEmpty') };
+  p.data.pipeline = {
+    id: newId('pl'), stage, targets, imageIds, status: 'running', step: 'image', startedAt: Date.now(),
+    autoRedo: !!opts.autoRedo, redone: [], compose: stage === 'all' && opts.compose ? opts.compose : null, failures: [], issues: [],
+  };
+  save(p);
+  runPipeline(p).catch((e) => {
+    Object.assign(p.data.pipeline, { status: 'failed', error: String(e.message || e).slice(0, 300) });
+    save(p);
+  });
+  return { ok: true, pipeline: p.data.pipeline };
+}
+/** 用户看过质检问题后选「照样做视频」或「重做这张图」：从拦下的单子里去掉 */
+function releaseHeld(id, shotId) {
+  const p = get(id);
+  const pl = p.data.pipeline;
+  if (!pl) return false;
+  pl.held = (pl.held || []).filter((x) => x !== shotId);
+  const s = p.data.shots.find((x) => x.id === shotId);
+  const v = s && doneOf(s, 'image');
+  if (v?.qa) v.qa.released = true; // 这张图用户看过、决定照用（重做图的话新图会重新查）
+  pl.heldList = (pl.heldList || []).filter((x) => x.shot !== shotId);
+  save(p);
+  return true;
+}
+function cancelProduce(id) {
+  const p = get(id);
+  if (p.data.pipeline?.status === 'running') {
+    p.data.pipeline.status = 'cancelled';
+    save(p);
+  }
+  return true;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function runPipeline(p) {
+  const id = p.data.id;
+  if (piping.has(id)) return;
+  piping.add(id);
+  const pl = p.data.pipeline;
+  const live = () => p.data.pipeline === pl && pl.status === 'running';
+  const step = (k) => {
+    pl.step = k;
+    save(p);
+  };
+  const waitIdle = async (ids, kind, maxMs) => {
+    const t0 = Date.now();
+    const busy = () => ids.some((x) => p.data.shots.some((s) => s.id === x) && (kind === 'voice' ? shotOf(p, x).voice?.status === 'running' : runningOf(shotOf(p, x), kind)));
+    while (busy() && live() && Date.now() - t0 < maxMs) await sleep(2000);
+  };
+  const exists = (x) => p.data.shots.some((s) => s.id === x);
+  try {
+    // 1. 图片（参考的定妆图 / 第 1 镜先出，generate 里会等参考图）
+    if (pl.step === 'image') {
+      const ids = pl.imageIds.filter((x) => exists(x) && needImage(p, x, pl.startedAt));
+      if (ids.length) generate(id, ids, 'image');
+      await waitIdle(pl.imageIds, 'image', 20 * 60000);
+      if (!live()) return;
+      step('imgqa');
+    }
+    // 1.5 看图质检：图有明显问题的镜头先不做视频（视频贵，别在坏图上花钱），跑完列出来让用户选「重做这张图」或「照样做视频」
+    if (pl.step === 'imgqa') {
+      pl.held ||= [];
+      for (const x of pl.targets) {
+        if (!exists(x) || !deps.imageQa || !live()) continue;
+        const s = shotOf(p, x);
+        const v = doneOf(s, 'image');
+        if (!v || !s.video.prompt.trim() || doneOf(s, 'video')) continue;
+        if (v.qa) {
+          // 查过了：有问题、用户还没点「照样做视频」的，再跑一次也照样拦下
+          if (v.qa.issues?.length && !v.qa.released && !pl.held.includes(x)) pl.held.push(x);
+          continue;
+        }
+        const r = await deps.imageQa({ image: path.join(p.dir, v.file), sheets: qaSheets(p, s), prompt: s.image.prompt }).catch((e) => ({ error: e.message }));
+        if (r?.error === 'no_vision_model') break; // 没有能看图的模型：整步跳过
+        if (r?.error || r?.ok == null) continue; // 查失败 / 读不出结果：当作没查，不拦
+        v.qa = { issues: r.issues, at: Date.now() };
+        if (r.issues.length && !pl.held.includes(x)) pl.held.push(x);
+        save(p);
+      }
+      if (!live()) return;
+      step('video');
+    }
+    // 2. 视频（有图才做，首帧就是这一镜的图）
+    if (pl.step === 'video') {
+      const ids = pl.targets.filter((x) => exists(x) && !(pl.held || []).includes(x) && doneOf(shotOf(p, x), 'image') && needVideo(p, x, pl.startedAt));
+      if (ids.length && videoModel()) generate(id, ids, 'video');
+      await waitIdle(pl.targets, 'video', 90 * 60000);
+      if (!live()) return;
+      step('qa');
+    }
+    // 3. 质检（本机 ffmpeg，不花钱）
+    if (pl.step === 'qa') {
+      const ff = deps.findFfmpeg();
+      for (const x of pl.targets) {
+        if (!exists(x) || !ff) continue;
+        const s = shotOf(p, x);
+        let v = doneOf(s, 'video');
+        if (!v || v.qa) continue;
+        v.qa = await qa.checkVideo(ff, path.join(p.dir, v.file), { duration: Number(v.params?.duration) || 0, speaks: promptSpeaks(v.prompt) }).catch(() => ({ issues: [], at: Date.now() }));
+        save(p);
+        // 用户开了「质检不过自动重做一次」：每镜最多重做一次
+        if (v.qa.issues.length && pl.autoRedo && !pl.redone.includes(x) && live()) {
+          pl.redone.push(x);
+          generate(id, [x], 'video');
+          await waitIdle([x], 'video', 30 * 60000);
+          v = doneOf(shotOf(p, x), 'video');
+          if (v && !v.qa) {
+            v.qa = await qa.checkVideo(ff, path.join(p.dir, v.file), { duration: Number(v.params?.duration) || 0, speaks: promptSpeaks(v.prompt) }).catch(() => ({ issues: [], at: Date.now() }));
+            save(p);
+          }
+        }
+      }
+      if (!live()) return;
+      step('voice');
+    }
+    // 4. 配音（视频自己说台词的镜头不配）
+    if (pl.step === 'voice') {
+      const ids = pl.targets.filter(exists);
+      if (ids.length && deps.tts && voiceQuote(id, ids).shots.length) generateVoices(id, ids);
+      await waitIdle(ids, 'voice', 20 * 60000);
+      if (!live()) return;
+      step(pl.compose ? 'compose' : 'done');
+    }
+    // 5. 合成 + 成片质检
+    if (pl.step === 'compose') {
+      // 只合这次的镜头、按分镜顺序（定妆图不进成片）
+      const shotIds = p.data.shots.map((s) => s.id).filter((x) => pl.targets.includes(x));
+      const plan = composePlan(id, shotIds);
+      // 有镜头被看图质检拦下、还没做视频：先不合成（不然图片视频混剪），等用户处理完再合
+      if (plan.items.length && !plan.voiceMissing.length && !(pl.held || []).some(exists) && deps.findFfmpeg()) {
+        const r = await compose(id, { ...pl.compose, shotIds });
+        if (r.id) {
+          pl.composeId = r.id;
+          save(p);
+          let rec;
+          for (;;) {
+            rec = p.data.composes.find((c) => c.id === r.id);
+            if (!rec || rec.status !== 'running') break;
+            await sleep(1500);
+          }
+          if (rec?.status === 'done') {
+            rec.qa = await qa.checkFinal(deps.findFfmpeg(), path.join(p.dir, rec.file)).catch(() => ({ issues: [], at: Date.now() }));
+            save(p);
+          }
+        }
+      }
+      step('done');
+    }
+  } finally {
+    piping.delete(id);
+    if (p.data.pipeline === pl && pl.status === 'running' && pl.step === 'done') {
+      // 汇总：哪几镜没做出来（失败原因、重做价格）、哪几镜质检有问题
+      const fail = [];
+      const issues = [];
+      for (const x of pl.targets.filter(exists)) {
+        const s = shotOf(p, x);
+        if ((pl.held || []).includes(x) && !doneOf(s, 'video')) continue; // 单独列在 held 里
+        for (const kind of ['image', 'video']) {
+          if (!s[kind].prompt.trim() || doneOf(s, kind) || (kind === 'video' && !videoModel())) continue;
+          const last = s.versions.find((v) => v.kind === kind && v.status === 'failed');
+          fail.push({ shot: x, title: s.title, kind, error: String(last?.error || '').slice(0, 160), credits: creditsOf(s, kind) });
+        }
+        if (s.narration?.trim() && s.voice?.status === 'failed') fail.push({ shot: x, title: s.title, kind: 'voice', error: String(s.voice.error || '').slice(0, 160), credits: 0 });
+        const v = doneOf(s, 'video');
+        if (v?.qa?.issues?.length) issues.push({ shot: x, title: s.title, issues: v.qa.issues, credits: creditsOf(s, 'video') });
+      }
+      const held = (pl.held || []).filter(exists).map((x) => shotOf(p, x)).filter((s) => !doneOf(s, 'video')).map((s) => ({ shot: s.id, title: s.title, issues: doneOf(s, 'image')?.qa?.issues || [], image: creditsOf(s, 'image'), video: creditsOf(s, 'video') }));
+      Object.assign(pl, { status: 'done', failures: fail, issues, heldList: held, finishedAt: Date.now() });
+      save(p);
+      deps.notifyDone(T(pl.stage === 'sample' ? 'canvasPipeSampleDone' : 'canvasPipeDone'), p.data.name, p.data.id);
+    }
+  }
+}
+/** 给 AI / 界面的流水线结果说明 */
+function pipeSummary(id) {
+  const p = get(id);
+  const pl = p.data.pipeline;
+  if (!pl) return '';
+  const tr = (i) => T(i.key, i);
+  const lines = [T('canvasPipeState', { stage: T(pl.stage === 'sample' ? 'canvasPipeSample' : 'canvasPipeAll'), status: T('canvasPipeStatus_' + pl.status), step: T('canvasPipeStep_' + pl.step) })];
+  for (const f of pl.failures || []) lines.push('✗ ' + T('canvasPipeFail', { title: f.title, kind: T(f.kind === 'image' ? 'canvasImage' : f.kind === 'video' ? 'canvasVideo' : 'canvasVoiceShort'), e: f.error, n: f.credits }));
+  for (const h of pl.heldList || []) lines.push('⏸ ' + T('canvasPipeHeld', { title: h.title, list: h.issues.map(tr).join('；'), img: h.image, vid: h.video }));
+  for (const q of pl.issues || []) lines.push('⚠ ' + T('canvasPipeIssue', { title: q.title, list: q.issues.map(tr).join('；'), n: q.credits }));
+  if (pl.heldList?.length && pl.compose) lines.push(T('canvasPipeHeldNoCompose'));
+  const rec = pl.composeId && p.data.composes.find((c) => c.id === pl.composeId);
+  if (rec?.status === 'done') lines.push(T('canvasComposeDoneAi', { path: path.join(p.dir, rec.file), sec: rec.seconds || '?', mb: rec.mb }) + (rec.qa?.issues?.length ? '\n⚠ ' + rec.qa.issues.map(tr).join('；') : ''));
+  else if (rec?.status === 'failed') lines.push('✗ ' + T('canvasComposeFailedAi', { e: rec.error || '' }));
+  return lines.join('\n');
+}
+
 // ---------- 给 AI 用：读项目、写分镜 ----------
 /**
  * brief：给 add_shots、cast、voice、wait 这些操作的返回用——提示词只留开头、不列文件路径，状态照样全给。
@@ -1092,7 +1388,7 @@ function aiSummary(id, opts = {}) {
     const fail = s.versions.find((x) => x.status === 'failed' && !s.versions.some((y) => y.kind === x.kind && y.status === 'done'));
     const refs = (k) => [...s[k].refs.map((r) => (r.type === 'shot' ? `#${d.shots.findIndex((x) => x.id === r.id) + 1}` : d.cast.find((c) => c.asset === r.id)?.name || T('canvasAsset'))), ...(s[k].waitCast || []).map((n) => T('canvasWaitCast', { name: n }))].join(',');
     const vo = s.voice;
-    const voice = !s.narration?.trim() ? '' : voiceReady(p, s) ? `${T('canvasVoiceDone', { sec: vo.duration })}${brief ? '' : ' ' + path.join(p.dir, vo.file)}` : vo?.status === 'running' ? T('canvasVoiceRunning') : vo?.status === 'failed' ? T('canvasVoiceFailedShort', { e: vo.error || '' }) : T('canvasVoiceNone');
+    const voice = !s.narration?.trim() ? '' : videoTalks(p, s) ? T('canvasVoiceNative') : voiceReady(p, s) ? `${T('canvasVoiceDone', { sec: vo.duration })}${brief ? '' : ' ' + path.join(p.dir, vo.file)}` : vo?.status === 'running' ? T('canvasVoiceRunning') : vo?.status === 'failed' ? T('canvasVoiceFailedShort', { e: vo.error || '' }) : T('canvasVoiceNone');
     return [
       `${i + 1}. [${s.id}] ${s.title}  ${T('canvasMode')}:${s.mode}${s.motion !== 'auto' ? `  motion:${s.motion}` : ''}${s.hold ? `  hold:${s.hold}s` : ''}${sheetIds.has(s.id) ? `  【${T('canvasSheetShot')}】` : ''}`,
       `   ${T('canvasImage')}: ${cut(s.image.prompt) || '—'}  (${s.image.aspect}${s.image.refs.length || s.image.waitCast?.length ? ', ' + T('canvasRefsShort', { r: refs('image') }) : ''})${vi ? file(vi.file) : ''}`,
@@ -1131,6 +1427,7 @@ module.exports = {
   _videoStale: videoStale,
   init, root, list, create, open, rename, remove, addShot, updateShot, deleteShots, reorder, adopt, deleteVersion,
   importAssets, deleteAsset, assetAsVersion, quote, generate, retrySave, resume, composePlan, compose, cancelCompose, deleteCompose,
-  setVoiceCfg, voiceQuote, generateVoices, voiceReady, setCast, importCast, MOTIONS,
+  produceQuote, startProduce, cancelProduce, releaseHeld, pipeSummary,
+  setVoiceCfg, voiceQuote, generateVoices, voiceReady, videoTalks, promptSpeaks, lineText: (id, shotId) => { const p = get(id); return lineText(p, shotOf(p, shotId)); }, setCast, importCast, MOTIONS,
   exportAdopted, aiSummary, IMAGE_ASPECTS, VIDEO_ASPECTS, VIDEO_RES,
 };

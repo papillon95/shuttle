@@ -8,4 +8,6 @@ ok(/do not just open Finder\/Explorer/.test(src) && /不要只帮他打开访达
 ok(/The same goes for Word \/ PDF/.test(src) && /做 Word \/ PDF 也一样/.test(src), '做 Word / PDF：看一次预览就交付，不为预览细节反复改');
 ok(/For PowerPoint, write one generator script/.test(src) && /做 PPT 时写一个生成脚本/.test(src), '做 PPT：一个生成脚本、不反复微调版式');
 ok(/if the user says not to run something, at most do a syntax check/.test(src) && /用户说了不用运行，最多做语法检查/.test(src), '工作量和要求相称');
+ok(/4\.6 Match the effort to the job/.test(src) && /4\.6 力气和事情相称/.test(src), '力气和事情相称：简单问题直接答、验证一次、截图最多两次');
+ok(/4\.7 Be honest about the result/.test(src) && /4\.7 结果要说实话/.test(src), '做不到要说实话，不说「已完成」');
 if (fails) process.exit(1);

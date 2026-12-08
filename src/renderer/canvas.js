@@ -84,6 +84,7 @@
       <div class="cv-tools">
         <button id="cvAssetsBtn" type="button">${esc(T('canvasAssets'))}</button>
         <button id="cvAiPlan" type="button" class="cv-ai">${esc(T('canvasAiPlan'))}</button>
+        <button id="cvProduce" type="button" class="primary" title="${esc(T('canvasProduceTip'))}">${esc(T('canvasProduceBtn'))}</button>
         <div class="spacer"></div>
         <button id="cvZoomOut" type="button" class="small">−</button><span id="cvZoomPct" class="cv-zoom"></span><button id="cvZoomIn" type="button" class="small">+</button>
         <button id="cvFit" type="button" class="small">${esc(T('canvasFit'))}</button>
@@ -91,6 +92,7 @@
         <button id="cvDelSel" type="button" class="danger"></button>
       </div>
       <div id="cvTip" class="cv-tip hidden"><span>💡 ${esc(T('canvasTip'))}</span><div class="spacer"></div><button id="cvTipTry" type="button" class="small primary">${esc(T('canvasAiPlan'))}</button><button id="cvTipOk" type="button" class="small ghost">${esc(T('canvasGotIt'))}</button></div>
+      <div id="cvPipe" class="cv-pipe"></div>
       <div id="cvStage" class="cv-stage"><div id="cvBoard" class="cv-board"></div><div id="cvEmpty" class="cv-empty hidden"><p>${esc(T('canvasEmpty'))}</p><div class="cv-empty-acts"><button id="cvEmptyAi" type="button" class="primary">${esc(T('canvasAiPlan'))}</button><button id="cvEmptyAdd" type="button">${esc(T('canvasAddShot'))}</button></div></div></div>
       <div class="cv-bar">
         <span id="cvSelInfo" class="cv-selinfo"></span>
@@ -335,7 +337,7 @@
     return v && v.status === 'failed' ? v : null;
   };
   function statusText(v) {
-    if (v.phase === 'queued') return T('canvasQueued');
+    if (v.phase === 'queued') return v.queuePos ? T('canvasQueuedN', { n: v.queuePos }) : T('canvasQueued');
     if (v.phase === 'submitting') return T('canvasSubmitting');
     if (v.phase === 'saving') return T('canvasSaving');
     if (v.kind === 'video') return T('canvasVideoProgress', { p: v.progress || 0 });
@@ -350,12 +352,15 @@
     let media = pr ? `<div class="cvc-ph cvc-pr"><span>${esc(pr.slice(0, 160))}</span></div>` : `<div class="cvc-ph">${esc(T(kind === 'image' ? 'canvasImgPh' : 'canvasVidPh'))}</div>`;
     if (v && kind === 'image') media = `<img src="${fileUrl(v.path)}" loading="lazy" draggable="false" />`;
     if (v && kind === 'video') media = `<video src="${fileUrl(v.path)}" ${v.thumb ? `poster="${fileUrl(v.path.replace(/\.[^.]+$/, '.jpg'))}"` : ''} muted loop playsinline preload="metadata"></video><span class="cvc-play">▶</span>`;
-    const overlay = run ? `<div class="cvc-run"><i class="cv-spin"></i>${esc(statusText(run))}</div>` : fail ? `<div class="cvc-fail" title="${esc(fail.error || '')}">${esc(T('canvasLastFailed'))}</div>` : '';
+    // 质检发现的问题（只标出来，重做由用户决定）
+    const qaList = !run && v?.qa?.issues?.length ? v.qa.issues.map((i) => T(i.key, i)).join('；') : '';
+    const overlay = run ? `<div class="cvc-run"><i class="cv-spin"></i>${esc(statusText(run))}</div>` : fail ? `<div class="cvc-fail" title="${esc(fail.error || '')}">${esc(T('canvasLastFailed'))}</div>` : qaList ? `<div class="cvc-qa" title="${esc(qaList)}">⚠ ${esc(T('canvasQaTag', { n: v.qa.issues.length }))}</div>` : '';
     return `<div class="cvc-slot ${kind}"><span class="cvc-tag">${esc(T(kind === 'image' ? 'canvasImage' : 'canvasVideo'))}</span>${media}${overlay}</div>`;
   }
   // 卡片上的台词：配好了显示时长，台词改过要重配、配音中、失败分别标出来
   function voiceState(s) {
     if (!s.narration || !s.narration.trim()) return 'none';
+    if (s.nativeVoice) return 'native';
     const v = s.voice;
     if (!v) return 'todo';
     if (v.status === 'running') return 'running';
@@ -366,7 +371,7 @@
   function lineHtml(s) {
     const st = voiceState(s);
     if (st === 'none') return '';
-    const tag = { done: T('canvasVoiceSec', { n: s.voice?.duration ?? 0 }), running: T('canvasVoicing'), failed: T('canvasVoiceFailedTag'), stale: T('canvasVoiceStale'), todo: T('canvasVoiceTodo') }[st];
+    const tag = { done: T('canvasVoiceSec', { n: s.voice?.duration ?? 0 }), running: T('canvasVoicing'), failed: T('canvasVoiceFailedTag'), stale: T('canvasVoiceStale'), todo: T('canvasVoiceTodo'), native: T('canvasVoiceNativeTag') }[st];
     return `<div class="cvc-line ${st}" title="${esc(s.narration)}"><span class="cvc-mic">🎙</span><span class="cvc-lt">${esc(s.narration.trim())}</span><span class="cvc-vt">${esc(tag)}</span></div>`;
   }
   function renderBoard() {
@@ -717,6 +722,7 @@
     const genBtn = (label) => `<button id="cvpVoiceGen" type="button" class="small">${esc(label)}${cost ? ` · ${esc(T('canvasAbout', { n: fmtN(cost) }))}` : ''}</button>`;
     const voiceName = (cv.p.voiceCfg && cv.p.voiceCfg.voice) || 'Cherry';
     if (st === 'none') row.innerHTML = `<span class="cvp-hint">${esc(T('canvasLineEmpty'))}</span>`;
+    else if (st === 'native') row.innerHTML = `<span class="cvp-hint">${esc(T('canvasVoiceNative'))}</span>`;
     else if (st === 'running') row.innerHTML = `<span class="cvp-voicing">${esc(T('canvasVoicing'))}…</span>`;
     else if (st === 'done') row.innerHTML = `<audio controls preload="none" src="${fileUrl(s.voice.path)}?v=${esc(s.voice.sig)}"></audio><span class="cvp-hint">${esc(T('canvasVoiceSec', { n: s.voice.duration }))} · ${esc(s.voice.voice || voiceName)}</span>`;
     else row.innerHTML = `${st === 'failed' ? `<span class="cvp-err">${esc(T('canvasVoiceFailedTag'))}：${esc(s.voice.error || '')}</span>` : st === 'stale' ? `<span class="cvp-hint">${esc(T('canvasVoiceStaleTip'))}</span>` : ''}${genBtn(T('canvasVoiceGenOne', { v: voiceName }))}`;
@@ -1056,6 +1062,107 @@
     $('cvDelSel').title = T('canvasKeyDel');
   }
 
+
+  // ---------- 一键出片：先样片、再全片；顶部显示进度，跑完列出失败和质检问题（带重做价格） ----------
+  const PIPE_STEPS = ['image', 'imgqa', 'video', 'qa', 'voice', 'compose'];
+  function pipeCounts(pl) {
+    const shot = (id) => cv.p.shots.find((s) => s.id === id);
+    const ids = pl.targets.filter(shot);
+    const imgIds = pl.imageIds.filter(shot).filter((id) => shot(id).image.prompt.trim());
+    const vidIds = ids.filter((id) => shot(id).video.prompt.trim());
+    const has = (s, k) => s.versions.some((v) => v.id === s.adopted[k] && v.status === 'done');
+    const img = imgIds.filter((id) => has(shot(id), 'image')).length;
+    const vid = vidIds.filter((id) => has(shot(id), 'video')).length;
+    // 粗估剩余时间：图片约 25 秒一张、同时 3 张；视频约 150 秒一段、同时 2 段
+    const eta = Math.ceil((imgIds.length - img) / 3) * 25 + Math.ceil((vidIds.length - vid) / 2) * 150;
+    return { img, imgN: imgIds.length, vid, vidN: vidIds.length, eta };
+  }
+  function renderPipe() {
+    const el = $('cvPipe');
+    const pl = cv.p.pipeline;
+    if (!pl || cv.pipeHide === pl.id) return setHtml(el, '');
+    const stage = T(pl.stage === 'sample' ? 'canvasPipeSample' : 'canvasPipeAll');
+    let html = '';
+    if (pl.status === 'running') {
+      const c = pipeCounts(pl);
+      const steps = PIPE_STEPS.filter((k) => k !== 'compose' || pl.compose)
+        .map((k) => `<span class="cvpl-step${k === pl.step ? ' on' : PIPE_STEPS.indexOf(k) < PIPE_STEPS.indexOf(pl.step) ? ' ok' : ''}">${esc(T('canvasPipeStepShort_' + k))}</span>`)
+        .join('<i>›</i>');
+      const prog = pl.step === 'image' ? T('canvasPipeProg', { a: c.img, b: c.imgN }) : pl.step === 'video' ? T('canvasPipeProg', { a: c.vid, b: c.vidN }) : '';
+      const eta = c.eta > 0 && (pl.step === 'image' || pl.step === 'video') ? T('canvasPipeEta', { m: Math.max(1, Math.round(c.eta / 60)) }) : '';
+      html = `<div class="cvpl run"><b>${esc(T('canvasPipeTitle', { stage }))}</b><span class="cvpl-steps">${steps}</span><span class="cvpl-prog">${esc([prog, eta].filter(Boolean).join(' · '))}</span><div class="spacer"></div><button type="button" class="small" data-a="cancel">${esc(T('cancel'))}</button></div>`;
+    } else {
+      const rows = [
+        ...(pl.heldList || []).map((h, i) => `<div class="cvpl-row warn"><span>⏸ ${esc(T('canvasPipeHeld', { title: h.title, list: h.issues.map((x) => T(x.key, x)).join('；'), img: fmtN(h.image), vid: fmtN(h.video) }))}</span><button type="button" class="small" data-a="heldImg" data-i="${i}">${esc(T('canvasPipeHeldRedoImg'))}</button><button type="button" class="small primary" data-a="heldVid" data-i="${i}">${esc(T('canvasPipeHeldGoVideo'))}</button></div>`),
+        ...(pl.failures || []).map((f, i) => `<div class="cvpl-row bad"><span>✗ ${esc(T('canvasPipeFail', { title: f.title, kind: T(f.kind === 'image' ? 'canvasImage' : f.kind === 'video' ? 'canvasVideo' : 'canvasVoiceShort'), e: f.error || '', n: fmtN(f.credits) }))}</span><button type="button" class="small" data-a="redo" data-i="f${i}">${esc(T('canvasPipeRedo'))}</button></div>`),
+        ...(pl.issues || []).map((q, i) => `<div class="cvpl-row warn"><span>⚠ ${esc(T('canvasPipeIssue', { title: q.title, list: q.issues.map((x) => T(x.key, x)).join('；'), n: fmtN(q.credits) }))}</span><button type="button" class="small" data-a="redo" data-i="q${i}">${esc(T('canvasPipeRedo'))}</button></div>`),
+      ].join('');
+      const head = pl.status === 'done' ? T(pl.stage === 'sample' ? 'canvasPipeSampleDone' : 'canvasPipeDone') + (rows ? '' : ' · ' + T('canvasPipeAllOk')) : T('canvasPipeState', { stage, status: T('canvasPipeStatus_' + pl.status), step: T('canvasPipeStep_' + pl.step) });
+      const next = pl.status === 'done' && pl.stage === 'sample' ? `<button type="button" class="small primary" data-a="full">${esc(T('canvasPipeGoFull'))}</button>` : '';
+      html = `<div class="cvpl ${pl.status}"><b>${esc(head)}</b><div class="spacer"></div>${next}<button type="button" class="small ghost" data-a="hide">${esc(T('canvasGotIt'))}</button></div>${rows}`;
+    }
+    if (!setHtml(el, html)) return;
+    for (const b of el.querySelectorAll('button')) {
+      b.onclick = async () => {
+        const a = b.dataset.a;
+        if (a === 'cancel') {
+          if (await confirmBox(T('canvasPipeCancelAsk'), T('canvasPipeCancelBtn'))) call('cancelProduce', cv.p.id);
+        } else if (a === 'hide') {
+          cv.pipeHide = pl.id;
+          renderPipe();
+        } else if (a === 'full') produceDialog('all');
+        else if (a === 'heldImg' || a === 'heldVid') {
+          const h = pl.heldList[+b.dataset.i];
+          // 走正常的报价确认；确认生成了才从拦下的单子里去掉
+          const started = await quoteAndGenerate([h.shot], a === 'heldImg' ? 'image' : 'video', { redo: a === 'heldImg' });
+          if (started) call('releaseHeld', cv.p.id, h.shot);
+        } else if (a === 'redo') {
+          const i = b.dataset.i;
+          const f = i[0] === 'f' ? pl.failures[+i.slice(1)] : { ...pl.issues[+i.slice(1)], kind: 'video' };
+          if (f.kind === 'voice') call('generateVoices', cv.p.id, [f.shot]);
+          else quoteAndGenerate([f.shot], f.kind, { redo: true });
+        }
+      };
+    }
+  }
+  async function produceDialog(prefer) {
+    flushSave();
+    clearTimeout(saveTimer);
+    await new Promise((r) => setTimeout(r, 150)); // 等刚才的修改存好，报价按最新的算
+    const [qs, qa] = await Promise.all([call('produceQuote', cv.p.id, { stage: 'sample' }), call('produceQuote', cv.p.id, { stage: 'all' })]);
+    if (!qs || !qa) return;
+    if (qa.error) return showToast(qa.error);
+    // 已经有做好的视频（样片看过了）：默认做全片
+    const hasVideo = cv.p.shots.some((s) => s.versions.some((v) => v.kind === 'video' && v.status === 'done'));
+    let stage = prefer || (hasVideo ? 'all' : 'sample');
+    const parts = (q) =>
+      [q.image.n ? T('canvasPQImage', { n: q.image.n, c: fmtN(q.image.credits) }) : '', q.video.n ? T('canvasPQVideo', { n: q.video.n, c: fmtN(q.video.credits), per: fmtN(q.video.perShot) }) : '', q.voice.n ? T('canvasPQVoice', { n: q.voice.n, c: fmtN(q.voice.credits) }) : '', q.qa?.n ? T('canvasPQQa', { n: q.qa.n, c: fmtN(q.qa.credits) }) : '']
+        .filter(Boolean)
+        .join(' · ') || T('canvasPQNothing');
+    const opt = (k, q, label, tip) => `<label class="cvpd-opt"><input type="radio" name="cvpdStage" value="${k}" ${stage === k ? 'checked' : ''} /><div><b>${esc(label)} · ${esc(T('canvasPQCredits', { c: fmtN(q.total) }))}</b><span>${esc(tip)}</span><span class="cvpd-parts">${esc(parts(q))}</span></div></label>`;
+    const rem = qa.remaining != null ? `<p class="cvq-rem">${esc(T('canvasRemaining', { n: fmtN(qa.remaining) }))}</p>` : '';
+    const res = await showModal(
+      `<h3>${esc(T('canvasProduceBtn'))}</h3>
+       ${opt('sample', qs, T('canvasPDSample'), T('canvasPDSampleTip'))}
+       ${opt('all', qa, T('canvasPDAll'), T('canvasPDAllTip'))}
+       <label class="cvpd-redo"><input type="checkbox" id="cvpdRedo" /> ${esc(T('canvasPQAutoRedo'))}</label>
+       <p class="cvq-note">${esc(T('canvasPDNote'))}</p>${rem}
+       <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="primary" data-ok>${esc(T('canvasPDStart'))}</button></div>`,
+      (box) => () => ({ stage: box.querySelector('input[name=cvpdStage]:checked')?.value || stage, autoRedo: box.querySelector('#cvpdRedo').checked }),
+    );
+    if (!res) return;
+    stage = res.stage;
+    const q = stage === 'sample' ? qs : qa;
+    if (q.remaining != null && q.remaining < q.total) return showToast(T('canvasPQShort', { need: fmtN(q.total), have: fmtN(q.remaining) }));
+    // 合成用的画面比例跟分镜走（竖版短视频最常见）
+    const first = cv.p.shots.find((s) => q.targets.includes(s.id));
+    const aspect = ['9:16', '16:9', '1:1'].includes(first?.video?.aspect) ? first.video.aspect : '9:16';
+    const r = await call('startProduce', cv.p.id, { stage, autoRedo: res.autoRedo, compose: { aspect, subtitles: 'voice', imageSec: 3, transition: 'fade', motion: true, background: 'blur' } });
+    if (r?.error) showToast(r.error);
+    else if (r) cv.pipeHide = null;
+  }
+  $('cvProduce').onclick = () => produceDialog();
+
   // ---------- 报价和生成 ----------
   async function quoteAndGenerate(shotIds, kind, opts = {}) {
     flushSave();
@@ -1081,6 +1188,7 @@
     if (!ok) return;
     const n = await call('generate', cv.p.id, q.items.map((x) => x.id), kind);
     if (n) showToast(T('canvasGenStarted', { n, kind: kindName }), 'info');
+    return !!n;
   }
 
   // ---------- 合成视频 ----------
@@ -1120,7 +1228,7 @@
       order
         .map(
           (it, i) => `<div class="cvm-it" data-i="${i}">${it.kind === 'image' ? `<img src="${fileUrl(it.path)}" />` : it.thumb ? `<img src="${fileUrl(it.thumb)}" />` : '<span class="cvs-v">▶</span>'}
-          <span class="cvm-no">${i + 1}</span><span class="cvm-t">${esc(it.title)}${it.narration ? `<small>🎙 ${esc(it.narration)}</small>` : ''}</span><span class="cvm-k">${esc(T(it.kind === 'video' ? 'canvasVideo' : 'canvasImage'))}${it.voice ? ` · ${esc(T('canvasVoiceSec', { n: it.voice }))}` : ''}</span>
+          <span class="cvm-no">${i + 1}</span><span class="cvm-t">${esc(it.title)}${it.narration ? `<small>🎙 ${esc(it.narration)}</small>` : ''}</span><span class="cvm-k">${esc(T(it.kind === 'video' ? 'canvasVideo' : 'canvasImage'))}${it.native ? ` · ${esc(T('canvasVoiceNativeTag'))}` : it.voice ? ` · ${esc(T('canvasVoiceSec', { n: it.voice }))}` : ''}</span>
           <button type="button" class="small" data-mv="-1" ${i === 0 ? 'disabled' : ''}>↑</button><button type="button" class="small" data-mv="1" ${i === order.length - 1 ? 'disabled' : ''}>↓</button><button type="button" class="small" data-rm>×</button></div>`,
         )
         .join('');
@@ -1333,7 +1441,7 @@
       withLine
         .map((s) => {
           const need = q?.shots?.some((x) => x.id === s.id);
-          return `<div class="cvv-it"><b>${esc(s.title)}</b><span>${esc(s.narration.trim())}</span><i class="${need ? 'need' : 'ok'}">${esc(need ? T('canvasVoiceWill') : T('canvasVoiceSec', { n: s.voice?.duration || 0 }))}</i></div>`;
+          return `<div class="cvv-it"><b>${esc(s.title)}</b><span>${esc(s.narration.trim())}</span><i class="${need ? 'need' : 'ok'}">${esc(need ? T('canvasVoiceWill') : s.nativeVoice ? T('canvasVoiceNativeTag') : T('canvasVoiceSec', { n: s.voice?.duration || 0 }))}</i></div>`;
         })
         .join('');
     const sumText = () => (q?.shots?.length ? T('canvasVoiceSum', { n: q.shots.length, cost: q.credits != null ? fmtN(q.credits) : '?' }) : T('canvasVoiceAllDone'));
@@ -1444,6 +1552,7 @@
   function renderAll() {
     if (!cv.p) return;
     renderTop();
+    renderPipe();
     renderBoard();
     renderBar();
     renderSeq();

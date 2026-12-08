@@ -24,8 +24,10 @@ for (const name of fs.readdirSync(SRC).sort()) {
   if (p.name !== name) throw new Error(`${name}: plugin.json 里的 name 要和文件夹同名`);
   if (!p.version) throw new Error(`${name}: 缺 version`);
   const zip = `${name}-${p.version}.zip`;
-  // -X 不带系统属性；排除 .DS_Store
-  execFileSync('zip', ['-qrX', path.join(OUT, zip), name, '-x', '*.DS_Store'], { cwd: SRC });
+  // 用 Python zipfile 打包：中文文件名会带 UTF-8 标记，Windows 自带 tar 解压才不乱码；排除 .DS_Store
+  const py = 'import os,sys,zipfile\nout,name=sys.argv[1],sys.argv[2]\nwith zipfile.ZipFile(out,"w",zipfile.ZIP_DEFLATED) as z:\n  for r,ds,fs in os.walk(name):\n    ds.sort()\n    for f in sorted(fs):\n      if f!=".DS_Store": z.write(os.path.join(r,f))\n';
+  fs.rmSync(path.join(OUT, zip), { force: true });
+  execFileSync('python3', ['-I', '-c', py, path.join(OUT, zip), name], { cwd: SRC });
   market.push({
     name,
     displayName: p.displayName || name,

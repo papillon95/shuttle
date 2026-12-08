@@ -6,6 +6,7 @@
 // 用的数据目录：环境变量 SHUTTLE_SMOKE_PROFILE（默认 ~/.shuttle-admin-profile，需要已登录）。
 // 测试自己建的对话、画布项目，结束时都会删掉；同一个数据目录的 Shuttle 不能同时开着（会自动关掉再测）。
 import { spawn, execSync } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,6 +65,16 @@ async function run(js) {
   const m = await p;
   if (m.result?.exceptionDetails) throw new Error(m.result.exceptionDetails.exception?.description || m.result.exceptionDetails.text);
   return m.result?.result?.value;
+}
+
+/** SMOKE_SHOTS=目录 时把关键界面截图存下来（给人看效果用） */
+async function shot(name) {
+  if (!process.env.SMOKE_SHOTS) return;
+  const id = ++seq;
+  const p = new Promise((r) => pending.set(id, r));
+  ws.send(JSON.stringify({ id, method: 'Page.captureScreenshot', params: { format: 'png' } }));
+  const m = await p;
+  if (m.result?.data) fs.writeFileSync(path.join(process.env.SMOKE_SHOTS, name + '.png'), Buffer.from(m.result.data, 'base64'));
 }
 
 // ---------- 用例 ----------
@@ -157,6 +168,14 @@ try {
       const K = (key, o = {}) => document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...o }));
       const cards = document.querySelectorAll('.cv-card[data-id]').length; K('='); const zin = st.zoom; K('0'); const fit = st.zoom;
       return (cards === 2 && zin > 1 && fit <= 1) || { cards, zin, fit };`));
+  await check('画布：一键出片弹出样片 / 全片两个选项和价格，取消不生成', async () => {
+    await run(`document.getElementById('cvProduce').click(); for (let i = 0; i < 40 && !document.querySelector('#cvModalBox .cvpd-opt'); i++) await new Promise(r => setTimeout(r, 150));`);
+    await shot('produce-dialog');
+    return run(`const opts = document.querySelectorAll('#cvModalBox .cvpd-opt').length;
+      const txt = document.getElementById('cvModalBox').textContent; document.querySelector('#cvModalBox [data-close]')?.click(); await new Promise(r => setTimeout(r, 100));
+      const pipe = document.getElementById('cvPipe').textContent.trim();
+      return (opts === 2 && /额度|credits/.test(txt) && document.getElementById('cvModal').classList.contains('hidden') && !pipe) || { opts, txt: txt.slice(0, 200), pipe };`);
+  });
   await check('画布：勾选后按 Delete 弹出应用内确认框，Esc 关闭', () =>
     run(`const cb = document.querySelector('.cv-card[data-id] .cvc-sel input'); cb.focus(); cb.click(); await new Promise(r => setTimeout(r, 120));
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })); await new Promise(r => setTimeout(r, 150));
@@ -174,6 +193,21 @@ try {
       K({ ctrlKey: true }); const a = document.body.classList.contains('side-collapsed') !== c0; K({ metaKey: true }); const b = document.body.classList.contains('side-collapsed') !== c0; if (b) K({ metaKey: true });
       return (!a && b) || { ctrlB: a, cmdB: b };`));
 
+  await check('运行中排队：显示在输入框上方，↑ 拿回修改、× 删掉，结束后自动合成一条发出', () =>
+    run(`const cid0 = currentConvId; currentConvId = 'smoke-queue'; setRunning(true);
+      $('input').value = '第一条'; await submit(); $('input').value = '第二条'; await submit();
+      const shown = document.querySelectorAll('#msgQueue .mq-item').length;
+      $('input').value = ''; $('input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })); await new Promise(r => setTimeout(r, 50));
+      const pulled = $('input').value; const left = document.querySelectorAll('#msgQueue .mq-item').length;
+      $('input').value = ''; await submit(); // 空输入 + 没附件 = 停止（这里没在跑，只是不报错）
+      document.querySelector('#msgQueue .mq-del').click(); await new Promise(r => setTimeout(r, 50));
+      const gone = !document.getElementById('msgQueue');
+      $('input').value = '第三条'; await submit(); $('input').value = '第四条'; await submit();
+      let sent = null; const sub0 = submit; submit = async () => { sent = $('input').value; $('input').value = ''; };
+      setRunning(false); flushQueue('smoke-queue', true); submit = sub0;
+      currentConvId = cid0; drawQueue();
+      return (shown === 2 && pulled === '第二条' && left === 1 && gone && sent === '第三条\\n\\n第四条' && !document.getElementById('msgQueue')) || { shown, pulled, left, gone, sent };`));
+
   if (WITH_CHAT) {
     const wait = `const tw = Date.now(); await new Promise(r => setTimeout(r, 1500)); while (running && Date.now() - tw < 120000) await new Promise(r => setTimeout(r, 300));`;
     await check('对话：发消息能收到回复', async () => {
@@ -189,16 +223,18 @@ try {
       cleanup.convs.add(r.id);
       return (r.last?.role === 'assistant' && r.last.stopped === true && r.last.content.length > 50) || JSON.stringify(r.last || {}).slice(0, 200);
     });
-    await check('对话：回答中途插话，马上按新要求重来', async () => {
-      const r = await run(`await newChatIn(''); $('input').value = '写一篇 1500 字的文章介绍咖啡的历史'; await submit(); // 内容要长：插话时回答一定还在写
-        const t0 = Date.now(); while (!(streamEl && streamText.length >= 120) && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 100)); // 直接看这次回答已收到的文字，不依赖界面刷新
-        $('input').value = '改成只要 1 句英文'; await submit(); ${wait}
-        const c = await window.api.openConv(currentConvId); return { id: currentConvId, roles: c.messages.map(m => m.role + (m.stopped ? '!' : '') + (m.steer ? '^' : '')) };`);
+    await check('对话：回答中途插话，不打断，写完后接着回答插的话', async () => {
+      const r = await run(`await newChatIn(''); $('input').value = '用 5 句话介绍咖啡的历史'; await submit();
+        const t0 = Date.now(); while (!(streamEl && streamText.length >= 20) && Date.now() - t0 < 60000) await new Promise(r => setTimeout(r, 100));
+        $('input').value = '另外，1+1 等于几？只回数字'; await submit(); const queued = document.querySelectorAll('#msgQueue .mq-item').length; ${wait}
+        const c = await window.api.openConv(currentConvId); return { id: currentConvId, queued, roles: c.messages.map(m => m.role + (m.stopped ? '!' : '') + (m.steer ? '^' : '')), last: c.messages[c.messages.length - 1]?.content || '' };`);
       cleanup.convs.add(r.id);
-      return r.roles.join(',') === 'system,user,assistant!,user^,assistant' || r.roles.join(',');
+      const roles = r.roles.join(',');
+      // 插话可能赶上（同一轮里接着答：user^），也可能刚好没赶上（结束后自动作为下一条发出：user）；都不能打断第一段回答
+      return (r.queued === 1 && /^system,user,assistant,user\^?,assistant$/.test(roles) && /2/.test(r.last)) || { roles, queued: r.queued, last: r.last.slice(0, 80) };
     });
     await check('对话：刚发出就插话（还没开始回答）也能收下', async () => {
-      const r = await run(`await newChatIn(''); $('input').value = '写一篇 1500 字的文章介绍茶的历史'; await submit();
+      const r = await run(`await newChatIn(''); $('input').value = '用 3 句话介绍茶的历史'; await submit();
         await new Promise(r => setTimeout(r, 300)); $('input').value = '改成只要 1 句英文'; await submit(); ${wait}
         const c = await window.api.openConv(currentConvId); return { id: currentConvId, steered: c.messages.some(m => m.role === 'user' && m.steer) };`);
       cleanup.convs.add(r.id);

@@ -1613,6 +1613,8 @@ async function openConv(id) {
     } else if (!c.partialThink) showThinking(T('thinking'));
   }
   setRunning(runningConvs.has(c.id));
+  drawQueue();
+  if (!c.running && msgQueues.has(c.id)) setTimeout(() => flushQueue(c.id, !queueHold.delete(c.id)), 0);
   if (confirmQueue.has(c.id)) {
     showConfirm(confirmQueue.get(c.id));
     confirmQueue.delete(c.id);
@@ -2076,32 +2078,120 @@ async function showProgress(question) {
   append(note);
 }
 
+// ---------- 运行中排队的消息（仿 Claude）----------
+// AI 干活时照样可以发消息：先显示在输入框上方的「排队中」，不打断当前任务。
+// steer：已交给主进程，AI 做完当前这一步就会看到（那时才进对话记录）；
+// after：带图片 / 文件、或刚好没赶上的，等这次回答结束后和其他排队的消息合成一条自动发出。
+// 排队中的消息可以删掉，也可以拿回输入框改（输入框为空时按 ↑ 拿回最后一条）。
+const msgQueues = new Map(); // convId -> [{ kind, text, images, files }]
+const queueHold = new Set(); // 在后台停止 / 出错的对话：排队的消息回来时放回输入框
+const queueOf = (cid) => msgQueues.get(cid) || [];
+function setQueue(cid, q) {
+  if (q.length) msgQueues.set(cid, q);
+  else msgQueues.delete(cid);
+  if (cid === currentConvId) drawQueue();
+}
+function drawQueue() {
+  let box = $('msgQueue');
+  const q = currentConvId ? queueOf(currentConvId) : [];
+  if (!q.length) return box?.remove();
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'msgQueue';
+    box.className = 'msg-queue';
+    document.querySelector('.composer-box').before(box);
+  }
+  box.innerHTML =
+    `<div class="mq-head">${esc(T('queueHead'))}</div>` +
+    q
+      .map((x, i) => {
+        const extra = x.images.length + x.files.length;
+        return `<div class="mq-item" data-i="${i}"><span class="mq-text">${esc(x.text || '')}${extra ? `<small>📎 ${extra}</small>` : ''}</span><button type="button" class="mq-edit" title="${esc(T('queueEdit'))}">✎</button><button type="button" class="mq-del" title="${esc(T('queueDel'))}">×</button></div>`;
+      })
+      .join('');
+  box.querySelectorAll('.mq-item').forEach((el) => {
+    const i = Number(el.dataset.i);
+    el.querySelector('.mq-del').onclick = () => unqueue(currentConvId, i, false);
+    el.querySelector('.mq-edit').onclick = () => unqueue(currentConvId, i, true);
+  });
+}
+/** 拿掉排队中的第 i 条；edit=true 时放回输入框 */
+async function unqueue(cid, i, edit) {
+  const q = queueOf(cid).slice();
+  const it = q[i];
+  if (!it) return;
+  if (it.kind === 'steer') {
+    const idx = q.slice(0, i).filter((x) => x.kind === 'steer').length;
+    const r = await window.api.steerRemove(cid, idx, it.text);
+    if (!r?.ok) return showToast(T('queueTaken'), 'info'); // 已经交给 AI 了
+  }
+  q.splice(i, 1);
+  setQueue(cid, q);
+  if (edit) {
+    const cur = $('input').value.trim();
+    $('input').value = [it.text, cur].filter(Boolean).join('\n');
+    pendingImages = [...pendingImages, ...it.images.map((url) => ({ url }))];
+    pendingFiles = [...pendingFiles, ...it.files];
+    renderAttachments();
+    autosizeInput();
+    updateSendBtn();
+    $('input').focus();
+  }
+}
+// AI 看到了插话：这时才把它们放进对话记录
+function queueApplied(cid) {
+  const q = queueOf(cid);
+  const taken = q.filter((x) => x.kind === 'steer');
+  if (!taken.length) return;
+  if (cid === currentConvId) for (const x of taken) addUserMsg(userHtml(x.text), { text: x.text, images: [], files: [] });
+  setQueue(cid, q.filter((x) => x.kind !== 'steer'));
+}
+// 任务结束：排队的合成一条接着发（send=false：停止 / 出错，放回输入框由用户决定）
+function flushQueue(cid, send) {
+  const q = queueOf(cid);
+  if (!q.length || running || cid !== currentConvId) return;
+  setQueue(cid, []);
+  const text = q.map((x) => x.text).filter(Boolean).join('\n\n');
+  pendingImages = [...pendingImages, ...q.flatMap((x) => x.images.map((url) => ({ url })))];
+  pendingFiles = [...pendingFiles, ...q.flatMap((x) => x.files)];
+  const cur = $('input').value.trim();
+  $('input').value = [text, cur].filter(Boolean).join('\n');
+  autosizeInput();
+  renderAttachments();
+  updateSendBtn();
+  if (send && !cur) submit();
+  else showToast(T('steerBack'), 'info');
+}
 async function submit() {
   document.querySelectorAll('.plan-go').forEach((x) => x.remove());
   document.getElementById('undoBar')?.remove();
   if (running) {
     const t = $('input').value.trim();
-    if (!t) {
+    const withFiles = pendingImages.length + pendingFiles.length > 0;
+    if (!t && !withFiles) {
       window.api.stop(currentConvId);
       return;
     }
     // 问「到哪了 / 好了吗」：直接按运行状态回答，不交给模型、不打断
-    if (!pendingImages.length && !pendingFiles.length && isProgressAsk(t)) {
+    if (!withFiles && isProgressAsk(t)) {
       $('input').value = '';
       autosizeInput();
       updateSendBtn();
       stickBottom = true;
       return showProgress(t);
     }
-    // 运行中输入了文字：插话，不打断
-    if (pendingImages.length || pendingFiles.length) return showToast(T('steerNoFiles'), 'info');
-    const r = await window.api.steer(currentConvId, t);
-    if (!r?.ok) return showToast(T('steerLate'), 'info');
+    // 运行中发消息：进排队，不打断。纯文字马上交给主进程（做完当前这一步 AI 就看到）；带图片 / 文件的等这次回答结束后发
+    const cid = currentConvId;
+    if (!cid) return showToast(T('steerLate'), 'info'); // 新对话刚发出、还没拿到编号（不到一秒）：先留在输入框
+    const r = withFiles ? null : await window.api.steer(cid, t);
+    const item = { kind: r?.ok ? 'steer' : 'after', text: t, images: pendingImages.map((i) => i.url), files: pendingFiles.slice() };
     $('input').value = '';
+    pendingImages = [];
+    pendingFiles = [];
+    renderAttachments();
     autosizeInput();
     updateSendBtn();
-    stickBottom = true;
-    addUserMsg(userHtml(t), { text: t, images: [], files: [] }).classList.add('steer-pending');
+    setQueue(cid, [...queueOf(cid), item]);
     return;
   }
   const text0 = $('input').value.trim();
@@ -2532,6 +2622,14 @@ $('input').addEventListener('blur', () => {
   cmpSug.seq++; // 还在等文件列表的请求作废
   setTimeout(closeCmpSug, 120);
 });
+// 输入框为空时按 ↑：把最后一条排队中的消息拿回来改（仿 Claude）
+$('input').addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowUp' || e.isComposing || cmpSug.el || $('input').value || !currentConvId) return;
+  const q = queueOf(currentConvId);
+  if (!q.length) return;
+  e.preventDefault();
+  unqueue(currentConvId, q.length - 1, true);
+});
 $('input').addEventListener('keydown', (e) => {
   if (!cmpSug.el || e.isComposing) return;
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -2702,7 +2800,11 @@ function backgroundEvent(evt) {
   else if (evt.type === 'done') {
     confirmQueue.delete(evt.convId);
     if (!evt.stopped) unreadConvs.add(evt.convId);
-  } else return;
+    // 后台对话里排队的消息：停止 / 出错的，回到这个对话时放回输入框，不自动发
+    if ((evt.stopped || evt.failed) && msgQueues.has(evt.convId)) queueHold.add(evt.convId);
+  } else if (evt.type === 'steer-applied') return queueApplied(evt.convId);
+  else if (evt.type === 'steer-left') return setQueue(evt.convId, queueOf(evt.convId).map((x) => (x.kind === 'steer' ? { ...x, kind: 'after' } : x)));
+  else return;
   refreshConvs();
 }
 window.api.onEvent((evt) => {
@@ -2720,21 +2822,12 @@ window.api.onEvent((evt) => {
   }
   switch (evt.type) {
     case 'steer-applied':
-      document.querySelectorAll('.msg.user.steer-pending').forEach((x) => x.classList.remove('steer-pending'));
+      queueApplied(currentConvId);
       break;
-    case 'steer-left': {
-      // 插话没赶上（任务刚好结束或停止）：从对话里拿掉，放回输入框
-      document.querySelectorAll('.msg.user.steer-pending').forEach((x) => {
-        if (x.nextElementSibling?.classList.contains('user-acts')) x.nextElementSibling.remove();
-        x.remove();
-      });
-      const cur = $('input').value.trim();
-      $('input').value = [...evt.texts, cur].filter(Boolean).join('\n');
-      autosizeInput();
-      updateSendBtn();
-      showToast(T('steerBack'), 'info');
+    case 'steer-left':
+      // 插话没赶上（任务刚好结束 / 停止 / 出错）：留在排队里，任务结束时一起处理（正常结束自动发，停止出错放回输入框）
+      setQueue(currentConvId, queueOf(currentConvId).map((x) => (x.kind === 'steer' ? { ...x, kind: 'after' } : x)));
       break;
-    }
     case 'memory-changed':
       if (!$('settingsModal')?.classList.contains('hidden')) renderMemory();
       break;
@@ -2762,6 +2855,25 @@ window.api.onEvent((evt) => {
           submit();
         };
         n.appendChild(b);
+      }
+      // 超出预计 / 没有进展：停下来让用户选
+      if (evt.overBudget) {
+        const row = document.createElement('span');
+        row.className = 'guard-chips';
+        for (const [label, msg, cls] of [['guardContinue', 'guardContinueMsg', 'primary'], ['guardOther', 'guardOtherMsg', ''], ['guardEnough', '', '']]) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = (cls + ' small continue-btn').trim();
+          b.textContent = T(label);
+          b.onclick = () => {
+            row.remove();
+            if (!msg) return;
+            $('input').value = T(msg);
+            submit();
+          };
+          row.appendChild(b);
+        }
+        n.appendChild(row);
       }
       append(n);
       break;
@@ -3021,6 +3133,8 @@ window.api.onEvent((evt) => {
       renderExpertBar();
       if (runWasPlan && !evt.stopped && !evt.failed) setTimeout(addPlanGo, 0);
       runWasPlan = false;
+      // 运行中排队的消息：正常结束就接着发；停止 / 出错就放回输入框
+      setTimeout(() => flushQueue(currentConvId, !evt.stopped && !evt.failed), 0);
       break;
   }
 });

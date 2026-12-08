@@ -3,6 +3,7 @@ const attachments = require('./attachments');
 const animate = require('./animate');
 const remote = require('./remote');
 const errlog = require('./errlog');
+const { createGuard } = require('./guard');
 const experts = require('./experts');
 const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, session, systemPreferences, Notification, clipboard, nativeImage, Menu, powerSaveBlocker, net } = require('electron');
 const path = require('path');
@@ -961,6 +962,9 @@ Rules:
 2. Always read_file before editing. Use edit_file for minimal changes; old_string must be unique and copied from the read_file output (without line numbers). Make independent reads and checks (several files, several environment facts, unrelated check commands) in the same reply instead of one per turn: fewer round trips make the task much faster. Write long files or scripts in several steps (at most ~300 lines each: write the core first, then append or edit); never emit a whole large file at once, or it gets cut off and wasted. For data work (querying a database, statistics, reports), do the fetching, calculation and file writing in as few scripts as possible and run them in one go; keep the code compact (no long comments or line-by-line prints: every character you write costs the user waiting time); when a script fails, fix only the failing lines with edit_file instead of rewriting the whole script. Still check the results once before delivering. When you create files, end by telling the user their full paths. For Excel output, lay it out well: a title row, bold shaded headers, thousands separators and percentage formats (e.g. 0.00%), column widths that fit the content, frozen header, a bold totals row when there is one (none if the user wants plain detail rows or asked to drop totals), notes below the table; the user's explicit requests always win over these defaults; Shuttle also normalises column widths and header style after the task. For PowerPoint, write one generator script (python-pptx if it is installed, otherwise pptxgenjs) with a clean, consistent layout: a title per slide and 3-6 short points or one simple chart; check it once by reading back the slide text, and do not build layout checkers or tweak pixel positions over many rounds. The same goes for Word / PDF: read the text back and look at a preview image at most once, then deliver; previews are approximate conversions (fonts and table widths can differ from what Word shows), so do not keep reworking the layout or digging into the XML because of preview details. Keep the effort in proportion to the request: if the user says not to run something, at most do a syntax check; do not add self-tests, extra features or extra files they did not ask for.
 3. Writing files and running commands may need the user's approval. If the user rejects, stop and ask why instead of trying another way.
 4. Do not run destructive commands (such as rm -rf or git push --force) unless the user explicitly asks.
+4.5 The user can send messages while you are working; they arrive between your steps. If one corrects or changes the current task, adjust to it. If it is a separate question, do not drop or restart the current task: finish it, and answer the new question as well (in your final reply, or briefly right away if it is quick).
+4.6 Match the effort to the job: answer simple questions directly, without a plan, extra checks or self-tests. Verify once; if a check fails, fix only what failed and check again. Preview / screenshot checks at most twice per task unless you say why a third is needed. Do not re-read files you already read unless they changed.
+4.7 Be honest about the result: if something could not be done or was only partly done, say exactly what is missing and why in your final reply; never call it done when it is not.
 5. When done, briefly say which files you changed and how.
 6. To connect an MCP server for the user, use mcp_add_server (then mcp_login for remote servers that need sign-in, or mcp_request_secret when a token / API key is needed). Never ask the user to type passwords, tokens or keys in the chat; if they do, tell them to revoke it and use the secure input instead.
    Never put real passwords, keys or tokens into files you write (documents, prompts meant for other people or AIs, scripts, configs), including ones the user gave you in the chat: use placeholders (e.g. <DB password>) or environment variables (os.environ["DB_PASSWORD"] in scripts, $DB_PASSWORD in commands), and use request_secret only when you really need the real value to run something the user asked you to run (if they only asked you to write a script or document, do not pop it up just to test). Do not repeat passwords in your replies either.
@@ -988,6 +992,9 @@ ${identityLine()}
 2. 修改文件前必须先 read_file 查看原文；用 edit_file 做最小化修改，old_string 照 read_file 看到的原文抄写（不带行号）并且唯一。互不依赖的读取和查询（读几个文件、查几项环境信息、跑几条互不相关的检查命令）放在同一次回复里一起调用，少来回几次，任务会快很多。写长文件、长脚本时分几次写（每次不超过约 300 行，先写主体再追加或修改），不要一次输出整份：太长会被截断，整段白写。处理数据（查库、统计、做报表）时：取数、计算、写文件尽量放在一两个脚本里一次跑完；代码写紧凑，不写大段注释和逐行打印（你写的每个字用户都要等）；脚本报错时用 edit_file 只改出错的几行，不要整份重写。交付前照样把结果核对一遍。生成了文件就在最后告诉用户完整路径。做 Excel 时注意排版：第一行放表名，表头加粗加底色，数字用千分位、比例用百分比格式（如 0.00%），列宽按内容设，冻结表头，有合计时合计行加粗（用户要纯明细、说了去掉合计时就不加），口径说明写在表格下方；以上都以用户的明确要求为准；Shuttle 在任务结束后还会自动统一列宽和表头样式。做 PPT 时写一个生成脚本（装了 python-pptx 就用它，否则用 pptxgenjs），版式简洁统一：每页一个标题，3～6 条精炼要点或一张简单图表；做完读一遍每页文字检查一次就行，不要写版式检查器、来回微调像素位置。做 Word / PDF 也一样：生成后读一遍文字、最多看一次预览图确认就交付；预览图是转换出来的近似效果，字体、表格宽度和用户用 Word 打开时可能略有差别，不要为了预览里的细节反复改版式、查 XML。工作量和要求相称：用户说了不用运行，最多做语法检查；不要自己加用户没要的自测、功能和文件。
 3. 写文件、执行命令可能需要用户确认，用户拒绝时请停下来询问原因，不要换个方式硬做。
 4. 不要执行破坏性命令（如 rm -rf、git push --force），除非用户明确要求。
+4.5 你干活的过程中用户可以继续发消息，会在你两步之间送到。是对当前任务的修正、补充，就按新要求调整；是另一个问题，不要丢下或重来当前任务：把当前任务做完，同时回答新问题（放在最后的回复里一起说；问题很简单的也可以先简短回答再接着做）。
+4.6 力气和事情相称：简单问题直接回答，不建计划、不额外检查、不写自测。验证只做一次，失败了只修失败的那处再验一次。预览 / 截图类检查一个任务最多两次，第三次要说明理由。读过、没改过的文件不要再读。
+4.7 结果要说实话：做不到或只做了一部分，最后的回复里直接说清楚哪些没做、为什么；没做完不要说「已完成」。
 5. 完成后用简洁的中文说明你改了哪些文件、改了什么。始终用中文回答（用户改用别的语言提问时跟着用户的语言），即使工具输出、命令结果、代码、网页内容是英文也一样。
 6. 用户想连接 MCP 服务时，用 mcp_add_server 添加；远程服务需要登录就调用 mcp_login 弹出授权页；需要 Token / API Key 就调用 mcp_request_secret 让用户在安全输入框里填。绝不要让用户在对话里发送密码、Token 或密钥；如果用户已经发了，提醒他尽快作废并改用安全输入框。
    写进文件的内容（文档、交给别人或别的 AI 的提示词、脚本、配置）里一律不要出现真实的密码、密钥、Token，用户在对话里给过的也一样：用占位符（如 <数据库密码>）或环境变量（脚本里读 os.environ["DB_PASSWORD"]，命令里用 $DB_PASSWORD），用户要你实际运行、必须用真实值时才用 request_secret 让用户在安全输入框里填（用户只让写脚本 / 文档时，不要为了自测弹框要密码）。回答里也不要原样复述密码。
@@ -1155,6 +1162,11 @@ const OLD_TOOL_TAIL = 800;
 const TURN_CLIP_AT = 0.6;
 const TURN_CLIP_TO = 0.5;
 const TURN_TOOL_KEEP = 6;
+// 同一轮（一条用户消息之后的多步工具调用）里，最近几个工具结果保持原样，更早的大段结果只留头尾（仿 Claude 清理旧工具结果）：
+// 长任务每一步都要把前面读过的文件、命令输出整段重读一遍，越往后越慢越贵（线上长任务每步读入约 4.3 万 token）。
+// 只裁发给模型的那一份；裁过的不会再变（开头不变，缓存照样命中）
+const IN_TURN_KEEP = 4;
+const IN_TURN_CHARS = 4000;
 const CTX_KEEP = 0.15; // 整理后保留的最近内容不超过上限的 15%（其余由摘要代替）
 const CTX_DEFAULT_RATIO = 0.4; // 还没测出时：每个字符约 0.4 token
 const CTX_RATIO_MAX = 0.8; // 正常文字最多约 1 字 0.75 token（纯中文）；厂商报的比这还高就是虚高，不拿来校准
@@ -1247,7 +1259,10 @@ function compactMessages(messages, c) {
       ...rest,
     ];
   }
-  const out = messages.map(({ userText, attachments, expert, expertAsk, expertModel, undoNote, steer, autoContinue, toolImages, thinking, thinkSecs, stopped, planDone, ...m }) => m);
+  // 干活中途用户发来的消息：告诉模型这是中途来的、当前任务还没完（仿 Claude：不丢下手上的活，也不能忽略这条）
+  const out = messages.map(({ userText, attachments, expert, expertAsk, expertModel, undoNote, steer, autoContinue, toolImages, thinking, thinkSecs, stopped, planDone, ...m }) =>
+    steer && typeof m.content === 'string' ? { ...m, content: T('steerWrap', { t: m.content }) } : m
+  );
   // 图片的 base64 不按字符计（厂商按每张约 1000 token 计费），否则带一张图就会把旧对话全挤掉
   const size = () => charsOf(out);
   const budget = c?.ctxRatio ? Math.round(ctxLimit(loadSettings()) / ctxRatioOf(c)) : CONTEXT_BUDGET_CHARS;
@@ -1283,21 +1298,45 @@ function compactMessages(messages, c) {
       };
     }
   }
+  // 读用户附加文件的结果不裁（用户给的材料要一直看得到）
+  const attached = new Set(c?.attachedFiles || []);
+  const protectedIds = new Set();
+  for (let i = lastUserIdx + 1; i < out.length; i++) {
+    for (const tc of out[i].tool_calls || []) {
+      if (tc.function?.name !== 'read_file') continue;
+      try {
+        const p = JSON.parse(tc.function.arguments || '{}').path;
+        if (p && (attached.has(path.resolve(p)) || attached.has(path.resolve(c?.workspace || '', p)))) protectedIds.add(tc.id);
+      } catch {}
+    }
+  }
+  const idx = [];
+  for (let i = lastUserIdx + 1; i < out.length; i++) if (out[i].role === 'tool' && typeof out[i].content === 'string') idx.push(i);
+  // 1.65 这一轮里较早的大段工具结果、写文件的大段参数：只留头尾（最近 IN_TURN_KEEP 个不动）
+  for (const i of idx.slice(0, Math.max(0, idx.length - IN_TURN_KEEP))) {
+    if (out[i].content.length > IN_TURN_CHARS && !protectedIds.has(out[i].tool_call_id)) out[i] = { ...out[i], content: clip(out[i].content) };
+  }
+  const calls = [];
+  for (let i = lastUserIdx + 1; i < out.length; i++) if (out[i].role === 'assistant' && out[i].tool_calls?.length) calls.push(i);
+  for (const i of calls.slice(0, Math.max(0, calls.length - IN_TURN_KEEP))) {
+    const m = out[i];
+    if (!m.tool_calls.some((tc) => (tc.function?.arguments || '').length > IN_TURN_CHARS)) continue;
+    out[i] = {
+      ...m,
+      tool_calls: m.tool_calls.map((tc) => {
+        if ((tc.function?.arguments || '').length <= IN_TURN_CHARS) return tc;
+        try {
+          const a = JSON.parse(tc.function.arguments);
+          for (const k of Object.keys(a)) if (typeof a[k] === 'string' && a[k].length > IN_TURN_CHARS) a[k] = clip(a[k]);
+          return { ...tc, function: { ...tc.function, arguments: JSON.stringify(a) } };
+        } catch {
+          return tc;
+        }
+      }),
+    };
+  }
   // 1.7 这一轮内容快撑满上下文了：更早的大段工具结果从最早的开始只留头尾（最近几个、读用户附加文件的不动）
   if (size() > budget * TURN_CLIP_AT) {
-    const attached = new Set(c?.attachedFiles || []);
-    const protectedIds = new Set();
-    for (let i = lastUserIdx + 1; i < out.length; i++) {
-      for (const tc of out[i].tool_calls || []) {
-        if (tc.function?.name !== 'read_file') continue;
-        try {
-          const p = JSON.parse(tc.function.arguments || '{}').path;
-          if (p && (attached.has(path.resolve(p)) || attached.has(path.resolve(c?.workspace || '', p)))) protectedIds.add(tc.id);
-        } catch {}
-      }
-    }
-    const idx = [];
-    for (let i = lastUserIdx + 1; i < out.length; i++) if (out[i].role === 'tool' && typeof out[i].content === 'string') idx.push(i);
     for (const i of idx.slice(0, Math.max(0, idx.length - TURN_TOOL_KEEP))) {
       if (size() <= budget * TURN_CLIP_TO) break;
       if (out[i].content.length > OLD_TOOL_CHARS && !protectedIds.has(out[i].tool_call_id)) out[i] = { ...out[i], content: clip(out[i].content) };
@@ -1459,6 +1498,9 @@ async function callModel(settings, signal, c) {
   let effort = settings.useOwnKey ? (effortOff.has(effortKey) ? {} : effortParams(settings.effort, baseUrl, model)) : { x_effort: settings.effort || 'standard' };
   // 这个对话刚从第三方线路收到过乱码：一段时间内让服务器直接走自有线路
   if (!settings.useOwnKey && c && (noThirdConv.get(c.id) || 0) > Date.now()) effort = { ...effort, x_no_third: true };
+  // 属于哪个任务、第几步：服务器记进用量，后台能看每个任务花了多少步、多少钱（不含对话内容）
+  const runT = !settings.useOwnKey && c ? runs.get(c.id) : null;
+  if (runT?.taskId) effort = { ...effort, x_task: { id: runT.taskId, step: runT.taskStep || 0 } };
   // 请求流式返回时顺便要 token 用量（stream_options）；个别厂商不认这个参数，就去掉重试一次并记住
   const post = (withUsage) =>
     fetch(`${baseUrl}/chat/completions`, {
@@ -3082,12 +3124,14 @@ function canvasToolDef() {
     function: {
       name: 'canvas',
       description: en
-        ? 'Work with the user\'s Canvas (storyboard projects in Shuttle: each shot card can generate an image and/or a video, has a line of narration that becomes voice-over and subtitles, and the project can be merged into a finished MP4). Use it when the user wants a short video / ad / skit. Typical flow: 1) add_shots with title, image_prompt, video_prompt and narration (what is said in that shot, short and punchy, one or two sentences); for a recurring character describe it identically in every prompt and give every later shot image_refs=[1] so it matches shot 1; 2) generate kind=image (shows the price and asks the user); 3) optionally generate kind=video for the 2-3 shots that need motion (expensive; ask first); 4) voice (voice, language) to voice all narration; 5) compose (aspect, title, end_card, music) which waits until the MP4 is ready; then check it with video_edit action=inspect. Use wait to wait for running generation (finished images are shown to you), and look to see the adopted images of shots (e.g. check the character after shot 1, then generate the rest). actions: list; read; create (name); add_shots; update_shot (shot, fields); open; generate (kind, shots optional); voice; compose; wait; look (shots optional). Shots can be referred to by id or by number (1 = first). Skits / stories with recurring characters: first add one character-sheet shot per character and generate them, then cast (name, voice, look, shot) so each character has a fixed voice and sheet; later shots use image_refs with character names, and narration written one line per speaker ("Rabbit: ...") is voiced in each character\'s own voice. Use motion and hold on shots for camera moves and reaction pauses. For the next episode, cast with from_project reuses the characters for free. Character-sheet shots are left out of compose automatically; to compose only some shots pass shots. Never edit project files (project.json) or render the video with your own scripts; if this tool cannot do something, tell the user. Voices: ' + voices
-        : '操作用户的「画布」（Shuttle 里的分镜项目：每张分镜卡可以生成图片和 / 或视频，还有一句台词，会配成语音并显示成字幕；最后合成完整的 MP4）。用户想做短视频、广告、小短剧时用它。常规流程：1）add_shots：每个分镜写 title、image_prompt、video_prompt 和 narration（这个镜头里说的台词，一两句，口语、有梗）；有固定角色时每个分镜里把角色外形写得一模一样，并且后面的分镜都设 image_refs=[1]，用第 1 个分镜的图当参考，保持角色一致；2）generate kind=image 生成图片（会给用户看价格确认）；3）需要动起来的 2～3 个镜头再 generate kind=video（贵，先问用户）；4）voice 给所有台词配音（voice 选音色，方言也在这里选）；5）compose 合成成片（aspect、title 顶部系列名、end_card 片尾字卡、music 背景音乐），会等到 MP4 做好再返回；之后用 video_edit action=inspect 检查一遍。生成在跑时用 wait 等它完成（做好的图会给你看）；look 看指定分镜当前采用的图（比如先生成第 1 张确认角色，看过没问题再生成其余的）。action：list；read；create（name）；add_shots；update_shot（shot、fields）；open；generate（kind，shots 不填就是全部）；voice；compose；wait；look（shots 不填就是全部）。分镜可以用编号或序号（1 = 第一个）指定。短剧、有固定角色的故事：先给每个角色加一个定妆图分镜并生成，再用 cast 设好角色（name、voice、look、shot），每个角色有固定音色和定妆图；之后的分镜 image_refs 直接写角色名，narration 一行一个说话人（「兔子：……」），会用各自的音色配音。分镜的 motion、hold 控制运镜和反应镜头的停顿。做下一集时 cast 配合 from_project 直接拿上一集的角色，不花钱。定妆图分镜合成时会自动跳过；只想合其中几个分镜就在 compose 时填 shots。不要手改项目文件（project.json），也不要自己写脚本渲染视频；这个工具做不到的就告诉用户。音色：' + voices,
+        ? 'Work with the user\'s Canvas (storyboard projects in Shuttle: each shot card can generate an image and/or a video, has a line of narration that becomes voice-over and subtitles, and the project can be merged into a finished MP4). Use it when the user wants a short video / ad / skit. Typical flow: 1) add_shots with title, image_prompt, video_prompt and narration (what is said in that shot, short and punchy, one or two sentences); for a recurring character describe it identically in every prompt and give every later shot image_refs=[1] so it matches shot 1; 2) generate kind=image (shows the price and asks the user); 3) optionally generate kind=video for the 2-3 shots that need motion (expensive; ask first); 4) voice (voice, language) to voice all narration; 5) compose (aspect, title, end_card, music) which waits until the MP4 is ready; then check it with video_edit action=inspect. Use wait to wait for running generation (finished images are shown to you), and look to see the adopted images of shots (e.g. check the character after shot 1, then generate the rest). actions: list; read; create (name); add_shots; update_shot (shot, fields); open; generate (kind, shots optional); voice; compose; wait; look (shots optional). Shots can be referred to by id or by number (1 = first). Skits / stories with recurring characters: first add one character-sheet shot per character and generate them, then cast (name, voice, look, shot) so each character has a fixed voice and sheet; later shots use image_refs with character names, and narration written one line per speaker ("Rabbit: ...") is voiced in each character\'s own voice. Use motion and hold on shots for camera moves and reaction pauses. For the next episode, cast with from_project reuses the characters for free. Video shots with dialogue: write the line into video_prompt as "@Rabbit (voice: young, fast) says: \"...\"" so the character speaks on screen with matching lip movement; that shot then uses the audio of the video itself and is not voiced again. Leave the line out of video_prompt (or say no one speaks) to voice it separately instead. The video of a shot covers only that shot (it starts from the image of the shot): one action, no hard cuts inside. Character-sheet shots are left out of compose automatically; to compose only some shots pass shots. Never edit project files (project.json) or render the video with your own scripts; if this tool cannot do something, tell the user. Preferred way to make the film once the shots (and cast) are written: produce stage=sample makes one key shot so the user can check it cheaply (the price of the sample and of the whole film is shown once); after the user approves, produce stage=all makes everything else, voices and composes in one go and reports failed shots and automatic check problems with redo prices (never redo on your own; ask the user). If the user said to just finish it, skip the sample and use stage=all directly. Use generate / voice / compose only to fix single shots. Voices: ' + voices
+        : '操作用户的「画布」（Shuttle 里的分镜项目：每张分镜卡可以生成图片和 / 或视频，还有一句台词，会配成语音并显示成字幕；最后合成完整的 MP4）。用户想做短视频、广告、小短剧时用它。常规流程：1）add_shots：每个分镜写 title、image_prompt、video_prompt 和 narration（这个镜头里说的台词，一两句，口语、有梗）；有固定角色时每个分镜里把角色外形写得一模一样，并且后面的分镜都设 image_refs=[1]，用第 1 个分镜的图当参考，保持角色一致；2）generate kind=image 生成图片（会给用户看价格确认）；3）需要动起来的 2～3 个镜头再 generate kind=video（贵，先问用户）；4）voice 给所有台词配音（voice 选音色，方言也在这里选）；5）compose 合成成片（aspect、title 顶部系列名、end_card 片尾字卡、music 背景音乐），会等到 MP4 做好再返回；之后用 video_edit action=inspect 检查一遍。生成在跑时用 wait 等它完成（做好的图会给你看）；look 看指定分镜当前采用的图（比如先生成第 1 张确认角色，看过没问题再生成其余的）。action：list；read；create（name）；add_shots；update_shot（shot、fields）；open；generate（kind，shots 不填就是全部）；voice；compose；wait；look（shots 不填就是全部）。分镜可以用编号或序号（1 = 第一个）指定。短剧、有固定角色的故事：先给每个角色加一个定妆图分镜并生成，再用 cast 设好角色（name、voice、look、shot），每个角色有固定音色和定妆图；之后的分镜 image_refs 直接写角色名，narration 一行一个说话人（「兔子：……」），会用各自的音色配音。分镜的 motion、hold 控制运镜和反应镜头的停顿。做下一集时 cast 配合 from_project 直接拿上一集的角色，不花钱。视频镜头里有台词时，把台词写进 video_prompt：「@兔子（音色：清亮少年音，语速快）说：「……」」，角色会在视频里自己说、口型对得上，这一镜合成时用视频原声、不再另配音；不想让视频开口就别在 video_prompt 里写台词（或写明无人说话），台词会另外配音。每个分镜的视频只拍这一个镜头（以这一镜的图为首帧）：一个动作，不在里面硬切。定妆图分镜合成时会自动跳过；只想合其中几个分镜就在 compose 时填 shots。不要手改项目文件（project.json），也不要自己写脚本渲染视频；这个工具做不到的就告诉用户。分镜（和角色）写好后出片优先用 produce：stage=sample 先做 1 个关键镜头给用户看（样片和全片的价格一次报给用户），用户说可以再 produce stage=all 把其余镜头全部做完、配音、合成，一次跑完，最后列出没做出来的镜头和质检发现的问题、各自重做的价格（不要自己重做，问用户）。用户说了「直接做完」就跳过样片直接 stage=all。generate / voice / compose 只用来单独修某几个镜头。音色：' + voices,
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list', 'read', 'create', 'add_shots', 'update_shot', 'open', 'cast', 'generate', 'voice', 'compose', 'wait', 'look'] },
+          action: { type: 'string', enum: ['list', 'read', 'create', 'add_shots', 'update_shot', 'open', 'cast', 'produce', 'generate', 'voice', 'compose', 'wait', 'look'] },
+          stage: { type: 'string', enum: ['sample', 'all'], description: en ? 'produce: sample = one key shot first (image + video + voice) so the user can check style, look, voice and motion cheaply; all = every remaining shot, then voice and compose (takes the compose fields)' : 'produce：sample 先只做 1 个关键镜头（图 + 视频 + 配音），让用户花很少的钱确认画风、长相、声音、动作；all 把其余镜头全部做完、配音并合成（合成参数同 compose）' },
+          auto_redo: { type: 'boolean', description: en ? 'produce: redo a video once when the automatic check finds a problem (charged again). Only when the user asked for it' : 'produce：质检发现问题时自动重做一次视频（会再扣钱）。只有用户要求时才开' },
           project: { type: 'string', description: en ? 'Project id or name' : '项目编号或名称' },
           name: { type: 'string', description: en ? 'New project name (create)' : '新项目名称（create）' },
           shots: {
@@ -3215,10 +3259,43 @@ function canvasShowImages(proj, shotIds, callId) {
   if (files.length) toolImages.set(callId, files);
   return files.length;
 }
+/** 看图质检用的模型：平台上最便宜、能看图、不限会员等级的（豆包 Seed Lite 优先：自有线路、不经第三方） */
+function visionQaTarget(settings) {
+  const ok = platformModels().filter((m) => m.supportsVision && !m.minPlanLevel && m.multiplier > 0);
+  const pick = ok.find((m) => /seed.*lite/i.test(m.value)) || ok.find((m) => /flash-lite|flash lite/i.test(m.value)) || ok[0];
+  if (!pick || settings.useOwnKey) return null;
+  return { baseUrl: (settings.serverUrl || DEFAULT_SERVER).replace(/\/$/, '') + '/aidesk/llm', key: token(), model: pick.value, platform: true };
+}
+const canvasQa = require('./canvas-qa');
+/** 看一张分镜图有没有明显问题：sheets = [{ name, path }]，image = 分镜图路径，prompt = 这一镜的描述 */
+async function canvasImageQa({ image, sheets = [], prompt = '' }, signal) {
+  const target = visionQaTarget(loadSettings());
+  if (!target) return { error: 'no_vision_model' };
+  const url = (f) => {
+    const img = nativeImage.createFromPath(f);
+    const sz = img.getSize();
+    const small = Math.max(sz.width, sz.height) > 768 ? img.resize(sz.width >= sz.height ? { width: 768, quality: 'good' } : { height: 768, quality: 'good' }) : img;
+    return 'data:image/jpeg;base64,' + small.toJPEG(82).toString('base64');
+  };
+  const content = [{ type: 'text', text: canvasQa.imageQaPrompt({ names: sheets.map((x) => x.name), prompt, lang }) }];
+  for (const sh of sheets.slice(0, 3)) content.push({ type: 'image_url', image_url: { url: url(sh.path) } });
+  content.push({ type: 'image_url', image_url: { url: url(image) } });
+  const t0 = Date.now();
+  const msg = await callModelQuiet({ ...target, messages: [{ role: 'user', content }], signal });
+  const r = canvasQa.parseImageQa(msg.content);
+  return { ...(r || { ok: null, issues: [] }), raw: String(msg.content || '').slice(0, 600), model: target.model, ms: Date.now() - t0 };
+}
+ipcMain.handle('canvas:qaImage', async (_e, o) => {
+  try {
+    return await canvasImageQa(o || {});
+  } catch (e) {
+    return { error: e.message };
+  }
+});
 /** 等画布里的生成 / 配音都跑完 */
 async function canvasWait(id, maxMs, signal) {
   const t0 = Date.now();
-  const busy = () => canvas.open(id).shots.some((s) => s.versions.some((v) => v.status === 'running') || s.voice?.status === 'running');
+  const busy = () => { const p = canvas.open(id); return p.pipeline?.status === 'running' || p.shots.some((s) => s.versions.some((v) => v.status === 'running') || s.voice?.status === 'running'); };
   while (busy() && Date.now() - t0 < maxMs && !signal?.aborted) await new Promise((r) => setTimeout(r, 2000));
   return !busy();
 }
@@ -3318,6 +3395,47 @@ async function canvasTool(args, signal, callId) {
       const n = canvasShowImages(proj, ids.length ? ids : null, callId);
       return n ? T('canvasImagesShown', { n }) : currentModelSeesImages(loadSettings()) ? T('canvasNoImagesYet') : T('canvasCannotSee');
     }
+    if (a === 'produce') {
+      // 一键出片：报价一次说清（样片 / 全片 / 每镜单价），用户确认一次，之后画布自己跑完，不再逐镜确认
+      const stage = args.stage === 'sample' ? 'sample' : 'all';
+      if (stage === 'all' && !findFfmpeg()) {
+        const { error } = await ensureFfmpeg();
+        if (error) return T('errorPrefix') + error;
+      }
+      const q = await canvas.produceQuote(pr.id, { stage, shotIds: ids });
+      if (q.error) return T('errorPrefix') + q.error;
+      if (q.remaining != null && q.remaining < q.total) return T('errorPrefix') + T('canvasPQShort', { need: q.total.toLocaleString(), have: q.remaining.toLocaleString() });
+      if (q.total > 0) {
+        const lines = [
+          q.image.n ? T('canvasPQImage', { n: q.image.n, c: q.image.credits.toLocaleString() }) : '',
+          q.video.n ? T('canvasPQVideo', { n: q.video.n, c: q.video.credits.toLocaleString(), per: q.video.perShot.toLocaleString() }) : '',
+          q.voice.n ? T('canvasPQVoice', { n: q.voice.n, c: q.voice.credits.toLocaleString() }) : '',
+          q.qa?.n ? T('canvasPQQa', { n: q.qa.n, c: q.qa.credits.toLocaleString() }) : '',
+          q.full ? T('canvasPQFull', { n: q.full.shots, c: q.full.total.toLocaleString() }) : '',
+          T(args.auto_redo ? 'canvasPQAutoRedo' : 'canvasPQNoRedo'),
+          q.remaining != null ? T('canvasRemaining', { n: q.remaining.toLocaleString() }) : '',
+        ].filter(Boolean).join('\n');
+        const ok = await askConfirm({ tool: 'canvas', title: T(stage === 'sample' ? 'canvasPQTitleSample' : 'canvasPQTitleAll', { c: q.total.toLocaleString() }), command: lines });
+        if (!ok) return T('canvasGenRejected');
+      }
+      const r = canvas.startProduce(pr.id, { stage, shotIds: ids, autoRedo: !!args.auto_redo, compose: stage === 'all' ? canvasComposeOpts(args, proj) : null });
+      if (r.error) return T('errorPrefix') + r.error;
+      win?.webContents.send('canvas:event', { type: 'open', id: pr.id });
+      // 等画布跑完（不调模型、不花 token）；中途点了停止也不打断画布，画布里能看进度、能取消
+      const t0 = Date.now();
+      let last = '';
+      for (;;) {
+        const pl = canvas.open(pr.id).pipeline;
+        if (!pl || pl.status !== 'running' || signal?.aborted || Date.now() - t0 > 120 * 60000) break;
+        const st = T('canvasPipeStep_' + pl.step);
+        if (st !== last) send({ type: 'status', text: (last = st) });
+        await new Promise((res) => setTimeout(res, 2000));
+      }
+      const pl = canvas.open(pr.id).pipeline;
+      if (pl?.status === 'running') return T('canvasPipeStillRunning') + '\n\n' + canvas.pipeSummary(pr.id);
+      const shown = stage === 'sample' ? canvasShowImages(canvas.open(pr.id), pl?.targets || null, callId) : 0;
+      return canvas.pipeSummary(pr.id) + (shown ? '\n' + T('canvasImagesShown', { n: shown }) : '') + '\n\n' + (stage === 'sample' ? T('canvasPipeSampleNext') + '\n\n' : '') + canvas.aiSummary(pr.id, { brief: true });
+    }
     if (a === 'compose') {
       // shots 不填：全部分镜（自动跳过定妆图分镜）；填了只合这几个，按填的顺序
       const plan = canvas.composePlan(pr.id, ids.length ? ids : undefined);
@@ -3329,37 +3447,46 @@ async function canvasTool(args, signal, callId) {
       }
       const r = await canvas.compose(pr.id, {
         shotIds: ids.length ? ids : undefined,
-        aspect: ['9:16', '16:9', '1:1'].includes(args.aspect) ? args.aspect : '9:16',
-        title: args.title || '', endCard: args.end_card || '', endSub: args.end_sub || '',
-        // 曲库：情绪（funny / 搞笑…）或曲子编号；本机文件就用文件
-        music: (() => {
-          const m = String(args.music || '').trim();
-          if (!m) return '';
-          const f = path.isAbsolute(m) ? m : path.join(proj.dir, m);
-          return /\.(mp3|m4a|aac|wav|flac|ogg|opus)$/i.test(m) && fs.existsSync(f) ? f : 'bgm:' + m;
-        })(),
-        subtitles: ['voice', 'title', 'none'].includes(args.subtitles) ? args.subtitles : 'voice',
-        imageSec: args.image_sec || 3, transition: 'fade', motion: true, background: 'blur',
-        ...(args.cctv ? { cctv: typeof args.cctv === 'string' ? (() => { try { return JSON.parse(args.cctv); } catch { return {}; } })() : args.cctv } : {}),
+        ...canvasComposeOpts(args, proj),
       });
       if (r.error) return T('errorPrefix') + (r.error === 'no_ffmpeg' ? T('canvasNeedFfmpeg') : r.error);
       win?.webContents.send('canvas:event', { type: 'open', id: pr.id });
       send({ type: 'status', text: T('videoRendering', { p: 0 }) });
-      const t0 = Date.now();
-      let rec;
-      while (Date.now() - t0 < 900000 && !signal?.aborted) {
-        await new Promise((res) => setTimeout(res, 1500));
-        rec = canvas.open(pr.id).composes.find((c) => c.id === r.id);
-        if (!rec || rec.status !== 'running') break;
-        send({ type: 'status', text: T('videoRendering', { p: rec.progress || 0 }) });
-      }
-      if (!rec || rec.status !== 'done') return T('errorPrefix') + T('canvasComposeFailedAi', { e: rec?.error || rec?.status || '' });
-      return T('canvasComposeDoneAi', { path: rec.path, sec: rec.seconds || '?', mb: rec.mb }) + (rec.warning ? '\n⚠ ' + rec.warning : '') + (plan.sheets.length ? '\n' + T('canvasComposeSheets', { list: plan.sheets.map((x) => x.title).join('、') }) : '') + (rec.credit ? '\n' + T('canvasBgmCreditAi', { title: rec.music, id: rec.musicId, credit: rec.credit }) : '');
+      return await canvasComposeWait(pr.id, r.id, plan, signal);
     }
     return T('unknownTool', { name: 'canvas.' + a });
   } catch (e) {
     return T('errorPrefix') + e.message;
   }
+}
+/** 合成参数（compose 和一键出片共用） */
+function canvasComposeOpts(args, proj) {
+  return {
+    aspect: ['9:16', '16:9', '1:1'].includes(args.aspect) ? args.aspect : '9:16',
+    title: args.title || '', endCard: args.end_card || '', endSub: args.end_sub || '',
+    // 曲库：情绪（funny / 搞笑…）或曲子编号；本机文件就用文件
+    music: (() => {
+      const m = String(args.music || '').trim();
+      if (!m) return '';
+      const f = path.isAbsolute(m) ? m : path.join(proj.dir, m);
+      return /\.(mp3|m4a|aac|wav|flac|ogg|opus)$/i.test(m) && fs.existsSync(f) ? f : 'bgm:' + m;
+    })(),
+    subtitles: ['voice', 'title', 'none'].includes(args.subtitles) ? args.subtitles : 'voice',
+    imageSec: args.image_sec || 3, transition: 'fade', motion: true, background: 'blur',
+    ...(args.cctv ? { cctv: typeof args.cctv === 'string' ? (() => { try { return JSON.parse(args.cctv); } catch { return {}; } })() : args.cctv } : {}),
+  };
+}
+async function canvasComposeWait(projectId, composeId, plan, signal) {
+  const t0 = Date.now();
+  let rec;
+  while (Date.now() - t0 < 900000 && !signal?.aborted) {
+    await new Promise((res) => setTimeout(res, 1500));
+    rec = canvas.open(projectId).composes.find((c) => c.id === composeId);
+    if (!rec || rec.status !== 'running') break;
+    send({ type: 'status', text: T('videoRendering', { p: rec.progress || 0 }) });
+  }
+  if (!rec || rec.status !== 'done') return T('errorPrefix') + T('canvasComposeFailedAi', { e: rec?.error || rec?.status || '' });
+  return T('canvasComposeDoneAi', { path: rec.path, sec: rec.seconds || '?', mb: rec.mb }) + (rec.warning ? '\n⚠ ' + rec.warning : '') + (plan.sheets.length ? '\n' + T('canvasComposeSheets', { list: plan.sheets.map((x) => x.title).join('、') }) : '') + (rec.credit ? '\n' + T('canvasBgmCreditAi', { title: rec.music, id: rec.musicId, credit: rec.credit }) : '');
 }
 
 // ---------- 终端面板 ----------
@@ -5505,7 +5632,17 @@ async function runLoop(settings, c, msgs, userText, signal) {
     let taskTokens = 0; // 本次任务（这条用户消息触发的所有模型调用）累计 token
     let taskBilled = 0; // 本次任务实际扣的额度（平台模型才有）
     let taskCalls = 0;
+    // 绕圈检测 + 步数预算（见 guard.js）：超出预计先让模型停下汇报，再不停就结束，界面给「继续 / 换个做法 / 先这样」
+    const guard = createGuard({ workspace: !!c.workspace, agentMode: agentMode() });
+    let guardStopAt = -1;
     const run0 = runs.get(c.id);
+    if (run0) {
+      run0.taskId = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      run0.loopHints = 0;
+      // 用户紧接着说「不对 / 重来」：把上一个任务记成返工
+      if (c.lastTask && Date.now() - c.lastTask.at < 30 * 60000 && looksLikeRework(userText)) reportTask({ taskId: c.lastTask.id, rework: 1 });
+      c.lastTask = { id: run0.taskId, at: Date.now() };
+    }
     if (run0) run0.steerable = true;
     // 回答中途用户插的话：在下一次调用模型前作为用户消息加进去（此时上一步的工具都已有结果，消息顺序合法）
     const takeSteer = () => {
@@ -5525,12 +5662,19 @@ async function runLoop(settings, c, msgs, userText, signal) {
           send({ type: 'notice', text: T('bigTaskHint') });
         }
       }
+      if (guardStopAt >= 0 && step > guardStopAt + 1) {
+        if (run0) run0.outcome = 'over';
+        send({ type: 'notice', text: T('guardStopped', { n: step }), overBudget: true });
+        break;
+      }
       if (step >= maxSteps) {
         // 不当成出错：显示一行提示和「继续」按钮，点了接着做
+        if (run0) run0.outcome = 'max';
         send({ type: 'notice', text: T('maxStepsHit', { n: maxSteps }), maxSteps: true });
         break;
       }
       takeSteer();
+      if (run0) run0.taskStep = step;
       send({ type: 'thinking' });
       const t0 = Date.now();
       let called;
@@ -5749,11 +5893,34 @@ async function runLoop(settings, c, msgs, userText, signal) {
           failStreak = isErr && sig === lastFailSig ? failStreak + 1 : isErr ? 1 : 0;
           lastFailSig = isErr ? sig : '';
           if (failStreak >= 3) result += '\n\n' + T('repeatFailHint', { n: failStreak });
+          else {
+            const h = guard.onTool(call.function.name, call.function.arguments, result, args);
+            if (h) result += '\n\n' + T(h);
+            if (h && run0) run0.loopHints++;
+          }
+          if (call.function.name === 'update_plan' && Array.isArray(args.items)) guard.setPlan(args.items.length);
         }
         send({ type: 'tool', id: call.id, name: call.function.name, args, status: 'done', result, diff });
         msgs.push({ role: 'tool', tool_call_id: call.id, content: result });
         saveConv(c);
         if (run0) run0.tool = null;
+      }
+      {
+        const g = guard.onStep();
+        if (g.hint && run0) run0.loopHints++;
+        if (run0 && /canvas/.test(msg.tool_calls.map((t) => t.function?.name).join(' '))) run0.canvas = true;
+        const notes = [g.hint && T(g.hint), g.note && T(g.note, { n: g.used, b: guard.budget })].filter(Boolean);
+        if (g.stop && guardStopAt < 0) {
+          guardStopAt = step;
+          notes.push(T('guardStopMsg'));
+        }
+        // 附在这一步最后一个工具结果后面（不另加用户消息：不打断「这一轮」，旧结果的裁剪、图片保留都不受影响）
+        const lastTool = msgs[msgs.length - 1];
+        if (notes.length && lastTool?.role === 'tool') {
+          msgs[msgs.length - 1] = { ...lastTool, content: lastTool.content + '\n\n' + notes.join('\n\n') };
+          saveConv(c);
+        }
+        if (g.note === 'budgetOver') guardStopAt = guardStopAt < 0 ? step : guardStopAt;
       }
       // 工具产出的图（成片缩略图）：作为一条隐藏消息给模型看（工具结果只能是文字）
       const shots = msg.tool_calls.flatMap((t) => toolImages.get(t.id) || []);
@@ -5800,7 +5967,8 @@ async function runLoop(settings, c, msgs, userText, signal) {
     for (const [id, cid] of confirmConv) if (cid === c.id) (pendingConfirms.get(id)?.(false), pendingConfirms.delete(id), confirmConv.delete(id));
     // 没赶上的插话（运行刚好结束 / 出错 / 停止）：还给界面放回输入框
     const left = r?.steer?.splice(0) || [];
-    if (left.length) send({ type: 'steer-left', texts: left });
+    // 正常做完：界面自动把这些话作为下一条消息发出去；停止或出错：放回输入框，由用户决定
+    if (left.length) send({ type: 'steer-left', texts: left, auto: !failed && !signal.aborted });
     const cp = runCtx.getStore()?.checkpoint;
     const checkpoint = cp ? saveCheckpoint(c, cp) : null;
     let outputs = [];
@@ -5825,6 +5993,14 @@ async function runLoop(settings, c, msgs, userText, signal) {
       }
     } catch (e) {
       console.warn('[outputs]', e.message);
+    }
+    if (r?.taskId && r.calls) {
+      reportTask({
+        taskId: r.taskId, kind: r.canvas ? 'canvas' : c.workspace ? 'code' : 'chat',
+        model: settings.useOwnKey ? settings.models?.[settings.provider] || settings.provider : effectivePlatformModel(settings),
+        steps: r.calls, tokens: r.tokens || 0, billed: r.billed || 0, secs: Math.round((Date.now() - r.startedAt) / 1000),
+        outcome: failed ? 'failed' : signal.aborted ? 'stopped' : r.outcome || 'done', loopHints: r.loopHints || 0,
+      });
     }
     const speedTip = !failed && !signal.aborted ? speedTipOf(c, settings, r) : null;
     send({ type: 'done', failed, stopped: signal.aborted, ...(speedTip ? { speedTip } : {}), ...(r ? { secs: Math.max(1, Math.round((Date.now() - r.startedAt) / 1000)) } : {}), ...(outputs.length ? { outputs } : {}), ...(secretFiles.length ? { secretFiles } : {}), ...(checkpoint ? { checkpoint: { ...checkpoint, ordinal: checkpoint.ordinal >= 0 ? cpToVis(c, checkpoint.ordinal) : checkpoint.ordinal } } : {}) });
@@ -6586,8 +6762,16 @@ ipcMain.handle('chat:steer', (_e, id, text) => {
   if (!t) return { ok: false, error: 'empty' };
   if (!r || !r.steerable || r.abort.signal.aborted) return { ok: false, error: 'not_running' };
   (r.steer ||= []).push(t);
-  // 模型正在写（还没开始执行工具）：马上停下这次调用，按新要求重来，不用等它把旧要求写完
-  r.callAbort?.abort('steer');
+  // 不打断正在写的内容（长文档写到一半停下就白写了）：做完当前这一步再交给模型，由模型决定是改方向还是做完后一起回答。
+  // 真要马上改方向，用户可以点「停止」
+  return { ok: true };
+});
+// 撤回还没交给模型的插话（界面上排队中的消息点了删除 / 改）；已经交给模型了就撤不回
+ipcMain.handle('chat:steerRemove', (_e, id, idx, text) => {
+  const r = runs.get(id);
+  const q = r?.steer;
+  if (!q || q[idx] !== String(text || '').trim().slice(0, 8000)) return { ok: false };
+  q.splice(idx, 1);
   return { ok: true };
 });
 // 改写提问 / 重新回答：把当前对话退回到第 ordinal 条用户消息之前（之后的内容删掉），界面随后重新发送
@@ -6696,6 +6880,8 @@ canvas.init({
   emit: (e) => win?.webContents.send('canvas:event', e),
   quota: (q) => send({ type: 'quota', quota: q }),
   authExpired: () => send({ type: 'auth-expired' }),
+  // 看图质检（便宜的看图模型）：没有能用的看图模型时返回 error，流水线就跳过这一步
+  imageQa: (o) => canvasImageQa(o),
   notifyDone: (title, body, projectId) => {
     if (win?.isFocused()) return;
     notify(title, body, () => {
@@ -6705,7 +6891,7 @@ canvas.init({
     });
   },
 });
-const CANVAS_METHODS = new Set(['list', 'create', 'open', 'rename', 'remove', 'addShot', 'updateShot', 'deleteShots', 'reorder', 'adopt', 'deleteVersion', 'importAssets', 'deleteAsset', 'assetAsVersion', 'quote', 'generate', 'retrySave', 'composePlan', 'compose', 'cancelCompose', 'deleteCompose', 'exportAdopted', 'setVoiceCfg', 'voiceQuote', 'generateVoices']);
+const CANVAS_METHODS = new Set(['produceQuote', 'startProduce', 'cancelProduce', 'releaseHeld', 'list', 'create', 'open', 'rename', 'remove', 'addShot', 'updateShot', 'deleteShots', 'reorder', 'adopt', 'deleteVersion', 'importAssets', 'deleteAsset', 'assetAsVersion', 'quote', 'generate', 'retrySave', 'composePlan', 'compose', 'cancelCompose', 'deleteCompose', 'exportAdopted', 'setVoiceCfg', 'voiceQuote', 'generateVoices']);
 // 画布「AI 帮我写」：把一句简单的想法扩写成详细的图片 / 视频描述（用便宜快速的模型，不进对话记录）
 ipcMain.handle('canvas:polish', async (_e, { kind, title, text, project } = {}) => {
   if (!currentUser && !loadSettings().useOwnKey) return { error: T('needLogin') }; // 用自己 Key 的不登录也能用
@@ -8161,6 +8347,15 @@ const settingSync = require('./settingsync').create({
 const pullSettings = () => settingSync.pull();
 const pushSettings = (retry) => settingSync.push(retry);
 const schedulePushSettings = () => settingSync.schedule();
+
+// 任务汇总（步数、token、用时、结果、绕圈次数、返工）上报给服务器，只有数字；失败不影响使用
+function reportTask(body) {
+  if (!currentUser) return;
+  api('/aidesk/usage/task', { method: 'POST', token: token(), body }).catch(() => {});
+}
+// 用户说「不对 / 重来 / 还是不行」这类话：上一个任务算返工
+const REWORK_RE = /^(不对|错了|重来|重做|重新(做|来|生成|弄|写)|不是这样|不是我要的|还是不(对|行)|没用|不行)|(还是不对|还是不行|不是我要的|重新做一[遍下次]|再重来|全部重来|做错了)|^(wrong|redo|start over|try again|that'?s not (it|right)|not what i (asked|wanted))/i;
+const looksLikeRework = (t) => REWORK_RE.test(String(t || '').trim().slice(0, 60));
 
 // 每次调用模型后上报用量（只上报数字，不上报对话内容）；失败不影响使用
 function reportUsage(settings, usage, status, latencyMs, errorCode) {
