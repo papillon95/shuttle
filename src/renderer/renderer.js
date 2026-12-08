@@ -17,6 +17,15 @@ window.addEventListener('unhandledrejection', (e) => window.api?.reportError?.({
 
 // ---------- 多语言 ----------
 const lang = () => (settings && settings.language) || 'zh';
+// 新对话页的小图标（线条风格，和软件其他图标一致）
+const EF_ICONS = {
+  canvas: '<svg class="ef-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9.5 4.5 2.5-4.5 2.5z"/></svg>',
+  folder: '<svg class="ef-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  shot: '<svg class="ef-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="3"/></svg>',
+  swap: '<svg class="ef-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M21 3l-7 7"/><path d="M8 21H3v-5"/><path d="M3 21l7-7"/></svg>',
+  chat: '<svg class="ef-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.8 7L4 20l1.1-4.6A8 8 0 1 1 21 12z"/></svg>',
+};
+
 const T = (key, vars) => window.I18N.t(lang(), key, vars);
 const pName = (p) => (lang() === 'en' && p.nameEn) || p.name;
 const mLabel = (m) => (lang() === 'en' && m.labelEn) || m.label;
@@ -47,6 +56,7 @@ function rerenderAll() {
 async function setLanguage(l) {
   settings = await window.api.saveSettings({ language: l });
   rerenderAll();
+  window.dispatchEvent(new Event('shuttle:lang'));
 }
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
@@ -103,12 +113,12 @@ function clearLog() {
       <p>${esc(T(w ? 'emptyBody' : 'emptyBodyChat'))}</p>
       <div class="sugs">${sugs.map((t) => `<button class="sug" type="button">${esc(t)}</button>`).join('')}</div>
       <div class="empty-feats">
-        <button type="button" class="ef" data-act="canvas">🎬 ${esc(T('efCanvas'))}</button>
-        ${w ? '' : `<button type="button" class="ef" data-act="files">📁 ${esc(T('efFiles'))}</button>`}
-        <button type="button" class="ef" data-act="shot">📷 ${esc(T('efShot'))}</button>
-        <button type="button" class="ef" data-act="models">🔀 ${esc(T('efModels'))}</button>
+        <button type="button" class="ef" data-act="canvas">${EF_ICONS.canvas}${esc(T('efCanvas'))}</button>
+        ${w ? '' : `<button type="button" class="ef" data-act="files">${EF_ICONS.folder}${esc(T('efFiles'))}</button>`}
+        <button type="button" class="ef" data-act="shot">${EF_ICONS.shot}${esc(T('efShot'))}</button>
+        <button type="button" class="ef" data-act="models">${EF_ICONS.swap}${esc(T('efModels'))}</button>
       </div>
-      <div class="empty-ws">${w ? `📁 ${esc(T(isDefault ? 'emptyWsDefault' : 'emptyWs', { name: baseName(w) }))} · <a id="emptyWsChange">${esc(T('changeWs'))}</a>` : `💬 ${esc(T('emptyNoFolder'))} · <a id="emptyWsChange">${esc(T('chooseFolderForFiles'))}</a>`}</div>
+      <div class="empty-ws">${w ? `${EF_ICONS.folder}${esc(T(isDefault ? 'emptyWsDefault' : 'emptyWs', { name: baseName(w) }))} · <a id="emptyWsChange">${esc(T('changeWs'))}</a>` : `${EF_ICONS.chat}${esc(T('emptyNoFolder'))} · <a id="emptyWsChange">${esc(T('chooseFolderForFiles'))}</a>`}</div>
       ${w && !isDefault ? `<div class="empty-notes"><a id="genNotes">${esc(T('genNotesLink'))}</a><span class="hint">${esc(T('genNotesHint'))}</span></div>` : ''}
     </div>`;
   $('genNotes')?.addEventListener('click', () => {
@@ -173,7 +183,7 @@ function outputsCard(outputs) {
   box.innerHTML = `<div class="out-head">${esc(T('outputsTitle', { n: outputs.length }))}</div>` +
     outputs.map((f, i) => {
       const dir = f.path.slice(0, f.path.length - f.name.length).replace(/[\\/]$/, '');
-      return `<div class="out-row" data-i="${i}"><span class="out-ic">${OUT_ICON(f.name)}</span><span class="out-main"><a class="out-name" title="${esc(f.path)}">${esc(f.name)}</a><span class="out-sub">${f.secret ? `<span class="out-secret" title="${esc(T('secretFileTip'))}">⚠ ${esc(T('secretFileBadge'))}</span> · ` : ''}${esc(f.created ? T('outputsNew') : T('outputsChanged'))} · ${fmtSize(f.size)} · <span class="out-dir" title="${esc(dir)}">${esc(dir)}</span></span></span>` +
+      return `<div class="out-row" data-i="${i}"><span class="out-ic">${OUT_ICON(f.name)}</span><span class="out-main"><a class="out-name" title="${esc(f.path)}">${esc(f.name)}</a><span class="out-sub">${f.secret ? `<span class="out-secret" title="${esc(T('secretFileTip'))}">⚠ ${esc(T('secretFileBadge'))}</span> · ` : ''}${esc(f.created ? T('outputsNew') : T('outputsChanged'))} · ${fmtSize(f.size)} · <span class="out-dir" title="${esc(dir)}">${esc(shortDir(dir))}</span></span></span>` +
         `<span class="out-acts"><button type="button" class="small out-open">${esc(T('outputsOpen'))}</button><button type="button" class="small ghost out-reveal">${esc(T('revealInFolder'))}</button><button type="button" class="small ghost out-copy">${esc(T('outputsCopyPath'))}</button></span></div>`;
     }).join('');
   box.onclick = (e) => {
@@ -185,6 +195,14 @@ function outputsCard(outputs) {
     else if (e.target.closest('.out-copy')) navigator.clipboard.writeText(f.path).then(() => showToast(T('copied'), 'info'));
   };
   return box;
+}
+/** 文件夹显示成短的：系统临时目录写「临时文件夹」，用户目录写成 ~，层级太深只留最后两级（完整路径放在悬停提示里） */
+function shortDir(dir) {
+  const d = String(dir || '');
+  if (/^(\/private)?\/var\/folders\/|^(\/private)?\/tmp\/|[\\/]AppData[\\/]Local[\\/]Temp[\\/]/i.test(d)) return T('tempFolder');
+  const t = d.replace(/^(\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\\Users\\[^\\]+)/, '~');
+  const parts = t.split(/[\\/]/).filter(Boolean);
+  return parts.length > 3 ? `${parts[0] === '~' ? '~' : ''}/…/${parts.slice(-2).join('/')}` : t;
 }
 function addOutputs(outputs, secretFiles) {
   if (outputs?.length) append(outputsCard(outputs));
@@ -712,7 +730,7 @@ function renderUndoBar(cp) {
   const bar = document.createElement('div');
   bar.id = 'undoBar';
   bar.className = 'undo-bar';
-  const names = cp.files.slice(0, 6).join('、') + (cp.files.length > 6 ? T('andMore', { n: cp.files.length }) : '');
+  const names = cp.files.slice(0, 6).map(baseName).join('、') + (cp.files.length > 6 ? T('andMore', { n: cp.files.length }) : '');
   bar.innerHTML = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg>
     <span class="ub-text" title="${esc(cp.files.join('\n'))}">${esc(T('undoBarText', { n: cp.files.length }))}<small>${esc(names)}</small></span>
     ${cp.git ? `<button type="button" class="ghost small ub-git">${esc(T('gitCommitBtn'))}</button>` : ''}<button type="button" class="ghost small ub-undo">${esc(T('undoBtn'))}</button>`;
@@ -1306,6 +1324,8 @@ function timeAgo(t) {
 // 侧边栏有两个视图：历史对话 / 已归档
 let showArchived = false;
 // 历史对话按时间分组
+var folderLabels = new Map(); // 侧栏里文件夹显示的名字（同名的带上一级目录）
+const folderLabel = (k) => folderLabels.get(k) || baseName(k);
 function convGroup(t) {
   const d0 = new Date();
   d0.setHours(0, 0, 0, 0);
@@ -1357,7 +1377,7 @@ function convItem(c, { flat, needConfirm }) {
   const archBtn = showArchived
     ? `<button class="c-unarch" title="${esc(T('unarchive'))}">${CONV_ICONS.unarchive}</button>`
     : `<button class="c-arch" title="${esc(T('archive'))}">${CONV_ICONS.archive}</button>`;
-  const where = flat ? `<span class="c-where">${esc(c.workspace ? baseName(c.workspace) : T('noFolder'))}</span>` : '';
+  const where = flat ? `<span class="c-where" title="${esc(c.workspace || '')}">${esc(c.workspace ? folderLabel(c.workspace) : T('noFolder'))}</span>` : '';
   el.innerHTML = `<span class="conv-check"></span><div class="c-row"><div class="t">${badge}${esc(c.title)}</div><span class="c-time" title="${esc(new Date(c.updatedAt).toLocaleString())}">${esc(timeAgo(c.updatedAt))}</span></div>${where}<div class="conv-acts"><button class="c-ren" title="${esc(T('rename'))}">${CONV_ICONS.rename}</button>${archBtn}<button class="del" title="${esc(T('delete'))}">${CONV_ICONS.del}</button></div>`;
   el.onclick = (e) => {
     if (selectMode || e.metaKey || e.ctrlKey) return toggleSelect(c.id, e.shiftKey);
@@ -1455,12 +1475,21 @@ async function refreshConvs() {
       groups.get(k).push(c);
     }
     const collapsed = folderCollapsed();
+    // 同名文件夹（比如好几个都叫 work）：名字后面带上一级目录，分得清是哪个
+    const nameCount = {};
+    for (const k of groups.keys()) if (k) nameCount[baseName(k)] = (nameCount[baseName(k)] || 0) + 1;
+    folderLabels = new Map([...groups.keys()].filter(Boolean).map((k) => [k, nameCount[baseName(k)] > 1 ? `${baseName(k)} · ${baseName(k.replace(/[\\/]+[^\\/]+[\\/]*$/, '')) || '/'}` : baseName(k)]));
     for (const [k, items] of groups) {
+      // 只有一个对话的文件夹：不单独占一行标题，对话后面标出文件夹名
+      if (k && items.length === 1 && !collapsed.has(k)) {
+        addItem(items[0], true);
+        continue;
+      }
       const fold = collapsed.has(k);
       const h = document.createElement('div');
       h.className = 'folder-group' + (fold ? ' folded' : '') + ((settings.workspace || '') === k && !currentConvId ? ' current' : '');
       h.title = k || T('noFolderTip');
-      h.innerHTML = `<span class="fg-arrow">${FOLDER_ICONS.arrow}</span><span class="fg-ic">${k ? FOLDER_ICONS.folder : FOLDER_ICONS.chat}</span><span class="fg-name">${esc(k ? baseName(k) : T('noFolder'))}</span><span class="fg-count">${items.length}</span><button class="fg-new" type="button" title="${esc(T(k ? 'newChatInFolder' : 'newChat'))}">${FOLDER_ICONS.plus}</button>`;
+      h.innerHTML = `<span class="fg-arrow">${FOLDER_ICONS.arrow}</span><span class="fg-ic">${k ? FOLDER_ICONS.folder : FOLDER_ICONS.chat}</span><span class="fg-name">${esc(k ? folderLabel(k) : T('noFolder'))}</span><span class="fg-count">${items.length}</span><button class="fg-new" type="button" title="${esc(T(k ? 'newChatInFolder' : 'newChat'))}">${FOLDER_ICONS.plus}</button>`;
       h.onclick = () => {
         const set = folderCollapsed();
         set.has(k) ? set.delete(k) : set.add(k);
@@ -4380,7 +4409,7 @@ function openSettings(tab = 'models') {
     row.className = 'keyrow';
     const builtin = p.models.map((m) => m.id);
     const extra = settings.allModels[id].map((m) => m.id).filter((m) => !builtin.includes(m));
-    row.innerHTML = `<span>${esc(pName(p))}</span>
+    row.innerHTML = `<span title="${esc(pName(p))}">${esc(pName(p))}</span>
       <input type="password" data-key="${id}" placeholder="${settings.hasKey[id] ? esc(T('keySaved')) : 'sk-...'}" />
       <input data-models="${id}" value="${esc(extra.join(', '))}" placeholder="${esc(id === 'custom' ? T('customRequired') : T('extraModelsPh'))}" title="${esc(T('extraModelsTip'))}" />
       <button class="ghost test-btn">${esc(T('test'))}</button>
@@ -4425,19 +4454,29 @@ function openSettings(tab = 'models') {
   $('theme').value = settings.theme;
   $('fontSize').value = String(settings.fontSize);
   syncAppearanceUI();
+  // 自带 Key 是高级用法：没填过 Key 时默认折叠，免得新用户以为必须配置
+  $('ownKeySection').open = !!settings.useOwnKey || Object.values(settings.hasKey || {}).some(Boolean);
   switchTab(tab);
   $('settingsModal').classList.remove('hidden');
 }
 $('temperature').oninput = (e) => ($('tempVal').textContent = e.target.value);
 $('settingsBtn').onclick = () => openSettings();
 
-$('settingsCancel').onclick = () => $('settingsModal').classList.add('hidden');
-$('settingsClose').onclick = () => $('settingsModal').classList.add('hidden');
+// 关设置前把还没来得及存的改动存掉
+async function closeSettings() {
+  $('settingsModal').classList.add('hidden');
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+    await saveSettingsForm();
+  }
+}
+$('settingsClose').onclick = closeSettings;
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || $('settingsModal').classList.contains('hidden')) return;
   // 设置上面还盖着别的弹窗时，先关那个
   if ([...document.querySelectorAll('.modal:not(.hidden)')].some((m) => m.id !== 'settingsModal')) return;
-  $('settingsModal').classList.add('hidden');
+  closeSettings();
 });
 $('backupsBtn').onclick = () => window.api.openBackups();
 $('dataDirBtn').onclick = () => window.api.openDataDir();
@@ -4454,7 +4493,28 @@ $('clearHistoryBtn').onclick = async () => {
   refreshConvs();
   refreshDataInfo();
 };
-$('settingsSave').onclick = async () => {
+// 设置统一自动保存：改完停 0.6 秒就存，底部提示「已保存」
+var autoSaveTimer = null;
+let autoSaveHintTimer = null;
+function scheduleAutoSave(delay = 600) {
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(async () => {
+    autoSaveTimer = null;
+    await saveSettingsForm();
+  }, delay);
+}
+{
+  const pane = (el) => el.closest('[data-pane]')?.dataset.pane;
+  const onEdit = (e) => {
+    const el = e.target;
+    if (!el.matches('input, textarea, select') || !SAVE_TABS.includes(pane(el))) return;
+    // 打字时等停下来再存；勾选、下拉立即存
+    scheduleAutoSave(e.type === 'input' && el.type !== 'range' ? 800 : 150);
+  };
+  $('settingsModal').addEventListener('input', onEdit);
+  $('settingsModal').addEventListener('change', onEdit);
+}
+async function saveSettingsForm() {
   const keys = {};
   const extraModels = {};
   document.querySelectorAll('#keyList input[data-key]').forEach((i) => {
@@ -4489,10 +4549,15 @@ $('settingsSave').onclick = async () => {
   renderQuota();
   $('approvalSel').value = settings.approval;
   markApproval();
-  applyAppearance();
-  rerenderAll();
-  $('settingsModal').classList.add('hidden');
-};
+  const hint = $('autosaveHint');
+  hint.textContent = T('autoSaved');
+  hint.classList.add('on');
+  clearTimeout(autoSaveHintTimer);
+  autoSaveHintTimer = setTimeout(() => {
+    hint.classList.remove('on');
+    hint.textContent = T('autoSaveHint');
+  }, 1800);
+}
 
 // ---------- 外观：语言、主题选完立即生效（不用点保存） ----------
 $('language').onchange = (e) => setLanguage(e.target.value);
@@ -4604,7 +4669,22 @@ $('registerForm').onsubmit = async (e) => {
   $('regPassword').value = $('regConfirm').value = '';
   enterApp(r.user);
 };
+// 头像菜单：账号 / 用量 / 退出登录（退出不再常驻侧栏，免得误点）
+{
+  const chip = $('userChip'), menu = $('userMenu');
+  const close = () => menu.classList.add('hidden');
+  chip.onclick = (e) => {
+    if (menu.contains(e.target)) return;
+    menu.classList.toggle('hidden');
+  };
+  chip.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); chip.click(); } };
+  document.addEventListener('mousedown', (e) => { if (!chip.contains(e.target)) close(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  $('umAccount').onclick = () => { close(); openSettings('account'); };
+  $('umUsage').onclick = () => { close(); openSettings('usage'); };
+}
 $('logoutBtn').onclick = async () => {
+  $('userMenu').classList.add('hidden');
   if (running || !(await uiConfirm(T('logoutConfirm')))) return;
   await window.api.logout();
   currentUser = null;
@@ -5602,13 +5682,13 @@ function renderMcpList() {
         ${s.remote && s.loggedIn ? `<button class="ghost small logout">${esc(T('mcpLogout'))}</button>` : ''}
         ${on && s.status !== 'installing' && s.status !== 'authorizing' ? `<button class="ghost small re">${esc(T('mcpRestart'))}</button>` : ''}
         <button class="ghost small tg">${esc(T(on ? 'mcpDisable' : 'mcpEnable'))}</button></div>
-      <div class="cmd">${esc(s.command)}</div>
       ${mcpSecrets[s.name]?.length ? `<div class="sec">🔒 ${esc(T('mcpSecretsSaved', { keys: mcpSecrets[s.name].join(', ') }))}</div>` : ''}
       ${need}
       ${s.status === 'error' && s.error ? `<div class="err">${esc(s.error)}</div>` : ''}
       ${s.status === 'auth' && s.error ? `<div class="err">${esc(s.error)}</div>` : ''}
-      ${s.tools.length ? `<details><summary>${esc(T('mcpTools', { n: s.tools.length }))}</summary><ul>${s.tools
-        .map((t) => `<li><code>${esc(t.name)}</code> ${esc(t.description)}</li>`).join('')}</ul></details>` : ''}`;
+      <details class="mcp-detail"><summary>${esc(T('mcpDetail'))}${s.tools.length ? ` · ${esc(T('mcpTools', { n: s.tools.length }))}` : ''}</summary>
+        <div class="cmd">${esc(s.command)}</div>
+        ${s.tools.length ? `<ul>${s.tools.map((t) => `<li><code>${esc(t.name)}</code> ${esc(t.description)}</li>`).join('')}</ul>` : ''}</details>`;
     el.querySelectorAll('.re').forEach((b) => b.addEventListener('click', async () => (mcpStatus = await window.api.mcpRestart(s.name), renderMcpList())));
     el.querySelector('.inst')?.addEventListener('click', () => window.api.openExternal(s.installUrl));
     el.querySelector('.one')?.addEventListener('click', () => installRuntime(s.missing));
@@ -6553,6 +6633,23 @@ init();
   }
   $('sfType').onchange = syncFormFields;
   $('schedAdd').onclick = () => openForm(null);
+  $('aboutSupport').onclick = () => switchTab('feedback');
+  // 一键示例：填好表单，用户看一眼点保存就行
+  const tpls = () => [
+    { key: 'schedTplNews', rule: { type: 'daily', time: '09:00' } },
+    { key: 'schedTplWeekly', rule: { type: 'weekly', time: '17:00', weekdays: [5] } },
+    { key: 'schedTplBackup', rule: { type: 'daily', time: '21:00' } },
+  ];
+  function renderSchedTpls() {
+    $('schedTpls').innerHTML = tpls().map((t, i) => `<button type="button" class="chip" data-i="${i}">${esc(T(t.key))}</button>`).join('');
+    $('schedTpls').querySelectorAll('button').forEach((b) => (b.onclick = () => {
+      const t = tpls()[b.dataset.i];
+      openForm({ title: T(t.key), prompt: T(t.key + 'P'), rule: t.rule });
+      editingId = null;
+    }));
+  }
+  renderSchedTpls();
+  window.addEventListener('shuttle:lang', renderSchedTpls);
   $('sfCancel').onclick = () => $('schedForm').classList.add('hidden');
   $('sfSave').onclick = async () => {
     const type = $('sfType').value;

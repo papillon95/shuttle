@@ -26,12 +26,17 @@
       <div class="q-bar"><i id="quotaBar"></i></div>
       <div class="q-foot"><span class="q-text" id="quotaText"></span><button type="button" class="checkin-btn hidden" id="checkinBtn"><i class="dot"></i><span id="checkinBtnText"></span></button></div>
     </div>
-    <div class="user-chip">
+    <div class="user-chip" id="userChip" role="button" tabindex="0">
       <span class="avatar" id="userAvatar"></span>
       <span class="uname" id="userName"></span>
       <span class="badge hidden" id="userBadge" data-i18n="roleAdmin"></span>
       <div class="spacer"></div>
-      <button id="logoutBtn" class="ghost small" data-i18n="logout"></button>
+      <svg class="uc-more" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m7 10 5 5 5-5"/></svg>
+      <div class="uc-menu hidden" id="userMenu">
+        <button type="button" id="umAccount"><span data-i18n="tabAccount"></span></button>
+        <button type="button" id="umUsage"><span data-i18n="tabUsage"></span></button>
+        <button type="button" id="logoutBtn" class="danger-item"><span data-i18n="logout"></span></button>
+      </div>
     </div>
     <button id="connBtn" class="side-bottom conn-entry side-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0V7zM12 17v4"/></svg><span data-i18n="connEntry"></span></button>
     <div class="side-foot">
@@ -241,6 +246,7 @@
           <h3 data-i18n="schedTitle"></h3>
           <p class="hint" data-i18n="schedIntro"></p>
           <div class="row sched-top"><button id="schedAdd" class="primary" type="button" data-i18n="schedAdd"></button></div>
+          <div class="sched-tpls"><span class="hint" data-i18n="schedTplTitle"></span><div id="schedTpls"></div></div>
           <div id="schedForm" class="set-group sched-form hidden">
             <label class="set-row"><span data-i18n="schedName"></span><input id="sfTitle" maxlength="60" data-i18n-ph="schedNamePh" /></label>
             <div class="set-row set-row-col"><span data-i18n="schedPrompt"></span><textarea id="sfPrompt" rows="4" data-i18n-ph="schedPromptPh"></textarea></div>
@@ -308,14 +314,15 @@
         <section data-pane="models">
           <h3 data-i18n="modelsTitle"></h3>
           <p class="hint" data-i18n="useOwnKeyHint"></p>
-          <div id="ownKeySection">
+          <details id="ownKeySection" class="fold-adv">
+          <summary data-i18n="ownKeyFold"></summary>
           <p class="muted" data-i18n="modelsDesc"></p>
           <div class="keyhead"><span data-i18n="colProvider"></span><span data-i18n="colKey"></span><span data-i18n="colExtra"></span><span></span></div>
           <div id="keyList"></div>
           <label class="field"><span data-i18n="customBaseUrl"></span>
             <input id="customBaseUrl" placeholder="https://xxx/v1" />
           </label>
-          </div>
+          </details>
         </section>
 
         <section data-pane="behavior" class="hidden">
@@ -469,6 +476,11 @@
         <section data-pane="remote" class="hidden">
           <h3 data-i18n="remoteTitle"></h3>
           <p class="hint" data-i18n="remoteIntro"></p>
+          <ol class="steps3">
+            <li><i>1</i><span data-i18n="remoteStep1"></span></li>
+            <li><i>2</i><span data-i18n="remoteStep2"></span></li>
+            <li><i>3</i><span data-i18n="remoteStep3"></span></li>
+          </ol>
           <div class="data-row sync-row">
             <div><b data-i18n="remoteEnable"></b><div class="hint sync-info" id="remoteInfo"></div></div>
             <input type="checkbox" id="remoteEnabled" />
@@ -528,8 +540,11 @@
             </div>
             <div class="form-msg" id="updateStatus"></div>
             <div class="update-notes hidden" id="updateNotes"></div>
-            <div class="privacy-box">
-              <h4 data-i18n="privacyTitle"></h4>
+            <div class="row about-links">
+              <a class="terms-link" id="aboutSupport" data-i18n="aboutSupport"></a>
+            </div>
+            <details class="privacy-box privacy-fold">
+              <summary data-i18n="privacyTitle"></summary>
               <ul>
                 <li><b data-i18n="privacyChatT"></b><span data-i18n="privacyChat"></span></li>
                 <li><b data-i18n="privacyLocalT"></b><span data-i18n="privacyLocal"></span></li>
@@ -538,7 +553,7 @@
                 <li><b data-i18n="privacySkillT"></b><span data-i18n="privacySkill"></span></li>
                 <li><b data-i18n="privacyImageT"></b><span data-i18n="privacyImage"></span></li>
               </ul>
-            </div>
+            </details>
             <div class="row about-links">
               <a class="terms-link about-terms" data-i18n="termsName"></a>
               <a class="terms-link about-terms" data-doc="privacy" data-i18n="privacyName"></a>
@@ -548,8 +563,7 @@
 
         <div class="row settings-foot" id="settingsFoot">
           <div class="spacer"></div>
-          <button id="settingsCancel" class="ghost" data-i18n="cancel"></button>
-          <button id="settingsSave" class="primary" data-i18n="save"></button>
+          <span class="autosave-hint" id="autosaveHint" data-i18n="autoSaveHint"></span>
         </div>
       </div>
     </div>

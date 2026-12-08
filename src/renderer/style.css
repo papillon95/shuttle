@@ -237,8 +237,8 @@ input, select { background: var(--panel); border: 1px solid var(--border); borde
 .card.wide { width: min(860px, 92vw); }
 .card h3 { margin: 0 0 8px; }
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; margin: 10px 0; }
-.keyhead { display: grid; grid-template-columns: 90px 1fr 1fr 60px 56px; gap: 8px; font-size: 12px; color: var(--muted); margin-top: 10px; }
-.keyrow { display: grid; grid-template-columns: 90px 1fr 1fr 60px 56px; gap: 8px; align-items: center; margin: 8px 0; font-size: 13px; }
+.keyhead { display: grid; grid-template-columns: 124px 1fr 1fr 60px 56px; gap: 8px; font-size: 12px; color: var(--muted); margin-top: 10px; }
+.keyrow { display: grid; grid-template-columns: 124px 1fr 1fr 60px 56px; gap: 8px; align-items: center; margin: 8px 0; font-size: 13px; }
 .keyrow a { color: var(--accent); font-size: 12px; cursor: pointer; }
 .keygroup { margin: 18px 0 4px; padding-top: 12px; border-top: 1px solid var(--border, #e5e7eb); font-size: 12.5px; line-height: 1.6; }
 .keygroup b { display: block; font-size: 13px; margin-bottom: 2px; }
@@ -507,8 +507,9 @@ button.small { padding: 3px 8px; font-size: 12px; }
 .seg.big button { font-size: 15px; padding: 5px 16px; }
 .conn-tag.ok { border-color: #2e9d5b; color: #2e9d5b; }
 
-#toasts { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 100; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
-.toast { padding: 8px 16px; border-radius: 8px; font-size: 13px; color: #fff; box-shadow: 0 6px 20px rgba(0,0,0,.2); max-width: 70vw; }
+/* 提示条放在顶栏下面：放底部会压住输入框的工具栏 */
+#toasts { position: fixed; left: 50%; top: 62px; transform: translateX(-50%); z-index: 100; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
+.toast { animation: toastIn .18s ease-out; padding: 8px 16px; border-radius: 8px; font-size: 13px; color: #fff; box-shadow: 0 6px 20px rgba(0,0,0,.2); max-width: 70vw; }
 .toast.error { background: #d9483b; }
 .toast.ok { background: #2e9d5b; }
 
@@ -1674,3 +1675,49 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 .ask-card.done { padding: 8px 12px; }
 .ask-card.done .ask-q { margin-bottom: 2px; font-size: 13px; color: var(--muted); font-weight: 400; }
 .ask-result { font-size: 13.5px; }
+
+@keyframes toastIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+
+/* 新对话页的小图标、深度选择前的图标（不用彩色表情，和其他线条图标一致） */
+.ef-ic { width: 14px; height: 14px; vertical-align: -2px; margin-right: 5px; flex: none; }
+.empty-feats .ef { display: inline-flex; align-items: center; }
+.empty-ws .ef-ic { opacity: .75; }
+.pick-effort::before { content: ''; width: 14px; height: 14px; margin-right: 6px; flex: none; background: currentColor; opacity: .8;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3a9 9 0 1 0 9 9'/%3E%3Cpath d='M12 12l5-5'/%3E%3Cpath d='M16 3h5v5'/%3E%3C/svg%3E") center / contain no-repeat; }
+
+/* 头像菜单 */
+.user-chip { position: relative; cursor: pointer; }
+.user-chip:hover { border-color: var(--accent); }
+.user-chip .uc-more { width: 14px; height: 14px; flex-shrink: 0; opacity: .55; }
+.uc-menu { position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 50; padding: 4px; border-radius: 10px; background: #23263a; border: 1px solid rgba(255,255,255,.12); box-shadow: 0 10px 28px rgba(0,0,0,.35); display: flex; flex-direction: column; }
+.uc-menu.hidden { display: none; }
+.uc-menu button, :root .sidebar .user-chip .uc-menu button { all: unset; box-sizing: border-box; width: 100%; padding: 7px 10px; border-radius: 7px; font-size: 13px; color: #e8e9f0; background: transparent; border: 0; cursor: pointer; }
+.uc-menu button:hover, :root .sidebar .user-chip .uc-menu button:hover { background: rgba(255,255,255,.08); }
+.uc-menu .danger-item, :root .sidebar .user-chip .uc-menu .danger-item { color: #ff7b72; }
+
+/* 折叠的高级区块 */
+details.fold-adv { margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; padding: 0 14px; }
+details.fold-adv > summary { cursor: pointer; padding: 11px 0; font-size: 13px; font-weight: 600; list-style: none; display: flex; align-items: center; gap: 6px; }
+details.fold-adv > summary::-webkit-details-marker { display: none; }
+details.fold-adv > summary::before { content: ''; width: 6px; height: 6px; border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor; transform: rotate(-45deg); transition: transform .15s; opacity: .6; }
+details.fold-adv[open] > summary::before { transform: rotate(45deg); }
+details.fold-adv[open] { padding-bottom: 12px; }
+.keyrow > :first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.autosave-hint { font-size: 12px; color: var(--muted); transition: color .2s; }
+.autosave-hint.on { color: #2e9d5b; }
+
+/* 远程控制三步引导 */
+.steps3 { list-style: none; padding: 0; margin: 10px 0 14px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.steps3 li { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); font-size: 12.5px; line-height: 1.5; }
+.steps3 i { font-style: normal; flex-shrink: 0; width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: var(--accent-text); font-size: 12px; font-weight: 600; display: grid; place-items: center; }
+/* 定时任务示例 */
+.sched-tpls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px; }
+#schedTpls { display: flex; gap: 6px; flex-wrap: wrap; }
+#schedTpls .chip { padding: 5px 11px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); font-size: 12.5px; cursor: pointer; color: var(--text); }
+#schedTpls .chip:hover { border-color: var(--accent); color: var(--accent); }
+/* 关于页：隐私说明默认折叠 */
+.privacy-fold > summary { cursor: pointer; list-style: none; padding: 10px 0 6px; font-size: 13px; font-weight: 600; color: var(--accent); }
+.privacy-fold > summary::-webkit-details-marker { display: none; }
+.privacy-fold:not([open]) { background: transparent; border-color: transparent; text-align: center; }
+#userMenu button.danger-item { color: #ff7b72; }
