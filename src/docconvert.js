@@ -2,12 +2,13 @@
 // 不让 AI 到处找工具、往用户电脑上装包、写一堆一次性脚本：
 // - 转 PDF：Windows 上装了 Word 就让 Word 直接导出（排版最准）；其他情况先变成网页，再用 Shuttle 自带的浏览器内核打印成 PDF
 // - Word → 网页：macOS 用系统自带的 textutil；都不行时退回到只保留文字和段落的简单网页
-// - 转 .docx：Windows 用 Word，macOS 用 textutil
+// - 转 .docx：Markdown 用自带的生成器（保留标题、表格、列表）；其他 Windows 用 Word，macOS 用 textutil
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const vm = require('vm');
 const { execFile } = require('child_process');
+const { markdownFileToDocx, zip } = require('./mddocx');
 
 const run = (cmd, args, timeout = 120000) =>
   new Promise((ok, fail) => execFile(cmd, args, { timeout, windowsHide: true, maxBuffer: 8 << 20 }, (e, out, err) => (e ? fail(new Error(String(err || e.message).trim().slice(0, 300))) : ok(String(out)))));
@@ -39,8 +40,37 @@ async function wordSaveAs(input, output, format) {
   if (!fs.existsSync(output) || !fs.statSync(output).size) throw new Error('Word did not produce the file');
 }
 
+// textutil 读 docx 的两个毛病（转出来的 PDF 跟 Word 里看到的不一样，AI 自查时还会被带偏、反复改）：
+// 1. 明确写着「关掉」的格式（<w:i w:val="0"/>，python-docx 设 italic=False 就会这样写）它当成「打开」：整篇变斜体 / 加粗
+// 2. 表格宽度全丢，按内容挤成很窄的一条
+// 转之前把「关掉」的标记去掉（Word 里没写本来就等于不加，效果一样）；转完给表格补上占满版面宽度
+const OFF_PROPS = /<w:(?:b|bCs|i|iCs|strike|dstrike|caps|smallCaps|vanish|outline|shadow|emboss|imprint)\s+w:val="(?:0|false|off)"\s*\/>|<w:u\s+w:val="none"\s*\/>/g;
+const DOCX_PARTS = /^word\/(?:document|styles|numbering|footnotes|endnotes|header\d*|footer\d*)\.xml$/;
+function cleanDocxForTextutil(input, tmpDir, readZip) {
+  if (!/\.(docx|docm|dotx)$/i.test(input) || !readZip) return null;
+  try {
+    const z = readZip(fs.readFileSync(input));
+    let changed = false;
+    const files = z.names().map((name) => {
+      const data = z.data(name);
+      if (!DOCX_PARTS.test(name)) return [name, data];
+      const xml = data.toString('utf8');
+      const fixed = xml.replace(OFF_PROPS, '');
+      if (fixed !== xml) changed = true;
+      return [name, fixed];
+    });
+    if (!changed) return null;
+    const out = path.join(tmpDir, `clean-${Date.now().toString(36)}${path.extname(input)}`);
+    fs.writeFileSync(out, zip(files));
+    return out;
+  } catch {
+    return null; // 读不了就按原文件转
+  }
+}
+const TABLE_FIX_CSS = '<style>table{width:100%!important;border-collapse:collapse}</style>';
+
 /** 任意支持的文档 → 一个能打印的网页文件；返回网页路径和说明（是否丢了排版） */
-async function toHtml(input, tmpDir, { readDocument } = {}) {
+async function toHtml(input, tmpDir, { readDocument, readZip } = {}) {
   const ext = path.extname(input).toLowerCase();
   const name = path.basename(input, ext);
   if (ext === '.html' || ext === '.htm') return { html: input };
@@ -55,10 +85,17 @@ async function toHtml(input, tmpDir, { readDocument } = {}) {
   }
   if (WORD_EXT.test(input)) {
     if (process.platform === 'darwin') {
+      const clean = cleanDocxForTextutil(input, tmpDir, readZip);
       try {
-        await run('/usr/bin/textutil', ['-convert', 'html', '-output', out, input]);
-        if (fs.existsSync(out)) return { html: out };
-      } catch {}
+        await run('/usr/bin/textutil', ['-convert', 'html', '-output', out, clean || input]);
+        if (fs.existsSync(out)) {
+          fs.writeFileSync(out, fs.readFileSync(out, 'utf8').replace(/<\/head>/i, TABLE_FIX_CSS + '</head>'));
+          return { html: out };
+        }
+      } catch {
+      } finally {
+        if (clean) fs.rmSync(clean, { force: true });
+      }
     }
     // 退路：只取文字（段落、表格按行），排版会丢
     if (readDocument) {
@@ -89,7 +126,7 @@ async function htmlToPdf(BrowserWindow, html, output) {
 
 /**
  * 转换。to：pdf / docx。返回 { output, how, lossy }；出错抛出能看懂的错误
- * deps：{ BrowserWindow, readDocument, tmpDir }
+ * deps：{ BrowserWindow, readDocument, readZip, tmpDir }
  */
 async function convert(input, to, output, deps) {
   if (!fs.existsSync(input)) throw new Error(`not found: ${input}`);
@@ -104,18 +141,25 @@ async function convert(input, to, output, deps) {
       } catch {}
     }
     const h = await toHtml(input, tmpDir, deps);
-    await htmlToPdf(deps.BrowserWindow, h.html, output);
+    try {
+      await htmlToPdf(deps.BrowserWindow, h.html, output);
+    } finally {
+      if (h.html !== input) fs.rmSync(h.html, { force: true }); // 中间网页用完就删，不留在临时文件夹里让 AI 误以为是产物
+    }
     return { output, how: 'browser', lossy: !!h.lossy };
   }
   if (to === 'docx') {
+    // Markdown 自己生成（textutil 会丢表格和标题，Word 不认 Markdown）
+    if (/\.(md|markdown)$/i.test(input)) {
+      markdownFileToDocx(input, output);
+      return { output, how: 'builtin' };
+    }
     if (process.platform === 'win32') {
       await wordSaveAs(input, output, 16);
       return { output, how: 'word' };
     }
     if (process.platform === 'darwin') {
-      let src = input;
-      if (/\.(md|markdown)$/i.test(input)) src = (await toHtml(input, tmpDir, deps)).html;
-      await run('/usr/bin/textutil', ['-convert', 'docx', '-output', output, src]);
+      await run('/usr/bin/textutil', ['-convert', 'docx', '-output', output, input]);
       if (!fs.existsSync(output)) throw new Error('textutil did not produce the file');
       return { output, how: 'textutil' };
     }

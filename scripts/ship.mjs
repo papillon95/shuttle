@@ -7,6 +7,7 @@
 //   加 --dry-run：只做检查、列出要做的步骤，不改任何东西
 //   加 --resume：上次 full 在打安装包时失败（补丁已经发出去了），从打安装包那一步接着做
 //   加 --installers-only：补丁已经发过、安装包已经在 dist 里打好，只上传安装包并换下载地址（不提交、不打标签）
+//   加 --no-public：只发补丁、推私有仓库，不同步公开仓库 / GitHub / Gitea（之后手动补）
 //   加 --prebuilt：dist 里已经有这个版本的三个安装包，不再重新打，直接上传
 //
 // 密钥：COS_SECRET_ID / COS_SECRET_KEY、DB_HOST / DB_USER / DB_PASS 优先读环境变量；
@@ -293,6 +294,10 @@ git('add', 'aidesk-desktop/package.json', 'aidesk-desktop/package-lock.json');
 git('commit', '-q', '-m', `chore(aidesk-desktop): v${VERSION}`);
 run('git', ['-C', MONO, 'push', '-q', 'origin', 'master'], { env: { GIT_TERMINAL_PROMPT: '0' } });
 
+if (flag('no-public')) {
+  console.log('\n' + C.g(C.b(`✓ v${VERSION} 已发布、已推送 master`)) + C.d('（--no-public：没有同步公开仓库、GitHub、Gitea）'));
+  process.exit(0);
+}
 say('同步公开仓库并打标签');
 git('subtree', 'split', '--prefix=aidesk-desktop', '-b', 'aidesk-desktop-public');
 run('git', ['-C', MONO, 'push', '-q', 'aidesk-public', 'aidesk-desktop-public:main'], { env: { GIT_TERMINAL_PROMPT: '0' } });

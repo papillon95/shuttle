@@ -1033,6 +1033,8 @@ body.resizing { cursor: col-resize; user-select: none; }
 .reply-acts button { border: none; background: none; color: var(--muted); padding: 4px 6px; border-radius: 6px; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
 .reply-acts button:hover { background: var(--hover); color: var(--text); }
 .reply-acts .ra-bad span { display: none; }
+.speed-tip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 14px 2px; padding: 8px 12px; border-radius: 10px; background: var(--hover); color: var(--muted); font-size: 13px; }
+.speed-tip span { flex: 1; min-width: 200px; }
 .reply-acts .ra-bad:hover span, .reply-acts.latest .ra-bad span { display: inline; }
 .fb-card { width: 460px; display: flex; flex-direction: column; gap: 12px; }
 .fb-card h3 { margin: 0; }
@@ -1063,6 +1065,9 @@ button.loading { display: inline-flex; align-items: center; gap: 6px; opacity: .
 .conv .c-time { flex: none; font-size: 11px; color: var(--muted); }
 .conv .c-where { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ws.ws-none { color: var(--muted); }
+/* 新对话还没开始聊时，文件夹旁的 ×：取消关联，变回纯聊天 */
+.ws-clear { border: none; background: none; cursor: pointer; color: var(--muted); font-size: 15px; line-height: 1; padding: 2px 6px; margin-left: -4px; border-radius: 6px; }
+.ws-clear:hover { color: inherit; background: var(--hover, rgba(0,0,0,.06)); }
 .conv-list .folder-group ~ .conv { margin-left: 12px; }
 
 /* 外援按钮：默认外援 + 「▾」连在一起 */

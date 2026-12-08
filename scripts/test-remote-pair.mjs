@@ -7,7 +7,7 @@ let trusted = [];
 const replies = [];
 let approve = true;
 remote.init({
-  trusted: () => trusted,
+  trusted: () => structuredClone(trusted), // 和真实设置一样：每次读出来是新副本
   setTrusted: (l) => (trusted = l),
   askPair: async () => approve,
   handlers: { ping: async () => ({ name: 'PC' }), list_convs: async (p) => ({ got: p }) },
@@ -61,6 +61,42 @@ trusted = [];
 const po = await send('pair', { code: '123456' }, 'o2', 'wo2');
 eq('老网页配对不发密钥', po.data.pk, undefined);
 eq('老网页配对后可用', (await send('list_convs', {}, 'o2', 'wo2')).ok, true);
+
+// 手机重新登录（新 sid、同 wid）后，电脑要把进度发给新的 sid（以前 sid 没更新，回答到不了手机）
+{
+  trusted = [];
+  const events = [];
+  let polls = 0;
+  remote.init({
+    trusted: () => structuredClone(trusted),
+    setTrusted: (l) => (trusted = l),
+    askPair: async () => true,
+    enabled: () => true,
+    name: () => 'PC',
+    handlers: { ping: async () => ({ name: 'PC' }), send: async () => ({ convId: 'c1' }) },
+    api: async (u, opts = {}) => {
+      if (u.endsWith('/poll')) return (polls++, await new Promise((r) => setTimeout(r, 20)), { ok: true, data: { commands: [] } });
+      if (u.endsWith('/events')) (events.push(opts.body), replies.push(...opts.body.events.filter((e) => e.type === 'reply')));
+      return { ok: true, data: {} };
+    },
+    onStatus: () => {},
+  });
+  await remote.start();
+  const pr = await send('pair', { code: '123456', _pkv: 1 }, 'p1', 'wp');
+  const key = pr.data.pk;
+  await send('ping', { _pkv: 1, _pk: key }, 'p1', 'wp');
+  eq('配对密钥存下来了', !!trusted[0].pkh, true);
+  await send('bye', {}, 'p1', 'wp');
+  eq('换会话后能发命令', (await send('send', { _pkv: 1, _pk: key, text: 'hi' }, 'p2', 'wp')).ok, true);
+  eq('授权记录换成新会话', trusted[0].sid, 'p2');
+  events.length = 0;
+  remote.forward({ type: 'assistant-delta', convId: 'c1', text: '答案' });
+  remote.forward({ type: 'done', convId: 'c1' });
+  await new Promise((r) => setTimeout(r, 400));
+  const got = events.filter((b) => b.to.includes('p2')).flatMap((b) => b.events.map((e) => e.type));
+  eq('回答转发给新会话的手机', got, ['assistant-delta', 'done']);
+  await remote.stop(false);
+}
 
 if (failed) {
   console.error(`\n${failed} 项失败`);

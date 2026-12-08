@@ -167,6 +167,8 @@ body.canvas-on .maincol, body.canvas-on #sidePane { display: none !important; }
 .cvq tfoot td { border-bottom: none; }
 .cvq-rem { font-size: 12.5px; color: var(--text-soft); margin: 4px 0; }
 .cvq-rem.short { color: var(--danger); }
+.cvq-redo { color: #b45309; font-weight: 600; }
+.cvc-line.stale .cvc-lt { color: #b45309; }
 .cvq-skip { font-size: 12px; color: var(--muted); margin: 4px 0; }
 .cvq-note { font-size: 12px; color: var(--muted); margin: 4px 0 8px; }
 .cvm-list { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow-y: auto; margin: 6px 0 10px; }
@@ -220,6 +222,13 @@ body.canvas-on .maincol, body.canvas-on #sidePane { display: none !important; }
 /* 合成弹窗：背景音乐一行 */
 .cvm-music { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0 4px; font-size: 13px; }
 .cvm-ml { color: var(--muted); }
+.cvm-bgm { border: 1px solid var(--border); border-radius: 8px; padding: 8px; margin: 4px 0 8px; }
+.cvm-bgt { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+.cvm-bgl { max-height: 200px; overflow-y: auto; }
+.cvm-bt { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; font-size: 13px; }
+.cvm-bt.on { background: var(--accent-soft, rgba(80, 120, 255, 0.12)); }
+.cvm-btn { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cvm-btd { color: var(--muted); font-variant-numeric: tabular-nums; }
 .cvm-mn { flex: 1; min-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cvm-vol { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; }
 .cvm-vol input { width: 110px; }

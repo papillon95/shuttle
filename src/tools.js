@@ -41,13 +41,14 @@ const definitions = [
     function: {
       name: 'read_file',
       description:
-        '读取文本文件，返回带行号的内容。可选 start_line / end_line 只读一部分。也支持 .pdf / .docx / .xlsx / .pptx：返回提取出的文字（PDF、PPT 按页标注，Excel 每个工作表输出为 Markdown 表格，Word 表格也转为 Markdown 表格），行号和 start_line / end_line 针对提取后的文字。',
+        '读取文本文件，返回带行号的内容。可选 start_line / end_line 只读一部分。也支持 .pdf / .docx / .xlsx / .pptx 和老格式 .doc / .xls / .ppt（含 WPS 的 .wps / .et / .dps）：返回提取出的文字（PDF、PPT 按页标注，Excel 每个工作表输出为 Markdown 表格，Word 表格也转为 Markdown 表格），行号和 start_line / end_line 针对提取后的文字。图片文件（png/jpg/webp/heic 等）和扫描版 PDF 会直接把图交给你看（扫描件一次 6 页，用 pages 翻页），不要另外装 OCR 或写脚本识别文字。压缩包（.zip / .rar / .7z / .tar.gz）会自动解压并返回里面的文件清单，不要自己跑 unzip。',
       parameters: {
         type: 'object',
         properties: {
           path: { type: 'string' },
           start_line: { type: 'integer' },
           end_line: { type: 'integer' },
+          pages: { type: 'string', description: '扫描版 PDF 要看的页码，如 "7-12"（默认从第 1 页起 6 页）' },
         },
         required: ['path'],
       },
@@ -58,7 +59,7 @@ const definitions = [
     function: {
       name: 'search',
       description:
-        '按内容搜索（代替 grep），返回 文件:行号: 内容 和匹配总数。pattern 是正则，literal=true 按普通文字；path 限定目录或文件；glob 过滤文件名如 "*.java"；ignore_case 忽略大小写；context 带前后几行（0～5）。',
+        '按内容搜索（代替 grep），返回 文件:行号: 内容 和匹配总数。pattern 是正则，literal=true 按普通文字；path 限定目录或文件；glob 过滤文件名如 "*.java"；ignore_case 忽略大小写；context 带前后几行（0～5）。也会搜 Word / Excel / PPT / PDF（含老格式）里的文字，行号和 read_file 读这份文档时一致：在一堆文档里找某个参数、条款时先搜，再按行号读附近，不要一段段翻。',
       parameters: {
         type: 'object',
         properties: {
@@ -305,13 +306,81 @@ function listDir(root, p, depth = 2, ignore = DEFAULT_IGNORE) {
 function readFile(root, p, start, end) {
   return readFileAt(safePath(root, p), start, end);
 }
+// 文档（Word / Excel / PPT / PDF）提取出的文字按「路径 + 修改时间 + 大小」缓存：
+// 同一份文档 AI 先搜索再分段读、或者多次搜索，不用每次重新解析
+const docCache = new Map();
+async function docText(abs, stat = fs.statSync(abs)) {
+  const key = abs + '|' + stat.mtimeMs + '|' + stat.size;
+  if (docCache.has(key)) {
+    const v = docCache.get(key);
+    docCache.delete(key);
+    docCache.set(key, v); // 最近用过的放到最后
+    if (v instanceof Error) throw v; // 加密 / 损坏的文档：文件没改过就不再重新解析
+    return v;
+  }
+  let text;
+  try {
+    text = await docs.readDocument(abs);
+  } catch (e) {
+    docCache.set(key, e);
+    throw e;
+  }
+  docCache.set(key, text);
+  let total = 0;
+  for (const v of docCache.values()) total += v.length || 0;
+  // 最多留 60 份 / 约 40M 字符
+  while (docCache.size > 60 || total > 40e6) {
+    const [k, v] = docCache.entries().next().value;
+    docCache.delete(k);
+    total -= v.length || 0;
+  }
+  return text;
+}
+// 搜索时顺带搜文档里的文字（rg / 普通文本搜索会把 docx、pdf 当二进制跳过）。
+// 行号和 read_file 读这份文档时的行号一致，AI 搜到后可以直接按行号去读上下文
+const DOC_SEARCH_MAX_FILES = 300;
+const DOC_SEARCH_MS = 8000;
+async function searchDocs(root, start, re, glob, ctx, ignore, acc) {
+  const match = globMatcher(glob);
+  const t0 = Date.now();
+  let n = 0;
+  let skipped = 0;
+  await walkFiles(root, start, ignore, async (full, rel) => {
+    if (!docs.isDocument(full) || !match(rel)) return;
+    if (++n > DOC_SEARCH_MAX_FILES || Date.now() - t0 > DOC_SEARCH_MS) {
+      skipped++;
+      return;
+    }
+    let text;
+    try {
+      const st = await fs.promises.stat(full);
+      if (st.size > MAX_DOC_SIZE) return;
+      text = await docText(full, st);
+    } catch {
+      return; // 加密、损坏的文档：搜索时安静跳过，读的时候再报原因
+    }
+    const lines = text.split('\n');
+    const idx = [];
+    for (let i = 0; i < lines.length; i++) if (re.test(lines[i])) idx.push(i);
+    if (!idx.length) return;
+    const isHit = new Set(idx);
+    let last = -1;
+    for (const i of idx) {
+      for (let k = Math.max(i - ctx, last + 1); k <= Math.min(lines.length - 1, i + ctx); k++) {
+        accAdd(acc, rel, isHit.has(k) ? ':' : '-', k + 1, lines[k]);
+        last = k;
+      }
+    }
+  });
+  return skipped;
+}
+
 // 不做工作目录检查：只用于用户自己拖进来 / 选择的附件
 function readFileAt(abs, start, end) {
   const stat = fs.statSync(abs);
   if (docs.isDocument(abs)) {
     if (stat.size > MAX_DOC_SIZE) throw new Error(T('tooLarge'));
-    return docs
-      .readDocument(abs)
+    return docText(abs, stat)
       .catch((e) => {
         throw new Error(T('docReadFailed', { msg: e.message }));
       })
@@ -546,13 +615,19 @@ async function search(root, pattern, opts = {}, ignore = DEFAULT_IGNORE) {
   } catch (e) {
     throw new Error(T('badPattern', { err: e.message }));
   }
+  const withDocs = async (acc, tail = '') => {
+    const skipped = await searchDocs(root, start, re, glob, ctx, ignore, acc);
+    return formatSearch(acc, ctx) + tail + (skipped ? T('docSearchSkipped', { n: skipped }) : '');
+  };
   const rg = findRg();
   if (rg) {
+    let acc = null;
     try {
-      return formatSearch(await searchRg(rg, root, start, pattern, { ...opts, glob, ctx }, ignore), ctx);
+      acc = await searchRg(rg, root, start, pattern, { ...opts, glob, ctx }, ignore);
     } catch {
       // rg 出错（版本太旧、参数不支持等）就用 Node 实现
     }
+    if (acc) return withDocs(acc);
   }
   const match = globMatcher(glob);
   const acc = newAcc();
@@ -580,7 +655,7 @@ async function search(root, pattern, opts = {}, ignore = DEFAULT_IGNORE) {
       }
     }
   });
-  return formatSearch(acc, ctx) + (walked.truncated ? T('scanTruncated', { n: MAX_FILES_SCANNED }) : '');
+  return withDocs(acc, walked.truncated ? T('scanTruncated', { n: MAX_FILES_SCANNED }) : '');
 }
 
 function searchRg(rg, root, start, pattern, o, ignore) {

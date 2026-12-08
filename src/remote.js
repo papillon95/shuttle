@@ -120,8 +120,8 @@ function reply(c, ok, data, error) {
 // 老版本网页不认密钥：它不声明支持（_pkv）就不发密钥，旧的授权记录照常可用。
 const hashPk = (pk) => require('crypto').createHash('sha256').update(String(pk || '')).digest('hex');
 const newPk = () => require('crypto').randomBytes(24).toString('base64url');
-function trustedEntry(sid, wid) {
-  const list = o.trusted();
+// o.trusted() 每次返回一份新副本（设置读出来是拷贝）：查找和写回必须用同一份列表，不能拿两份副本里的对象比较
+function trustedEntry(sid, wid, list = o.trusted()) {
   return list.find((x) => x.sid === sid) || (wid ? list.find((x) => x.wid === wid) : null) || null;
 }
 /** 这个网页是否已授权；同一部手机换了登录会话（重新登录）时，把记录的会话更新成新的 */
@@ -129,7 +129,7 @@ function trustedEntry(sid, wid) {
 // （手机同时发的几条请求、或者带密钥的那条回复丢了，都不会把已配对的手机锁在外面）；带对了就正式生效
 function findTrusted(sid, wid, pk) {
   const list = o.trusted();
-  const t = trustedEntry(sid, wid);
+  const t = trustedEntry(sid, wid, list);
   if (!t) return false;
   const h = pk ? hashPk(pk) : '';
   let next = t;
@@ -149,9 +149,10 @@ function findTrusted(sid, wid, pk) {
 /** 给已授权、但还没有密钥的记录补一把（网页支持时），返回明文交给手机 */
 function issuePk(sid, wid) {
   const pk = newPk();
-  const t = trustedEntry(sid, wid);
+  const list = o.trusted();
+  const t = trustedEntry(sid, wid, list);
   if (!t) return '';
-  o.setTrusted(o.trusted().map((x) => (x === t ? { ...x, pkhPending: hashPk(pk) } : x)));
+  o.setTrusted(list.map((x) => (x === t ? { ...x, pkhPending: hashPk(pk) } : x)));
   return pk;
 }
 
@@ -251,9 +252,20 @@ function push(e, to) {
   queue.push({ e, to });
   if (!flushTimer) flushTimer = setTimeout(flush, FLUSH_MS);
 }
+let flushing = false;
 async function flush() {
   flushTimer = null;
-  if (!queue.length) return;
+  // 一次只发一批：并发发送时服务端按到达顺序编号，「完成」可能排到前面的文字之前
+  if (flushing || !queue.length) return;
+  flushing = true;
+  try {
+    await flushOnce();
+  } finally {
+    flushing = false;
+  }
+  if (queue.length && !flushTimer) flushTimer = setTimeout(flush, FLUSH_MS);
+}
+async function flushOnce() {
   const batch = queue;
   queue = [];
   // 按接收人分组发送
@@ -265,14 +277,18 @@ async function flush() {
   }
   for (const { to, events } of groups.values()) {
     for (let i = 0; i < events.length; i += 100) {
-      const r = await o.api('/aidesk/remote/events', { method: 'POST', body: { events: events.slice(i, i + 100), to } });
+      let r = await o.api('/aidesk/remote/events', { method: 'POST', body: { events: events.slice(i, i + 100), to } });
+      // 网络抖了一下：等一会儿再发两次，别把回答 / 命令回复整批丢掉
+      for (let k = 0; k < 2 && !r.ok && r.error !== 'too_large' && r.error !== 'unauthorized' && running; k++) {
+        await new Promise((res) => setTimeout(res, 1000 * (k + 1)));
+        r = await o.api('/aidesk/remote/events', { method: 'POST', body: { events: events.slice(i, i + 100), to } });
+      }
       if (!r.ok && r.error === 'too_large') {
         // 单批太大：逐条再发，还太大的就丢掉
         for (const ev of events.slice(i, i + 100)) await o.api('/aidesk/remote/events', { method: 'POST', body: { events: [ev], to } });
       }
     }
   }
-  if (queue.length && !flushTimer) flushTimer = setTimeout(flush, FLUSH_MS);
 }
 
 /** 远程发起的任务完成等情况：主动通知所有活跃网页 */

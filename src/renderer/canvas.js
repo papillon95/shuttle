@@ -382,6 +382,7 @@
             <div class="cvc-head"><span class="cvc-no">${String(i + 1).padStart(2, '0')}</span><b class="cvc-t">${esc(s.title)}</b>
               <label class="cvc-sel"><span>${si >= 0 ? esc(T('canvasSelN', { n: si + 1 })) : ''}</span><input type="checkbox" ${si >= 0 ? 'checked' : ''} /></label></div>
             ${slotHtml(s, 'image')}${slotHtml(s, 'video')}
+            ${s.videoStale ? `<div class="cvc-line stale"><span class="cvc-mic">🎬</span><span class="cvc-lt">${esc(T('canvasVideoStale'))}</span></div>` : ''}
             ${lineHtml(s)}
             <div class="cvc-foot">${esc(T('canvasVersions', { n: nVer }))}${s.mode === 'video' ? ' · ' + esc(T('canvasVideo')) : ''}</div>
           </div>`;
@@ -492,6 +493,7 @@
     renderBoard();
     renderBar();
   };
+  // 批量生成只做还没作品的分镜；重做要在单个分镜里点（那里会标出「重做」）
   $('cvGenImg').onclick = () => quoteAndGenerate(cv.sel, 'image');
   $('cvGenVid').onclick = () => quoteAndGenerate(cv.sel, 'video');
 
@@ -525,6 +527,7 @@
           .map((c) => {
             const st = (c.status === 'running' ? T('canvasComposing', { p: c.progress || 0 }) : c.status === 'done' ? T('canvasComposeDone', { mb: c.mb || '?' }) : c.status === 'cancelled' ? T('canvasCancelled') : T('canvasFailedWith', { e: c.error || '' })) + (c.warning && c.status === 'done' ? ' · ' + c.warning : '');
             return `<div class="cvx-row" data-id="${esc(c.id)}"><span class="cvx-name">${esc(c.file.split(/[\\/]/).pop())}</span><span class="cvx-st ${c.status}">${esc(st)}</span><span class="cvx-time">${esc(ago(c.createdAt))}</span>
+              ${c.status === 'done' && c.credit ? `<button type="button" class="small" data-a="credit" title="${esc(T('canvasBgmCredit'))}">${esc(T('canvasBgmCopy'))}</button>` : ''}
               ${c.status === 'done' ? `<button type="button" class="small" data-a="play">${esc(T('canvasOpen'))}</button><button type="button" class="small" data-a="reveal">${esc(T('canvasReveal'))}</button>` : ''}
               ${c.status === 'running' ? `<button type="button" class="small" data-a="cancel">${esc(T('cancel'))}</button>` : `<button type="button" class="small danger" data-a="del">${esc(T('delete'))}</button>`}</div>`;
           })
@@ -538,6 +541,7 @@
           const a = b.dataset.a;
           if (a === 'play') window.api.canvasOpenPath(c.path);
           else if (a === 'reveal') window.api.canvasReveal(c.path);
+          else if (a === 'credit') navigator.clipboard.writeText(c.credit).then(() => showToast(T('canvasBgmCopied'), 'info'));
           else if (a === 'cancel') call('cancelCompose', cv.p.id, c.id);
           else if (a === 'del') confirmBox(T('canvasDelComposeConfirm')).then((ok) => ok && call('deleteCompose', cv.p.id, c.id));
         };
@@ -687,7 +691,7 @@
         addRef(s, kind, { type: 'shot', id: e.target.value });
         e.target.value = '';
       };
-    $('cvpGen').onclick = () => quoteAndGenerate([s.id], kind);
+    $('cvpGen').onclick = () => quoteAndGenerate([s.id], kind, { redo: true });
     if (typeof enhanceSelect === 'function') for (const id of ['cvpAspect', 'cvpQuality', 'cvpRes', 'cvpDur', 'cvpRefShot']) $(id) && enhanceSelect($(id), { className: 'pick-field' });
     renderPanelLive(s);
     if (keep) {
@@ -1053,21 +1057,22 @@
   }
 
   // ---------- 报价和生成 ----------
-  async function quoteAndGenerate(shotIds, kind) {
+  async function quoteAndGenerate(shotIds, kind, opts = {}) {
     flushSave();
     clearTimeout(saveTimer);
     await new Promise((r) => setTimeout(r, 150)); // 等刚才的修改存好，报价按最新的描述算
-    const q = await call('quote', cv.p.id, shotIds, kind);
+    const q = await call('quote', cv.p.id, shotIds, kind, { redo: !!opts.redo });
     if (!q) return;
     if (q.error) return showToast(q.error);
     const kindName = T(kind === 'image' ? 'canvasImage' : 'canvasVideo');
-    const rows = q.items.map((x) => `<tr><td>${esc(x.title)}</td><td>${esc(x.detail)}${x.refs ? ' · ' + esc(T('canvasRefsN', { n: x.refs })) : ''}</td><td class="num">${fmtN(x.credits)}</td></tr>`).join('');
+    const rows = q.items.map((x) => `<tr><td>${esc(x.title)}</td><td>${esc(x.detail)}${x.refs ? ' · ' + esc(T('canvasRefsN', { n: x.refs })) : ''}${x.redo ? ` · <b class="cvq-redo">${esc(T('canvasRedoTag'))}</b>` : ''}</td><td class="num">${fmtN(x.credits)}</td></tr>`).join('');
     const skipped = q.skipped.length ? `<p class="cvq-skip">${esc(T('canvasSkipped'))}${q.skipped.map((x) => `${esc(x.title)}（${esc(x.reason)}）`).join('、')}</p>` : '';
     const short = q.remaining != null && q.remaining < q.total;
     const body = q.items.length
       ? `<table class="cvq"><thead><tr><th>${esc(T('canvasShot'))}</th><th>${esc(T('canvasParams'))}</th><th class="num">${esc(T('canvasCredits'))}</th></tr></thead><tbody>${rows}</tbody>
          <tfoot><tr><td colspan="2">${esc(T('canvasTotal'))}</td><td class="num"><b>${fmtN(q.total)}</b></td></tr></tfoot></table>
          ${q.remaining != null ? `<p class="cvq-rem${short ? ' short' : ''}">${esc(T('canvasRemaining', { n: fmtN(q.remaining) }))}${short ? ' · ' + esc(T('canvasNotEnough')) : ''}</p>` : ''}${skipped}
+         ${q.redo ? `<p class="cvq-rem short">${esc(T('canvasRedoNote', { n: q.redo }))}</p>` : ''}
          <p class="cvq-note">${esc(T(kind === 'video' ? 'canvasQuoteNoteVid' : 'canvasQuoteNoteImg'))}</p>`
       : `<p>${esc(T('canvasNothingToGen'))}</p>${skipped}`;
     const ok = await showModal(
@@ -1080,8 +1085,8 @@
 
   // ---------- 合成视频 ----------
   $('cvCompose').onclick = async () => {
-    const ids = cv.sel.length ? cv.sel.slice() : cv.p.shots.map((s) => s.id);
-    const plan = await call('composePlan', cv.p.id, ids);
+    // 没选分镜：全部合成，定妆图分镜自动跳过；选了就只合选中的
+    const plan = await call('composePlan', cv.p.id, cv.sel.length ? cv.sel.slice() : null);
     if (!plan) return;
     if (!plan.ffmpeg) {
       // 没有 ffmpeg：一键装到 Shuttle 自己的数据目录（不改系统、不要密码），装好接着合成
@@ -1124,6 +1129,7 @@
       <p class="cvq-note">${esc(T('canvasComposeTip'))}</p>
       <div class="cvm-list" id="cvmList">${render()}</div>
       ${plan.skipped.length ? `<p class="cvq-skip">${esc(T('canvasComposeSkipped'))}${plan.skipped.map((x) => esc(x.title)).join('、')}</p>` : ''}
+      ${plan.sheets?.length ? `<p class="cvq-skip">${esc(T('canvasComposeSheets', { list: plan.sheets.map((x) => x.title).join('、') }))}</p>` : ''}
       ${plan.voiceMissing?.length ? `<p class="cvq-skip cvm-novoice">${esc(T('canvasComposeNoVoice', { list: plan.voiceMissing.map((x) => x.title).join('、') }))} <button type="button" class="small primary" id="cvmVoiceNow">${esc(T('canvasVoiceFirst'))}</button></p>` : ''}
       <div class="cvp-grid cvm-opts"><label class="cvp-f"><span>${esc(T('canvasAspect'))}</span><select id="cvmAspect"><option value="16:9">${esc(T('canvasLandscape'))}</option><option value="9:16">${esc(T('canvasPortrait'))}</option><option value="1:1">${esc(T('canvasSquare'))}</option></select></label>
       <label class="cvp-f"><span>${esc(T('canvasSubLabel'))}</span><select id="cvmSub"><option value="voice">${esc(T('canvasSubVoice'))}</option><option value="title">${esc(T('canvasSubTitle'))}</option><option value="none">${esc(T('canvasSubNone'))}</option></select></label>
@@ -1141,8 +1147,9 @@
       <label class="cvp-f"><span>${esc(T('canvasEndCard'))}</span><input id="cvmEnd" maxlength="60" placeholder="${esc(T('canvasEndCardPh'))}" /></label>
       <label class="cvp-f"><span>${esc(T('canvasEndSub'))}</span><input id="cvmEndSub" maxlength="80" placeholder="${esc(T('canvasEndSubPh'))}" /></label></div>
       <div class="cvm-music"><span class="cvm-ml">${esc(T('canvasMusic'))}</span><span id="cvmMusicName" class="cvm-mn"></span>
-        <button type="button" class="small" id="cvmMusicPick">${esc(T('canvasMusicPick'))}</button><button type="button" class="small ghost hidden" id="cvmMusicClear">${esc(T('canvasMusicClear'))}</button>
+        <button type="button" class="small" id="cvmBgmOpen">${esc(T('canvasBgmLibrary'))}</button><button type="button" class="small ghost" id="cvmMusicPick">${esc(T('canvasMusicPick'))}</button><button type="button" class="small ghost hidden" id="cvmMusicClear">${esc(T('canvasMusicClear'))}</button>
         <label class="cvm-vol hidden" id="cvmVolWrap">${esc(T('canvasMusicVol'))}<input id="cvmVol" type="range" min="5" max="100" step="5" /></label></div>
+      <div class="cvm-bgm hidden" id="cvmBgm"></div>
       <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="primary" data-ok>${esc(T('canvasStartCompose'))}</button></div>`,
       (box, closeDlg) => {
         // 默认比例：按第一个分镜实际用的图片 / 视频的形状（竖的 → 9:16，方的 → 1:1），记住的优先
@@ -1172,6 +1179,7 @@
           pref = JSON.parse(localStorage.getItem('canvasComposePref') || '{}');
         } catch {}
         let music = pref.music || '';
+        let musicName = pref.musicName || '';
         box.querySelector('#cvmTrans').value = pref.transition || 'fade';
         // 有台词就默认台词字幕；标题、片尾按项目记住
         const hasLines = order.some((it) => it.narration);
@@ -1196,16 +1204,78 @@
         if (vnow) vnow.onclick = () => (closeDlg(null), setTimeout(openVoiceDialog, 50));
         box.querySelector('#cvmVol').value = String(Math.round((pref.musicVolume ?? 0.35) * 100));
         const showMusic = () => {
-          box.querySelector('#cvmMusicName').textContent = music ? music.split(/[\\/]/).pop() : T('canvasMusicNone');
+          box.querySelector('#cvmMusicName').textContent = music ? (music.startsWith('bgm:') ? musicName || music.slice(4) : music.split(/[\\/]/).pop()) : T('canvasMusicNone');
           box.querySelector('#cvmMusicClear').classList.toggle('hidden', !music);
           box.querySelector('#cvmVolWrap').classList.toggle('hidden', !music);
         };
         showMusic();
         box.querySelector('#cvmMusicPick').onclick = async () => {
           const f = await window.api.canvasPickMusic();
-          if (f) (music = f), showMusic();
+          if (f) (music = f), (musicName = ''), showMusic();
         };
-        box.querySelector('#cvmMusicClear').onclick = () => ((music = ''), showMusic());
+        box.querySelector('#cvmMusicClear').onclick = () => ((music = ''), (musicName = ''), showMusic());
+        // 曲库：按情绪分组，点「试听」才下载那一首（下过的存在本机），「用这首」选中
+        const bgmBox = box.querySelector('#cvmBgm');
+        const player = new Audio();
+        let playing = '';
+        let cat = null;
+        let mood = '';
+        const stop = () => {
+          player.pause();
+          playing = '';
+          renderBgm();
+        };
+        player.onended = stop;
+        // 弹窗关掉时停止试听
+        new MutationObserver((_m, ob) => {
+          if (!box.isConnected) player.pause(), ob.disconnect();
+        }).observe(document.body, { childList: true, subtree: true });
+        const mmss = (n) => ((n = Math.round(n)), `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`);
+        function renderBgm() {
+          if (!cat) return;
+          const zh = document.documentElement.lang !== 'en';
+          const tabs = cat.moods.map((m) => `<button type="button" class="small${m.id === mood ? ' primary' : ' ghost'}" data-mood="${esc(m.id)}">${esc(zh ? m.zh : m.en)}</button>`).join('');
+          const rows = cat.tracks
+            .filter((t) => t.mood === mood)
+            .map((t) => `<div class="cvm-bt${music === 'bgm:' + t.id ? ' on' : ''}"><span class="cvm-btn">${esc(t.title)}</span><span class="cvm-btd">${mmss(t.seconds)}</span>
+              <button type="button" class="small ghost" data-play="${esc(t.id)}">${esc(playing === t.id ? T('canvasBgmStop') : T('canvasBgmPreview'))}</button>
+              <button type="button" class="small" data-use="${esc(t.id)}">${esc(T('canvasBgmUse'))}</button></div>`)
+            .join('');
+          bgmBox.innerHTML = `<div class="cvm-bgt">${tabs}</div><div class="cvm-bgl">${rows}</div><p class="cvq-note">${esc(T('canvasBgmNote'))}</p>`;
+        }
+        bgmBox.onclick = async (e) => {
+          const b = e.target.closest('button');
+          if (!b) return;
+          if (b.dataset.mood) return (mood = b.dataset.mood), renderBgm();
+          const t = cat.tracks.find((x) => x.id === (b.dataset.play || b.dataset.use));
+          if (!t) return;
+          if (b.dataset.use) {
+            music = 'bgm:' + t.id;
+            musicName = t.title;
+            showMusic();
+            return renderBgm();
+          }
+          if (playing === t.id) return stop();
+          b.textContent = T('canvasBgmFetching');
+          const r = await window.api.bgmGet(t.id);
+          if (r?.error) return showToast(T('canvasBgmFail', { e: r.error })), renderBgm();
+          player.src = fileUrl(r.path);
+          player.play().catch(() => {});
+          playing = t.id;
+          renderBgm();
+        };
+        box.querySelector('#cvmBgmOpen').onclick = async () => {
+          if (!bgmBox.classList.toggle('hidden')) {
+            if (!cat) {
+              bgmBox.innerHTML = `<p class="cvq-note">${esc(T('canvasBgmLoading'))}</p>`;
+              const r = await window.api.bgmList();
+              if (!r || r.error) return (bgmBox.innerHTML = `<p class="cvq-note">${esc(T('canvasBgmLoadFail', { e: r?.error || '' }))}</p>`);
+              cat = r;
+              mood = (music.startsWith('bgm:') && cat.tracks.find((t) => 'bgm:' + t.id === music)?.mood) || cat.moods[0]?.id || '';
+            }
+            renderBgm();
+          } else player.pause(), (playing = '');
+        };
         box.querySelector('#cvmList').onclick = (e) => {
           const b = e.target.closest('button');
           if (!b) return;
@@ -1231,11 +1301,12 @@
             style: box.querySelector('#cvmStyle').value,
             cctv: { date: box.querySelector('#cvmCcDate').value.trim(), cam: box.querySelector('#cvmCcCam').value.trim(), time: box.querySelector('#cvmCcTime').value.trim(), nosignal: box.querySelector('#cvmCcNoSig').checked },
             music,
+            musicName,
             musicVolume: Number(box.querySelector('#cvmVol').value) / 100,
           };
           try {
             const byProject = { ...(pref.byProject || {}), [cv.p.id]: { title: o.title, endCard: o.endCard, endSub: o.endSub, aspect: o.aspect, style: o.style, cctv: o.cctv } };
-            localStorage.setItem('canvasComposePref', JSON.stringify({ transition: o.transition, subtitles: o.subtitles, background: o.background, motion: o.motion, music: o.music, musicVolume: o.musicVolume, byProject }));
+            localStorage.setItem('canvasComposePref', JSON.stringify({ transition: o.transition, subtitles: o.subtitles, background: o.background, motion: o.motion, music: o.music, musicName: o.musicName, musicVolume: o.musicVolume, byProject }));
           } catch {}
           return o;
         };

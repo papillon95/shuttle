@@ -639,6 +639,7 @@ function showTaskUsage(evt) {
 }
 function setRunning(v) {
   running = v;
+  updateWsClear();
   if (v) {
     if (!elapsedTimer) elapsedTimer = setInterval(tickElapsed, 1000);
   } else {
@@ -746,6 +747,7 @@ function renderPlan(raw) {
   planItems = items;
   drawPlanDock();
 }
+const allDone = (items) => (Array.isArray(items) ? items : []).map((x) => ({ ...x, status: 'completed' }));
 function planAllDone() {
   return !!planItems && planItems.every((x) => x.status === 'completed');
 }
@@ -1169,6 +1171,7 @@ function renderMessages(messages, compact, toolDiffs) {
       const m = messages[i];
       if (visibleUser(m)) hiddenUsers++;
       for (const c of m.tool_calls || []) if (c.function?.name === 'update_plan') lastPlan = c;
+      if (m.planDone && lastPlan) lastPlan = { function: { arguments: JSON.stringify({ items: allDone(JSON.parse(lastPlan.function.arguments || '{}').items) }) } };
     }
     if (lastPlan) {
       try {
@@ -1264,6 +1267,8 @@ function renderRangeInner(messages, from, to, compact, calls, noPlan) {
         if (c.function.name === 'update_plan') noPlan || renderPlan(args.items);
         else renderTool({ id: c.id, ...calls[c.id], status: 'running' });
       }
+      // 最终回答时主进程自动把清单打了勾（模型没有再调 update_plan）
+      if (m.planDone && planItems && !noPlan) renderPlan(allDone(planItems));
     } else if (m.role === 'tool') {
       const call = calls[m.tool_call_id] || { name: '?' };
       renderTool({ id: m.tool_call_id, ...call, status: 'done', result: m.content, diff: toolDiffsOf?.[m.tool_call_id] });
@@ -1422,6 +1427,7 @@ async function newChatIn(folder) {
 async function refreshConvs() {
   const { list, currentId, archivedCount, running: runIds = [], confirming = [] } = await window.api.listConvs(showArchived, convQuery);
   if (!expectRun) currentConvId = currentId;
+  updateWsClear();
   runningConvs.clear();
   runIds.forEach((id) => runningConvs.add(id));
   const needConfirm = new Set([...confirming, ...confirmQueue.keys()]);
@@ -1695,7 +1701,20 @@ function renderWorkspace() {
   $('wsBtn').classList.toggle('ws-none', !w);
   $('wsBtn').title = w && w === settings.defaultWorkspace ? T('defaultWsTitle', { path: w }) : w || T('noFolderBtnTip');
   renderExtraFolders();
+  updateWsClear();
 }
+// 选了文件夹但还没开始聊：可以点 × 取消关联（选错了、只想纯聊天）；聊起来以后文件夹跟着对话走，换文件夹会开新对话
+function updateWsClear() {
+  const b = $('wsClear');
+  if (!b) return;
+  b.classList.toggle('hidden', !settings.workspace || !!currentConvId || running);
+  b.title = T('wsClearTip');
+}
+$('wsClear').onclick = async () => {
+  if (running || currentConvId) return;
+  await newChatIn('');
+  showToast(T('wsCleared'), 'info');
+};
 // 对话关联的其他文件夹：工作文件夹旁边一排小标签，点 × 移除；「+」再加一个
 async function renderExtraFolders(list) {
   const w = settings.workspace;
@@ -1730,6 +1749,23 @@ $('effortSel').onchange = async (e) => {
 enhanceSelect($('approvalSel'), { up: true, className: 'pick-perm' });
 for (const id of ['approvalSel2', 'fontFamily', 'language', 'sfType', 'fbType', 'expertDefault', 'remoteBrowseScope']) enhanceSelect($(id), { className: 'pick-field' });
 $('modelSel').onchange = (e) => pickModel(e.target.value);
+// 这次任务大部分时间在等模型出字：回答下面提示一次可以换更快的模型，一键切换（只影响之后的消息）
+function addSpeedTip(tip) {
+  const d = document.createElement('div');
+  d.className = 'speed-tip';
+  d.innerHTML = `<span>${esc(T('speedTip', { pct: tip.waitPct, speed: tip.speed, name: tip.name }))}</span><button type="button" class="small primary">${esc(T('speedTipSwitch', { name: tip.name }))}</button><button type="button" class="small ghost">${esc(T('speedTipNo'))}</button>`;
+  const [yes, no] = d.querySelectorAll('button');
+  yes.onclick = async () => {
+    if (await pickModel('P::' + tip.model)) {
+      $('modelSel').value = 'P::' + tip.model;
+      showToast(T('speedTipDone', { name: tip.name }), 'info');
+      d.remove();
+    }
+  };
+  no.onclick = () => d.remove();
+  $('log').appendChild(d);
+  d.scrollIntoView({ block: 'nearest' });
+}
 /** 切换模型（顶部下拉框、「换个模型重答」共用）。返回 false：没切成（比如需要更高会员） */
 async function pickModel(v) {
   if (v.startsWith('X::')) {
@@ -2978,6 +3014,7 @@ window.api.onEvent((evt) => {
         if (acts && !acts.querySelector('.ra-time')) acts.insertAdjacentHTML('beforeend', `<span class="ra-time" title="${esc(T('totalTimeTip'))}">${esc(T('totalTime', { t: fmtSecs(evt.secs) }))}</span>`);
       }
       if ((evt.outputs || evt.secretFiles) && (!evt.convId || evt.convId === currentConvId)) addOutputs(evt.outputs, evt.secretFiles);
+      if (evt.speedTip && (!evt.convId || evt.convId === currentConvId)) addSpeedTip(evt.speedTip);
       renderExtraFolders(); // 解压的工程包会自动关联成文件夹
       setRunning(false);
       refreshConvs();

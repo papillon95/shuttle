@@ -12,8 +12,9 @@ function setLang(l) {
   lang = l;
 }
 
-const DOC_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.pptx', '.doc', '.wps', '.dot', '.dotx', '.docm', '.xlsm', '.pptm']);
+const DOC_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.pptx', '.doc', '.wps', '.dot', '.dotx', '.docm', '.xlsm', '.pptm', '.xls', '.xlt', '.et', '.ett', '.ppt', '.pps', '.pot', '.dps', '.dpt']);
 const ole = require('./olefile');
+const oldOffice = require('./oldoffice');
 // 每个工作表最多输出的行数
 const MAX_SHEET_ROWS = 500;
 
@@ -62,6 +63,7 @@ function readZip(buf) {
     has: (name) => name in entries,
     names: () => Object.keys(entries),
     text: (name) => (entries[name] ? entries[name]().toString('utf8') : null),
+    data: (name) => (entries[name] ? entries[name]() : null),
   };
 }
 
@@ -225,15 +227,18 @@ function readXlsx(zip) {
       }
       rows[rowNo - 1] = row;
     }
-    // 补齐空行、空单元格，去掉尾部全空行
-    const dense = Array.from(rows, (r) => Array.from(r || [], (c) => c ?? ''));
-    while (dense.length && dense[dense.length - 1].every((c) => c === '')) dense.pop();
-    const cols = Math.max(0, ...dense.map((r) => r.length));
-    let body = mdTable(dense.slice(0, MAX_SHEET_ROWS));
-    if (dense.length > MAX_SHEET_ROWS) body += '\n' + T('docSheetMore', { n: MAX_SHEET_ROWS, total: dense.length });
-    parts.push(T('docSheet', { name: sh.name, rows: dense.length, cols }) + '\n' + (body || T('docSheetEmpty')));
+    parts.push(sheetText(sh.name, rows));
   }
   return parts.join('\n\n');
+}
+/** 一个工作表 → 文字：补齐空行、空单元格，去掉尾部全空行，过长只放前面若干行（.xlsx 和老 .xls 共用） */
+function sheetText(name, rows) {
+  const dense = Array.from(rows, (r) => Array.from(r || [], (c) => c ?? ''));
+  while (dense.length && dense[dense.length - 1].every((c) => c === '')) dense.pop();
+  const cols = Math.max(0, ...dense.map((r) => r.length));
+  let body = mdTable(dense.slice(0, MAX_SHEET_ROWS));
+  if (dense.length > MAX_SHEET_ROWS) body += '\n' + T('docSheetMore', { n: MAX_SHEET_ROWS, total: dense.length });
+  return T('docSheet', { name, rows: dense.length, cols }) + '\n' + (body || T('docSheetEmpty'));
 }
 
 // ---------- pptx ----------
@@ -361,8 +366,25 @@ async function readDocument(abs) {
         throw new Error(e.message === 'encrypted' ? T('docEncrypted') : T('docBroken'));
       }
     }
-    if (o.names.includes('Workbook') || o.names.includes('Book')) throw new Error(T('docOldFormat', { kind: 'Excel 97-2003（.xls）', save: '.xlsx' }));
-    if (o.names.includes('PowerPoint Document')) throw new Error(T('docOldFormat', { kind: 'PowerPoint 97-2003（.ppt）', save: '.pptx' }));
+    if (o.names.includes('Workbook')) {
+      let sheets;
+      try {
+        sheets = oldOffice.readXls(o);
+      } catch (e) {
+        throw new Error(e.message === 'encrypted' ? T('docEncrypted') : T('docBroken'));
+      }
+      return sheets.map((sh) => sheetText(sh.name, sh.rows)).join('\n\n');
+    }
+    if (o.names.includes('Book')) throw new Error(T('docOldFormat', { kind: 'Excel 95（.xls）', save: '.xlsx' }));
+    if (o.names.includes('PowerPoint Document')) {
+      let slides;
+      try {
+        slides = oldOffice.readPpt(o);
+      } catch (e) {
+        throw new Error(e.message === 'encrypted' ? T('docEncrypted') : T('docBroken'));
+      }
+      return slides.map((paras, i) => T('docPage', { n: i + 1 }) + '\n' + paras.join('\n')).join('\n\n');
+    }
     throw new Error(T('docBadFormat', { ext }));
   }
   const zip = readZip(buf);

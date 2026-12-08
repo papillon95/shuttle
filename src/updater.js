@@ -80,6 +80,9 @@ async function check({ autoDownload = true } = {}) {
     if (!newer(m.version, currentVersion())) return { status: 'latest', current: currentVersion() };
     if (stagedVersion() === m.version) return lang({ status: 'ready', version: m.version });
     const p = m.patch;
+    // 这个补丁之前加载失败、被标记为坏的：不再重新下载（否则会清掉标记、再加载、再失败，反复启动不了），等下一个版本
+    const st = readState();
+    if (p && st && st.bad && st.version === m.version && st.sha256 === p.sha256) return { status: 'latest', current: currentVersion(), badPatch: m.version };
     if (p && !newer(p.minShell || '0.0.0', shellVersion())) {
       if (!autoDownload) return lang({ status: 'patch', version: m.version, size: p.size });
       await downloadPatch(m);

@@ -94,6 +94,8 @@ async function pushOne(id, st) {
 function sanitizePulled(c, id) {
   const out = { ...c, id };
   delete out.attachedFiles;
+  delete out.extraFolders; // 关联的其他文件夹、解压过的压缩包目录：都会放宽可读写范围
+  delete out.extractedDirs;
   delete out.remote;
   delete out.scheduleId;
   const ws = typeof out.workspace === 'string' ? out.workspace : '';
@@ -123,7 +125,7 @@ async function pullOne(id, ver, st) {
   const clean = sanitizePulled(c, id);
   clean.messages = attachments.mapMessages(clean.messages, attachments.store); // 图片存成文件，对话文件保持小
   if (local) {
-    for (const k of ['attachedFiles', 'scheduleId', 'workspace']) {
+    for (const k of ['attachedFiles', 'extraFolders', 'extractedDirs', 'scheduleId', 'workspace']) {
       if (local[k] !== undefined) clean[k] = local[k];
       else delete clean[k];
     }

@@ -26,7 +26,7 @@ const id = process.env.COS_SECRET_ID || yamlValue(cfg, ['tencent', 'cos'], 'secr
 const key = process.env.COS_SECRET_KEY || yamlValue(cfg, ['tencent', 'cos'], 'secret-key');
 if (!id || !key) throw new Error('缺少 COS 密钥');
 const cos = new COS({ SecretId: id, SecretKey: key });
-const TYPES = { zip: 'application/zip', json: 'application/json', gz: 'application/gzip', mp4: 'video/mp4', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
+const TYPES = { zip: 'application/zip', json: 'application/json', gz: 'application/gzip', mp4: 'video/mp4', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', mp3: 'audio/mpeg' };
 const args = process.argv.slice(2);
 if (!args.length || args.length % 2) throw new Error('用法：node scripts/upload-site-asset.mjs <本地文件> <COS 路径> ...');
 for (let i = 0; i < args.length; i += 2) {

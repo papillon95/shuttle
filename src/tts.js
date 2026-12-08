@@ -50,10 +50,18 @@ function billedChars(s) {
 /** 按句子拆：句号、问号、感叹号、分号、换行；太长的句子再按逗号拆，还长就硬切 */
 function splitSentences(text) {
   const out = [];
-  const parts = String(text).replace(/\r/g, '').split(/(?<=[。！？!?；;…]+[”」』"']?)|(?<=[a-z0-9)"'][.])\s+(?=\S)|\n+/i);
+  const parts = String(text).replace(/\r/g, '').split(/(?<=[。！？!?；;…]+[”」』"']?)(?![。！？!?；;…”」』"'])|(?<=[a-z0-9)"'][.])\s+(?=\S)|\n+/i);
+  // 只有标点的片段（比如台词开头的「……」被单独切出来）配音接口会拒绝：并到下一句开头，最后一句就并到上一句末尾
+  let lead = '';
   for (let p of parts) {
     p = (p || '').trim();
     if (!p) continue;
+    if (!/[\p{L}\p{N}]/u.test(p)) {
+      lead += p;
+      continue;
+    }
+    p = lead + p;
+    lead = '';
     if (billedChars(p) <= SENTENCE_MAX) {
       out.push(p);
       continue;
@@ -79,6 +87,7 @@ function splitSentences(text) {
     }
     if (cur.trim()) out.push(cur.trim());
   }
+  if (lead && out.length) out[out.length - 1] += lead;
   // 只有标点、没有可读内容的片段并到前一句
   const merged = [];
   let joinNext = false;

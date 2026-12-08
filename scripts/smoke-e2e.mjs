@@ -111,9 +111,11 @@ try {
       return (n >= 5 && !document.querySelector('.cmp-sug')) || ('命令数 ' + n);`));
 
   await check('插件：页面能打开，已装插件的命令出现在 / 列表、状态不报错', () =>
-    run(`const before = __smokeErrs.length; connMode = 'plugin'; await openConnectors('mine'); await new Promise(r => setTimeout(r, 800));
+    run(`const before = __smokeErrs.length; connMode = 'plugin'; await openConnectors('mine');
       const list = (await window.api.pluginsList()).plugins || []; const cmds = await window.api.pluginsCommands();
-      const cards = document.querySelectorAll('#connGrid .conn-item').length; $('connModal').classList.add('hidden'); connMode = 'mcp';
+      // 插件卡片是异步渲染的（机器忙时 800ms 不一定画完）：等卡片数对上，最多 6 秒
+      let cards = 0;
+      for (let i = 0; i < 60 && (cards = document.querySelectorAll('#connGrid .conn-item').length) !== list.length; i++) await new Promise(r => setTimeout(r, 100)); $('connModal').classList.add('hidden'); connMode = 'mcp';
       const bad = list.filter((p) => p.enabled && pluginHealth(p)?.cls === 'err').map((p) => p.name);
       return (__smokeErrs.length === before && cards === list.length && cmds.length === list.filter((p) => p.enabled).reduce((n, p) => n + p.commands.length, 0) && !bad.length) || JSON.stringify({ errs: __smokeErrs.slice(before), cards, n: list.length, bad });`));
 
@@ -121,8 +123,35 @@ try {
     run(`const before = __smokeErrs.length; await openConv('zzsmokemissing'); await new Promise(r => setTimeout(r, 200));
       return (__smokeErrs.length === before && [...document.querySelectorAll('.toast')].some(t => t.textContent.includes(T('convMissing')))) || __smokeErrs.slice(before).join(' | ') || '没有提示';`));
 
+  await check('任务清单：最终回答时自动打勾（模型没再调用 update_plan），重新打开对话也显示全部完成', () =>
+    run(`const plan = { items: [{ content: '读资料', status: 'completed' }, { content: '出偏差表', status: 'in_progress' }] };
+      const msgs = [{ role: 'system', content: 's' }, { role: 'user', content: '做个表' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'p1', type: 'function', function: { name: 'update_plan', arguments: JSON.stringify(plan) } }] },
+        { role: 'tool', tool_call_id: 'p1', content: '已更新计划' },
+        { role: 'assistant', content: '做好了', planDone: true }];
+      clearPlanDock();
+      renderRange(msgs, 0, msgs.length, null, {}, false);
+      const ok = planItems && planItems.length === 2 && planItems.every((x) => x.status === 'completed');
+      const msgs2 = msgs.map((m) => ({ ...m, planDone: undefined }));
+      clearPlanDock();
+      renderRange(msgs2, 0, msgs2.length, null, {}, false);
+      const still = planItems && planItems[1].status === 'in_progress';
+      clearPlanDock();
+      return (ok && still) || JSON.stringify({ ok, still });`));
+
   const pid = await run(`const p = (await window.api.canvasCall('create', '冒烟测试-临时')).data; await window.api.canvasCall('addShot', p.id, { title: '二' }); return p.id`);
   cleanup.projects.add(pid);
+  await check('新对话选了文件夹后能点 × 取消关联，变回纯聊天', () =>
+    run(`const dir = ${JSON.stringify(os.tmpdir())};
+      await newChatIn(dir);
+      await new Promise((r) => setTimeout(r, 300));
+      const b = document.getElementById('wsClear');
+      if (!b || b.classList.contains('hidden')) return '选了文件夹后没有出现 ×';
+      b.click();
+      await new Promise((r) => setTimeout(r, 500));
+      if (settings.workspace) return '点了 × 还关联着：' + settings.workspace;
+      if (!b.classList.contains('hidden')) return '取消后 × 还在';
+      return document.getElementById('wsName').textContent.length > 0 || '文件夹按钮没有文字';`));
   await check('画布：打开、卡片、适应全部、快捷键缩放', () =>
     run(`await canvasUI.open('${pid}'); await new Promise(r => setTimeout(r, 500)); const st = canvasUI.state; document.activeElement?.blur();
       const K = (key, o = {}) => document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...o }));
