@@ -215,6 +215,39 @@ try {
       const shown = !document.getElementById('cvModal').classList.contains('hidden');
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); await new Promise(r => setTimeout(r, 100));
       return (shown && document.getElementById('cvModal').classList.contains('hidden') && canvasUI.state.open) || { shown };`));
+  await check('画布：画风卡片有 6 张样图，点一张写进项目', async () => {
+    await run(`document.getElementById('cvStyle').click(); for (let i = 0; i < 30 && !document.querySelector('#cvModalBox .cvs-card img'); i++) await new Promise(r => setTimeout(r, 100));
+      await Promise.all([...document.querySelectorAll('#cvModalBox .cvs-card img')].map(im => im.complete ? 0 : new Promise(r => (im.onload = im.onerror = r)))); return true`);
+    await shot('canvas-styles');
+    return run(`const imgs = [...document.querySelectorAll('#cvModalBox .cvs-card img')]; const loaded = imgs.filter(im => im.naturalWidth > 0).length; const cards = document.querySelectorAll('#cvModalBox .cvs-card').length;
+      document.querySelector('#cvModalBox .cvs-card[data-ok="anime"]').click(); await new Promise(r => setTimeout(r, 400));
+      const st = (await window.api.canvasCall('open', '${pid}')).data.style; const btn = document.getElementById('cvStyle').textContent;
+      return (imgs.length === 6 && loaded === 6 && cards === 7 && st === 'anime' && /日系|Anime/.test(btn)) || { imgs: imgs.length, loaded, cards, st, btn };`);
+  });
+  await check('画布：配音弹窗有试听按钮，样音能放', async () => {
+    await run(`const p = (await window.api.canvasCall('open', '${pid}')).data; await window.api.canvasCall('updateShot', '${pid}', p.shots[1].id, { narration: '从前有一只小兔子。' });
+      await canvasUI.open('${pid}'); await new Promise(r => setTimeout(r, 300));
+      document.getElementById('cvVoice').click(); for (let i = 0; i < 30 && !document.getElementById('cvvListen'); i++) await new Promise(r => setTimeout(r, 100)); return true`);
+    return run(`const b = document.getElementById('cvvListen'); if (!b) return '没有试听按钮';
+      const au = new Audio('samples/voices/Kiki.mp3'); const dur = await new Promise(r => { au.onloadedmetadata = () => r(au.duration); au.onerror = () => r(-1); });
+      document.querySelector('#cvModalBox [data-close]')?.click(); await new Promise(r => setTimeout(r, 100));
+      return (dur > 1 && dur < 15) || ('样音时长 ' + dur);`);
+  });
+  await check('画布：同一镜两个版本能并排对比，重做按钮写着价格', async () => {
+    const sample = path.join(ROOT, 'src', 'renderer', 'samples', 'styles');
+    await run(`const p = (await window.api.canvasCall('open', '${pid}')).data; const sid = p.shots[0].id;
+      const a = (await window.api.canvasCall('importAssets', '${pid}', [${JSON.stringify(path.join(sample, 'clay.jpg'))}, ${JSON.stringify(path.join(sample, 'ink.jpg'))}])).data;
+      const ids = (Array.isArray(a) ? a : a.added || []).map(x => x.id || x);
+      for (const id of ids) await window.api.canvasCall('assetAsVersion', '${pid}', sid, id);
+      await new Promise(r => setTimeout(r, 400)); document.querySelector('.cv-card[data-id="' + sid + '"]').click(); await new Promise(r => setTimeout(r, 400));
+      const cmp = document.querySelector('#cvpVers [data-a="cmp"]'); window.__cmpId = cmp?.closest('.cvv')?.dataset.id; cmp?.click(); for (let i = 0; i < 20 && !document.querySelector('#cvModalBox .cvc'); i++) await new Promise(r => setTimeout(r, 100));
+      await Promise.all([...document.querySelectorAll('#cvModalBox .cvc img')].map(im => im.complete ? 0 : new Promise(r => (im.onload = im.onerror = r)))); return true`);
+    await shot('canvas-compare');
+    return run(`const cols = document.querySelectorAll('#cvModalBox .cvc-col').length; const gen = document.getElementById('cvpGen')?.textContent || '';
+      document.querySelector('#cvModalBox [data-ok]')?.click(); await new Promise(r => setTimeout(r, 400));
+      const p = (await window.api.canvasCall('open', '${pid}')).data; const s = p.shots[0]; const adoptedOld = !!window.__cmpId && s.adopted.image === window.__cmpId;
+      return (cols === 2 && /重新生成|Regenerate/.test(gen) && /约|about/.test(gen) && adoptedOld) || { cols, gen, adoptedOld };`);
+  });
   await check('画布：设置盖在上面时 Esc 只关设置', () =>
     run(`openSettings('about'); await new Promise(r => setTimeout(r, 200)); document.activeElement?.blur();
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); await new Promise(r => setTimeout(r, 150));
@@ -275,6 +308,12 @@ try {
     });
   }
 
+  await check('提问卡片：点选项就作答，卡片变成已答', async () => {
+    await run(`await newChatIn(''); showConfirm({ id: 'smoke-ask', convId: currentConvId, tool: 'ask_user', title: '这份周报按什么格式整理？', ask: { options: [{ label: '表格', detail: '一行一项，适合汇报' }, { label: '分点列表', detail: '简洁好读' }, { label: '完整文档', detail: '带标题和小结' }] } }); await new Promise(r => setTimeout(r, 200)); return true`);
+    await shot('ask-card');
+    return run(`const c = document.getElementById('ask-smoke-ask'); const n = c?.querySelectorAll('.ask-opt').length; c.querySelector('.ask-opt[data-i="1"]').click(); await new Promise(r => setTimeout(r, 100));
+      const done = c.classList.contains('done') && /分点列表/.test(c.textContent); c.remove(); return (n === 3 && done) || { n, done, t: c.textContent.slice(0, 80) };`);
+  });
   await check('全程没有界面报错', () => run(`return __smokeErrs.length === 0 || __smokeErrs.join(' | ')`));
 } catch (e) {
   failed++;

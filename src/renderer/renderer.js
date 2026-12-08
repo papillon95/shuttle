@@ -1615,6 +1615,7 @@ async function openConv(id) {
   setRunning(runningConvs.has(c.id));
   drawQueue();
   if (!c.running && msgQueues.has(c.id)) setTimeout(() => flushQueue(c.id, !queueHold.delete(c.id)), 0);
+  if (pendingAsks.has(c.id) && !confirmQueue.has(c.id)) showAskCard(pendingAsks.get(c.id));
   if (confirmQueue.has(c.id)) {
     showConfirm(confirmQueue.get(c.id));
     confirmQueue.delete(c.id);
@@ -1769,6 +1770,7 @@ function addSpeedTip(tip) {
   d.scrollIntoView({ block: 'nearest' });
 }
 // ---------- 模型推荐提示：任务和模型明显不搭时，输入框上方一行，可一键换、可关；同一类只提示一次 ----------
+const loopTipConvs = new Set(); // 已经提示过「换个更稳的模型」的对话
 function modelTipSeen() {
   try {
     return JSON.parse(localStorage.getItem('modelTipSeen') || '{}');
@@ -3093,6 +3095,8 @@ window.api.onEvent((evt) => {
     case 'confirm-answered':
       // 在手机上点了允许 / 拒绝：电脑上的确认框关掉
       confirmQueue.delete(evt.convId);
+      pendingAsks.delete(evt.convId);
+      document.getElementById('ask-' + evt.id)?.remove();
       if (confirmingId === evt.id) {
         $('confirmModal').classList.add('hidden');
         showToast(T(evt.ok ? 'remoteConfirmedYes' : 'remoteConfirmedNo'), 'info');
@@ -3164,6 +3168,16 @@ window.api.onEvent((evt) => {
       }
       if ((evt.outputs || evt.secretFiles) && (!evt.convId || evt.convId === currentConvId)) addOutputs(evt.outputs, evt.secretFiles);
       if (evt.speedTip && (!evt.convId || evt.convId === currentConvId)) addSpeedTip(evt.speedTip);
+      // 经济模型在原地打转：输入框上方提示换个更稳的模型（每个对话只提示一次）
+      if (evt.loopy && (!evt.convId || evt.convId === currentConvId) && window.ModelTips && !settings.useOwnKey && !loopTipConvs.has(currentConvId)) {
+        const models = settings.platformModels || [];
+        const tip = ModelTips.stronger(models.find((x) => x.value === settings.platformModel), models, userLevel());
+        if (tip) {
+          loopTipConvs.add(currentConvId);
+          $('modelTip')?.remove();
+          showModelTip(tip);
+        }
+      }
       renderExtraFolders(); // 解压的工程包会自动关联成文件夹
       setRunning(false);
       refreshConvs();
@@ -3277,7 +3291,50 @@ document.addEventListener(
 const uiConfirm = (message, o = {}) => uiDialog({ message, ...o }).then((r) => r.ok);
 const uiAlert = (message, o = {}) => uiDialog({ message, alert: true, ...o });
 
+// AI 提的选择题：显示在对话里的选项卡，点一下就答；可多选、可自己填、可跳过
+const pendingAsks = new Map(); // convId -> evt（切走再切回来还能看到）
+function showAskCard(evt) {
+  if (evt.convId) pendingAsks.set(evt.convId, evt);
+  document.getElementById('ask-' + evt.id)?.remove();
+  const { options = [], multi } = evt.ask || {};
+  const d = document.createElement('div');
+  d.className = 'ask-card';
+  d.id = 'ask-' + evt.id;
+  d.innerHTML = `<div class="ask-q">${esc(evt.title)}${multi ? `<span class="ask-multi">${esc(T('askMultiHint'))}</span>` : ''}</div>
+    <div class="ask-opts">${options.map((o, i) => `<button type="button" class="ask-opt" data-i="${i}"><b>${esc(o.label)}</b>${o.detail ? `<span>${esc(o.detail)}</span>` : ''}</button>`).join('')}</div>
+    <div class="ask-other"><input type="text" placeholder="${esc(T('askOtherPh'))}" aria-label="${esc(T('askOther'))}" /></div>
+    <div class="ask-foot"><button type="button" class="small ghost ask-skip">${esc(T('askSkip'))}</button>${multi ? `<button type="button" class="small primary ask-ok">${esc(T('askOk'))}</button>` : ''}</div>`;
+  const picked = new Set();
+  const finish = (ok, answer) => {
+    pendingAsks.delete(evt.convId);
+    window.api.confirmReply(evt.id, ok, ok ? { answer } : {});
+    d.classList.add('done');
+    d.innerHTML = `<div class="ask-q">${esc(evt.title)}</div><div class="ask-result">${esc(ok ? T('askDoneLabel') + answer : T('askSkippedLabel'))}</div>`;
+  };
+  const input = d.querySelector('.ask-other input');
+  const answerText = () => [...[...picked].sort().map((i) => options[i].label), input.value.trim()].filter(Boolean).join('；');
+  d.querySelectorAll('.ask-opt').forEach((b) => {
+    b.onclick = () => {
+      const i = Number(b.dataset.i);
+      if (!multi) return finish(true, options[i].label);
+      picked.has(i) ? picked.delete(i) : picked.add(i);
+      b.classList.toggle('on', picked.has(i));
+    };
+  });
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.isComposing && answerText()) {
+      e.preventDefault();
+      finish(true, answerText());
+    }
+  };
+  d.querySelector('.ask-skip').onclick = () => finish(false);
+  const okBtn = d.querySelector('.ask-ok');
+  if (okBtn) okBtn.onclick = () => answerText() && finish(true, answerText());
+  append(d);
+  d.scrollIntoView({ block: 'nearest' });
+}
 function showConfirm(evt) {
+  if (evt.ask) return showAskCard(evt);
   confirmingId = evt.id;
   $('confirmTitle').textContent = evt.title;
   const body = $('confirmBody');

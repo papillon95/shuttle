@@ -64,5 +64,13 @@ ok(MT.check(ctx('glm-4-flash')) === null, '小模型纯聊天：不提示');
 ok(MT.check(ctx('deepseek-v4-1-flash-economy-261017', { workspace: true })) === null, '正常组合不提示');
 ok(MT.check({ model: null, models }) === null, '没有平台模型（自带 Key / 本机 AI）：不提示');
 
+// ---- 原地打转后推荐更强的模型 ----
+t = MT.stronger(by('deepseek-v4-1-flash-economy-261017'), models, 1);
+ok(t && t.rule === 'loop' && t.to.value === 'anthropic/claude-sonnet-5.5', '经济模型打转：会员推荐 Sonnet');
+ok(MT.stronger(by('deepseek-v4-1-flash-economy-261017'), models, 0) === null, '免费用户够不着更强的：不提示');
+ok(MT.stronger(by('anthropic/claude-sonnet-5.5'), models, 2) === null, '已经是 Sonnet：不提示');
+ok(MT.stronger(by('anthropic/claude-fable-5.2'), models, 2) === null, '已经是最强一档：不提示');
+ok(MT.stronger(null, models, 2) === null, '没有平台模型：不提示');
+
 console.log(fail ? `\n${fail} 项不通过` : '\n全部通过');
 process.exit(fail ? 1 : 0);

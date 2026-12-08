@@ -76,7 +76,22 @@
     return null;
   }
 
-  const api = { TAGS, RULES, tagsFor, tagLabel, tagKind, check };
+  /**
+   * 这次任务在原地打转（反复读同样的东西、超出预计停下）：当前模型偏弱时，推荐一个更强的
+   * 只往「更稳」的方向推：Sonnet → GPT-6.2 Sol → DeepSeek Pro，会员够得着、且不是当前模型
+   * 当前已经是强模型（Sonnet / Opus / Fable 等）就不提示，换了也不一定好
+   */
+  function stronger(model, models, level = 0) {
+    if (!model || /claude-(sonnet|opus|fable)|gpt-6\.2-(sol|astra)|deepseek-v4-pro/i.test(model.value)) return null;
+    const to = findModel(
+      (models || []).filter((x) => x.value !== model.value),
+      [/claude-sonnet/i, /gpt-6\.2-sol/i, /deepseek-v4-pro/i],
+      level,
+    );
+    return to ? { rule: 'loop', block: false, to } : null;
+  }
+
+  const api = { TAGS, RULES, tagsFor, tagLabel, tagKind, check, stronger };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.ModelTips = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -13,6 +13,7 @@ const crypto = require('crypto');
 const { runFfmpeg } = require('./ff');
 const videoedit = require('./videoedit');
 const tts = require('./tts');
+const styles = require('./canvas-styles');
 
 let deps = null; // main.js 传进来的：api、token、模型列表、尺寸换算、图片压缩、ffmpeg、通知……
 const IMAGE_ASPECTS = ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3'];
@@ -76,6 +77,8 @@ function normalize(d) {
   d.cast = (Array.isArray(d.cast) ? d.cast : []).filter((c) => c && c.name);
   // 配音设置（整个项目一个音色，方言也在这里选；有角色表时它是旁白和没写说话人的台词用的音色）
   d.voiceCfg = { voice: 'Cherry', language: '', ...(d.voiceCfg || {}) };
+  // 画风（用户在卡片里点选）：生图时自动接在提示词后面；空 = 不指定，全看提示词
+  if (!styles.byId(d.style)) d.style = '';
   for (const s of d.shots) {
     if (typeof s.narration !== 'string') s.narration = '';
     if (s.voice && s.voice.status === 'running' && !voicing.has(s.id)) s.voice.status = 'failed'; // 上次没配完就关了软件
@@ -544,7 +547,7 @@ function generate(id, shotIds, kind) {
     const useRefs = refsOf(s, kind);
     // 视频记下用的是这个分镜哪一版图当首帧：以后换了图，这个视频就标「待复核」（不自动重做）
     const fromImage = kind === 'video' && useRefs.some((r) => r.type === 'shot' && r.id === s.id) ? s.adopted.image || s.versions.find((x) => x.kind === 'image' && x.status === 'running')?.id || '' : '';
-    const v = { id: newId('v'), kind, status: 'running', phase: 'queued', progress: 0, prompt: st.prompt, params: kind === 'image' ? { aspect: st.aspect, quality: st.quality } : { aspect: st.aspect, resolution: st.resolution, duration: st.duration, ...(fromImage ? { fromImage } : {}) }, refs: useRefs.length, createdAt: Date.now(), billed: 0, estimate: creditsOf(s, kind) };
+    const v = { id: newId('v'), kind, status: 'running', phase: 'queued', progress: 0, prompt: st.prompt, params: kind === 'image' ? { aspect: st.aspect, quality: st.quality } : { aspect: st.aspect, resolution: st.resolution, duration: st.duration, ...(fromImage ? { fromImage } : {}) }, refs: useRefs.length, createdAt: Date.now(), billed: 0, estimate: creditsOf(s, kind), ...(p.data.style ? { style: p.data.style } : {}) };
     s.versions.unshift(v);
     n++;
     // 参考的是别的分镜的图、而那张图还在生成（比如一起生成全部分镜，后面的都参考第 1 张定角色）：
@@ -625,7 +628,7 @@ async function runImage(p, s, v, refs) {
     method: 'POST',
     token: deps.token(),
     timeout: 180000,
-    body: { model: `${m.provider}:${m.id}`, prompt: v.prompt, size, watermark: deps.watermark(), ...(refs.length ? { images: refs } : {}) },
+    body: { model: `${m.provider}:${m.id}`, prompt: styles.withStyle(v.prompt, v.style, deps.lang()), size, watermark: deps.watermark(), ...(refs.length ? { images: refs } : {}) },
   });
   if (!r.ok) return finish(p, s, v, { status: 'failed', error: errText(r) });
   const img = r.data.images[0];
@@ -666,7 +669,7 @@ async function runVideo(p, s, v, refs) {
       method: 'POST',
       token: deps.token(),
       timeout: 120000,
-      body: { prompt: videoPromptFor(s, v.prompt), duration: v.params.duration, resolution: v.params.resolution, aspect_ratio: v.params.aspect, ...(refs.length ? { images: refs } : {}) },
+      body: { prompt: refs.length ? videoPromptFor(s, v.prompt) : styles.withStyle(videoPromptFor(s, v.prompt), v.style, deps.lang()), duration: v.params.duration, resolution: v.params.resolution, aspect_ratio: v.params.aspect, ...(refs.length ? { images: refs } : {}) },
     });
   let r = await submit();
   // 别处（对话里、另一个画布）也在生成视频，占满了服务器给的名额；或者一分钟内提交太多次（服务器限每分钟 5 次）：
@@ -800,6 +803,13 @@ const sigOf = (p, s) => voiceSig(s, p.data.voiceCfg, linesOf(p, s));
 /** 这个分镜的配音能不能直接用（有台词、配好了、台词和音色都没改过） */
 function voiceReady(p, s) {
   return !!(s.narration?.trim() && s.voice?.status === 'done' && s.voice.sig === sigOf(p, s) && s.voice.file && fs.existsSync(path.join(p.dir, s.voice.file)));
+}
+/** 选画风（'' = 不指定）。只影响之后生成的图和视频，已经生成的不动 */
+function setStyle(id, styleId) {
+  const p = get(id);
+  p.data.style = styles.byId(styleId) ? styleId : '';
+  save(p);
+  return p.data.style;
 }
 function setVoiceCfg(id, cfg = {}) {
   const p = get(id);
@@ -1404,6 +1414,7 @@ function aiSummary(id, opts = {}) {
     `${T('canvasProject')}: ${d.name} [${d.id}]`,
     `${T('canvasFolder')}: ${p.dir}`,
     `${T('canvasAssetsCount', { n: d.assets.length })}  ${T('canvasVoiceCfg', { v: d.voiceCfg.voice })}`,
+    d.style ? T('canvasStyleAi', { name: styles.byId(d.style)[deps.lang() === 'en' ? 'en' : 'zh'], desc: styles.byId(d.style).prompt[deps.lang() === 'en' ? 'en' : 'zh'] }) : '',
     d.cast.length
       ? `${T('canvasCast')}:\n` +
         d.cast
@@ -1417,7 +1428,7 @@ function aiSummary(id, opts = {}) {
     '',
     rows.join('\n') || T('canvasNoShots'),
     brief && d.shots.length ? '\n' + T('canvasBriefNote') : '',
-  ].filter((x, i) => x || i === 5).join('\n');
+  ].filter((x, i) => x || i === 6).join('\n'); // 第 6 行是分镜列表前的空行
 }
 
 module.exports = {
@@ -1428,6 +1439,6 @@ module.exports = {
   init, root, list, create, open, rename, remove, addShot, updateShot, deleteShots, reorder, adopt, deleteVersion,
   importAssets, deleteAsset, assetAsVersion, quote, generate, retrySave, resume, composePlan, compose, cancelCompose, deleteCompose,
   produceQuote, startProduce, cancelProduce, releaseHeld, pipeSummary,
-  setVoiceCfg, voiceQuote, generateVoices, voiceReady, videoTalks, promptSpeaks, lineText: (id, shotId) => { const p = get(id); return lineText(p, shotOf(p, shotId)); }, setCast, importCast, MOTIONS,
+  setStyle, setVoiceCfg, voiceQuote, generateVoices, voiceReady, videoTalks, promptSpeaks, lineText: (id, shotId) => { const p = get(id); return lineText(p, shotOf(p, shotId)); }, setCast, importCast, MOTIONS,
   exportAdopted, aiSummary, IMAGE_ASPECTS, VIDEO_ASPECTS, VIDEO_RES,
 };

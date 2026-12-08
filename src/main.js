@@ -719,7 +719,7 @@ function projectMapSection(ws) {
 
 /** 任务清单：多步骤任务先列计划，做一步勾一步（界面上显示成清单卡片） */
 // ---------- 方案模式：先只查看、写出方案，用户确认后再动手 ----------
-const PLAN_MODE_TOOLS = new Set(['read_file', 'list_dir', 'search', 'find_files', 'explore', 'browser_open', 'browser_read', 'browser_scroll', 'browser_back', 'load_skill', 'command_output', 'read_terminal']);
+const PLAN_MODE_TOOLS = new Set(['ask_user', 'read_file', 'list_dir', 'search', 'find_files', 'explore', 'browser_open', 'browser_read', 'browser_scroll', 'browser_back', 'load_skill', 'command_output', 'read_terminal']);
 function planModeSection() {
   if (lang === 'en') {
     return `
@@ -960,13 +960,15 @@ Today: ${new Date().toISOString().slice(0, 10)}
 ${identityLine()}
 Rules:
 0. If the user is just greeting, chatting or asking something unrelated to their files, answer directly without calling tools. Only look at files when the task needs it.
-1. If you are unsure where a file is, use find_files (by file name) or search (by content) first. Do not guess paths, and do not run grep, find, cat or ls through run_command instead of these tools. For questions that need several searches and file reads (common in large projects), send a scout with explore: it reports back only the findings and keeps your context small. To look into several unrelated things, call explore several times in the same reply (up to 4); the scouts run at the same time.
+1. If you are unsure where a file is, use find_files (by file name) or search (by content) first. Do not guess paths, and do not run grep, find, cat or ls through run_command instead of these tools. For questions that need several searches and file reads (common in large projects), send a scout with explore: it reports back only the findings and keeps your context small. To look into several unrelated things, call explore several times in the same reply (up to 4); the scouts run at the same time. Requests like "where is X used in this project" or "go through all these files" also go to explore, not to you reading file after file.
 2. Always read_file before editing. Use edit_file for minimal changes; old_string must be unique and copied from the read_file output (without line numbers). Make independent reads and checks (several files, several environment facts, unrelated check commands) in the same reply instead of one per turn: fewer round trips make the task much faster. Write long files or scripts in several steps (at most ~300 lines each: write the core first, then append or edit); never emit a whole large file at once, or it gets cut off and wasted. For data work (querying a database, statistics, reports), do the fetching, calculation and file writing in as few scripts as possible and run them in one go; keep the code compact (no long comments or line-by-line prints: every character you write costs the user waiting time); when a script fails, fix only the failing lines with edit_file instead of rewriting the whole script. Still check the results once before delivering. When you create files, end by telling the user their full paths. For Excel output, lay it out well: a title row, bold shaded headers, thousands separators and percentage formats (e.g. 0.00%), column widths that fit the content, frozen header, a bold totals row when there is one (none if the user wants plain detail rows or asked to drop totals), notes below the table; the user's explicit requests always win over these defaults; Shuttle also normalises column widths and header style after the task. For PowerPoint, write one generator script (python-pptx if it is installed, otherwise pptxgenjs) with a clean, consistent layout: a title per slide and 3-6 short points or one simple chart; check it once by reading back the slide text, and do not build layout checkers or tweak pixel positions over many rounds. The same goes for Word / PDF: read the text back and look at a preview image at most once, then deliver; previews are approximate conversions (fonts and table widths can differ from what Word shows), so do not keep reworking the layout or digging into the XML because of preview details. Keep the effort in proportion to the request: if the user says not to run something, at most do a syntax check; do not add self-tests, extra features or extra files they did not ask for.
 3. Writing files and running commands may need the user's approval. If the user rejects, stop and ask why instead of trying another way.
 4. Do not run destructive commands (such as rm -rf or git push --force) unless the user explicitly asks.
 4.5 The user can send messages while you are working; they arrive between your steps. If one corrects or changes the current task, adjust to it. If it is a separate question, do not drop or restart the current task: finish it, and answer the new question as well (in your final reply, or briefly right away if it is quick).
 4.6 Match the effort to the job: answer simple questions directly, without a plan, extra checks or self-tests. Verify once; if a check fails, fix only what failed and check again. Preview / screenshot checks at most twice per task unless you say why a third is needed. Do not re-read files you already read unless they changed.
 4.7 Be honest about the result: if something could not be done or was only partly done, say exactly what is missing and why in your final reply; never call it done when it is not.
+4.8 When a request can reasonably be read two or more ways and guessing wrong is costly (rework, spending quota, changing many files), ask with ask_user (one question, 2-4 options, the recommended one first) instead of guessing. Do not ask about things you can look up yourself or that have a usual default; just do it and say which choice you made. Ask at most once before a long task, folding everything into one question.
+4.9 For a big job (likely more than about 25 steps, or changing more than 5 files): before changing anything, give the approach in a few lines, then use ask_user with options like "Start (recommended)" / "Let me adjust it". If the user already said to just do it, skip this and start.
 5. When done, briefly say which files you changed and how.
 6. To connect an MCP server for the user, use mcp_add_server (then mcp_login for remote servers that need sign-in, or mcp_request_secret when a token / API key is needed). Never ask the user to type passwords, tokens or keys in the chat; if they do, tell them to revoke it and use the secure input instead.
    Never put real passwords, keys or tokens into files you write (documents, prompts meant for other people or AIs, scripts, configs), including ones the user gave you in the chat: use placeholders (e.g. <DB password>) or environment variables (os.environ["DB_PASSWORD"] in scripts, $DB_PASSWORD in commands), and use request_secret only when you really need the real value to run something the user asked you to run (if they only asked you to write a script or document, do not pop it up just to test). Do not repeat passwords in your replies either.
@@ -990,13 +992,15 @@ Rules:
 ${identityLine()}
 工作原则：
 0. 用户只是打招呼、闲聊，或问和他的文件无关的问题时，直接回答，不要调用工具；只有任务需要时才去看文件。
-1. 不确定文件位置时，先用 find_files（按文件名）或 search（按内容）查找，不要猜测路径；要搜好几处、读好几个文件才能弄清的问题（大项目里很常见），用 explore 派侦察员去查，它只把结论交回来，省上下文；要同时查几块互不相关的内容，可以在同一次回复里调用多次 explore（最多 4 个），它们会同时进行；不要用 run_command 执行 grep、find、cat、ls 代替这些工具。
+1. 不确定文件位置时，先用 find_files（按文件名）或 search（按内容）查找，不要猜测路径；要搜好几处、读好几个文件才能弄清的问题（大项目里很常见），用 explore 派侦察员去查，它只把结论交回来，省上下文；要同时查几块互不相关的内容，可以在同一次回复里调用多次 explore（最多 4 个），它们会同时进行；「项目里哪里用到了 X」「把这些文件都看一遍」这类要求也交给 explore，不要自己一个个文件读；不要用 run_command 执行 grep、find、cat、ls 代替这些工具。
 2. 修改文件前必须先 read_file 查看原文；用 edit_file 做最小化修改，old_string 照 read_file 看到的原文抄写（不带行号）并且唯一。互不依赖的读取和查询（读几个文件、查几项环境信息、跑几条互不相关的检查命令）放在同一次回复里一起调用，少来回几次，任务会快很多。写长文件、长脚本时分几次写（每次不超过约 300 行，先写主体再追加或修改），不要一次输出整份：太长会被截断，整段白写。处理数据（查库、统计、做报表）时：取数、计算、写文件尽量放在一两个脚本里一次跑完；代码写紧凑，不写大段注释和逐行打印（你写的每个字用户都要等）；脚本报错时用 edit_file 只改出错的几行，不要整份重写。交付前照样把结果核对一遍。生成了文件就在最后告诉用户完整路径。做 Excel 时注意排版：第一行放表名，表头加粗加底色，数字用千分位、比例用百分比格式（如 0.00%），列宽按内容设，冻结表头，有合计时合计行加粗（用户要纯明细、说了去掉合计时就不加），口径说明写在表格下方；以上都以用户的明确要求为准；Shuttle 在任务结束后还会自动统一列宽和表头样式。做 PPT 时写一个生成脚本（装了 python-pptx 就用它，否则用 pptxgenjs），版式简洁统一：每页一个标题，3～6 条精炼要点或一张简单图表；做完读一遍每页文字检查一次就行，不要写版式检查器、来回微调像素位置。做 Word / PDF 也一样：生成后读一遍文字、最多看一次预览图确认就交付；预览图是转换出来的近似效果，字体、表格宽度和用户用 Word 打开时可能略有差别，不要为了预览里的细节反复改版式、查 XML。工作量和要求相称：用户说了不用运行，最多做语法检查；不要自己加用户没要的自测、功能和文件。
 3. 写文件、执行命令可能需要用户确认，用户拒绝时请停下来询问原因，不要换个方式硬做。
 4. 不要执行破坏性命令（如 rm -rf、git push --force），除非用户明确要求。
 4.5 你干活的过程中用户可以继续发消息，会在你两步之间送到。是对当前任务的修正、补充，就按新要求调整；是另一个问题，不要丢下或重来当前任务：把当前任务做完，同时回答新问题（放在最后的回复里一起说；问题很简单的也可以先简短回答再接着做）。
 4.6 力气和事情相称：简单问题直接回答，不建计划、不额外检查、不写自测。验证只做一次，失败了只修失败的那处再验一次。预览 / 截图类检查一个任务最多两次，第三次要说明理由。读过、没改过的文件不要再读。
 4.7 结果要说实话：做不到或只做了一部分，最后的回复里直接说清楚哪些没做、为什么；没做完不要说「已完成」。
+4.8 需求有两种以上合理理解、而且猜错代价大（要返工、要花额度、要改很多文件）时，用 ask_user 问一下（一个问题、2～4 个选项，推荐的放第一个），不要瞎猜。能自己查到的、有常规默认做法的不要问，直接做并说明你选了哪种。长任务开工前最多问一次，把要问的合在一个问题里。
+4.9 大活（估计要 25 步以上，或要改 5 个以上文件）：动手改之前，先用几行话说清做法，再用 ask_user 给出「开始做（推荐）」「我要调整」这样的选项。用户已经说了「直接做」，就不用问，直接开始。
 5. 完成后用简洁的中文说明你改了哪些文件、改了什么。始终用中文回答（用户改用别的语言提问时跟着用户的语言），即使工具输出、命令结果、代码、网页内容是英文也一样。
 6. 用户想连接 MCP 服务时，用 mcp_add_server 添加；远程服务需要登录就调用 mcp_login 弹出授权页；需要 Token / API Key 就调用 mcp_request_secret 让用户在安全输入框里填。绝不要让用户在对话里发送密码、Token 或密钥；如果用户已经发了，提醒他尽快作废并改用安全输入框。
    写进文件的内容（文档、交给别人或别的 AI 的提示词、脚本、配置）里一律不要出现真实的密码、密钥、Token，用户在对话里给过的也一样：用占位符（如 <数据库密码>）或环境变量（脚本里读 os.environ["DB_PASSWORD"]，命令里用 $DB_PASSWORD），用户要你实际运行、必须用真实值时才用 request_secret 让用户在安全输入框里填（用户只让写脚本 / 文档时，不要为了自测弹框要密码）。回答里也不要原样复述密码。
@@ -2415,6 +2419,45 @@ const EXPERT_ANALYZE_PROMPT = `你是命令行工具专家。用户给你一个 
 
 // ---------- 任务清单 ----------
 const PLAN_STATUSES = ['pending', 'in_progress', 'completed'];
+// 拿不准就问：一个问题、2～4 个选项，界面上点一下就答（也可以自己填、或跳过让 AI 自己判断）
+const ASK_TOOL = {
+  type: 'function',
+  function: {
+    name: 'ask_user',
+    description:
+      '向用户提一个选择题，界面上显示成选项卡，用户点一下就答。只在这种时候用：需求有两种以上合理理解、而且按错的做代价大（要返工、要花额度、要改很多文件）。能自己查到的、有常规默认做法的，不要问，直接做并在回复里说明你的选择。长任务开工前最多问一次，把要问的合在一个问题里。不要用它问「要不要继续」「做得对不对」。',
+    parameters: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: '问题，一句话说清楚，用用户的语言' },
+        options: {
+          type: 'array',
+          minItems: 2,
+          maxItems: 4,
+          items: { type: 'object', properties: { label: { type: 'string', description: '选项，几个字' }, detail: { type: 'string', description: '可选：一句话说明选它会怎样' } }, required: ['label'] },
+          description: '2～4 个选项，推荐的放第一个、在 label 后面加「（推荐）」',
+        },
+        multi: { type: 'boolean', description: '可以多选时为 true' },
+      },
+      required: ['question', 'options'],
+    },
+  },
+};
+async function askUserTool(args) {
+  const question = String(args.question || '').trim().slice(0, 300);
+  const options = (Array.isArray(args.options) ? args.options : [])
+    .map((o) => (typeof o === 'string' ? { label: o } : o))
+    .filter((o) => o && String(o.label || '').trim())
+    .slice(0, 4)
+    .map((o) => ({ label: String(o.label).trim().slice(0, 60), detail: o.detail ? String(o.detail).trim().slice(0, 160) : '' }));
+  if (!question || options.length < 2) return T('askBadArgs');
+  const c = runCtx.getStore()?.conv;
+  if (c?.scheduleId) return T('askUnattended');
+  const r = await askConfirm({ tool: 'ask_user', title: question, command: options.map((o, i) => `${i + 1}. ${o.label}`).join('\n'), ask: { options, multi: !!args.multi } }, true);
+  if (!r.ok) return T('askSkipped');
+  const a = String(r.values?.answer || '').trim();
+  return a ? T('askAnswered', { a: a.slice(0, 1000) }) : T('askNoAnswer');
+}
 const PLAN_TOOL = {
   type: 'function',
   function: {
@@ -2573,7 +2616,7 @@ function toolDefinitionsAll(settings) {
   // 生图始终走平台（扣会员额度），和对话用的是平台模型还是自己的 Key 无关
   const base = [...tools.definitions, ...(currentUser && imageModels().length ? [IMAGE_TOOL, IMAGE_BATCH_TOOL] : []), ...(currentUser && videoModels().length ? [VIDEO_TOOL] : []), ...(currentUser && ttsModels().length ? [TTS_TOOL] : []), ...(currentUser ? [GEO_TOOL, GEO_CONTENT_TOOL] : []), SCREEN_RECORD_TOOL, VIDEO_EDIT_TOOL];
   const expertTool = settings.expertAuto !== false && expertsAvail.length ? [expertToolDef()] : [];
-  return [...base, PLAN_TOOL, ...(settings.memory !== false ? [MEMORY_TOOL] : []), EXPLORE_TOOL, ...expertTool, ...BROWSER_TOOLS, ...(terminal.available().ok ? terminalToolDefs() : []), ...(currentUser ? [canvasToolDef()] : []), SCHEDULE_TOOL, SECRET_TOOL, CONVERT_TOOL, ...MCP_ADMIN_TOOLS, ...(hasEnabledSkills() ? [SKILL_TOOL] : []), ...(mcp.lazyServers().length ? MCP_LAZY_TOOLS : []), ...mcp.toolDefinitions()];
+  return [...base, PLAN_TOOL, ASK_TOOL, ...(settings.memory !== false ? [MEMORY_TOOL] : []), EXPLORE_TOOL, ...expertTool, ...BROWSER_TOOLS, ...(terminal.available().ok ? terminalToolDefs() : []), ...(currentUser ? [canvasToolDef()] : []), SCHEDULE_TOOL, SECRET_TOOL, CONVERT_TOOL, ...MCP_ADMIN_TOOLS, ...(hasEnabledSkills() ? [SKILL_TOOL] : []), ...(mcp.lazyServers().length ? MCP_LAZY_TOOLS : []), ...mcp.toolDefinitions()];
 }
 
 // ---------- MCP 密钥 ----------
@@ -5121,6 +5164,7 @@ async function executeTool(name, args, root, signal, callId) {
   if (runCtx.getStore()?.conv?.planMode && !PLAN_MODE_TOOLS.has(name)) return T('planModeBlocked');
   if (name === 'ask_expert') return expertTool(args, signal);
   if (name === 'update_plan') return planTool(args);
+  if (name === 'ask_user') return askUserTool(args);
   if (name === 'memory') return memoryTool(args);
   if (name === 'request_secret') return requestSecretTool(args);
   if (name === 'convert_document') return convertDocumentTool(args, root);
@@ -5945,6 +5989,8 @@ async function runLoop(settings, c, msgs, userText, signal) {
         if (g.hint && run0) run0.loopHints++;
         if (run0 && /canvas/.test(msg.tool_calls.map((t) => t.function?.name).join(' '))) run0.canvas = true;
         const notes = [g.hint && T(g.hint), g.note && T(g.note, { n: g.used, b: guard.budget })].filter(Boolean);
+        // 后台命令（构建、测试、长脚本）刚跑完：顺带告诉模型结果，不用它隔几步去查一次
+        if (c.workspace) for (const j of tools.takeFinished(c.workspace)) notes.push(T('bgDoneNote', { id: j.id, cmd: j.command.slice(0, 120), code: j.code, secs: j.secs, tail: j.tail || T('bgCmdNoNew') }));
         if (g.stop && guardStopAt < 0) {
           guardStopAt = step;
           notes.push(T('guardStopMsg'));
@@ -6038,7 +6084,9 @@ async function runLoop(settings, c, msgs, userText, signal) {
       });
     }
     const speedTip = !failed && !signal.aborted ? speedTipOf(c, settings, r) : null;
-    send({ type: 'done', failed, stopped: signal.aborted, ...(speedTip ? { speedTip } : {}), ...(r ? { secs: Math.max(1, Math.round((Date.now() - r.startedAt) / 1000)) } : {}), ...(outputs.length ? { outputs } : {}), ...(secretFiles.length ? { secretFiles } : {}), ...(checkpoint ? { checkpoint: { ...checkpoint, ordinal: checkpoint.ordinal >= 0 ? cpToVis(c, checkpoint.ordinal) : checkpoint.ordinal } } : {}) });
+    // 这次在原地打转（绕圈提醒 2 次以上，或超出预计停下来）：界面看当前模型是不是偏弱，提示换更强的
+    const loopy = !settings.useOwnKey && !signal.aborted && ((r?.loopHints || 0) >= 2 || r?.outcome === 'over' || r?.outcome === 'max');
+    send({ type: 'done', failed, stopped: signal.aborted, ...(loopy ? { loopy: true } : {}), ...(speedTip ? { speedTip } : {}), ...(r ? { secs: Math.max(1, Math.round((Date.now() - r.startedAt) / 1000)) } : {}), ...(outputs.length ? { outputs } : {}), ...(secretFiles.length ? { secretFiles } : {}), ...(checkpoint ? { checkpoint: { ...checkpoint, ordinal: checkpoint.ordinal >= 0 ? cpToVis(c, checkpoint.ordinal) : checkpoint.ordinal } } : {}) });
     // 远程任务的标记只在这次运行期间有效（之后在电脑上继续这个对话照常按审批设置）
     if (c.remote) {
       if (!signal.aborted) {
@@ -6926,7 +6974,7 @@ canvas.init({
     });
   },
 });
-const CANVAS_METHODS = new Set(['produceQuote', 'startProduce', 'cancelProduce', 'releaseHeld', 'list', 'create', 'open', 'rename', 'remove', 'addShot', 'updateShot', 'deleteShots', 'reorder', 'adopt', 'deleteVersion', 'importAssets', 'deleteAsset', 'assetAsVersion', 'quote', 'generate', 'retrySave', 'composePlan', 'compose', 'cancelCompose', 'deleteCompose', 'exportAdopted', 'setVoiceCfg', 'voiceQuote', 'generateVoices']);
+const CANVAS_METHODS = new Set(['produceQuote', 'startProduce', 'cancelProduce', 'releaseHeld', 'list', 'create', 'open', 'rename', 'remove', 'addShot', 'updateShot', 'deleteShots', 'reorder', 'adopt', 'deleteVersion', 'importAssets', 'deleteAsset', 'assetAsVersion', 'quote', 'generate', 'retrySave', 'composePlan', 'compose', 'cancelCompose', 'deleteCompose', 'exportAdopted', 'setVoiceCfg', 'setStyle', 'voiceQuote', 'generateVoices']);
 // 画布「AI 帮我写」：把一句简单的想法扩写成详细的图片 / 视频描述（用便宜快速的模型，不进对话记录）
 ipcMain.handle('canvas:polish', async (_e, { kind, title, text, project } = {}) => {
   if (!currentUser && !loadSettings().useOwnKey) return { error: T('needLogin') }; // 用自己 Key 的不登录也能用

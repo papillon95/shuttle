@@ -133,7 +133,7 @@ const definitions = [
     type: 'function',
     function: {
       name: 'run_command',
-      description: '在工作目录下执行 shell 命令（如运行测试、git status）。有超时限制。启动开发服务器、监听编译、很久才跑完的构建或测试时设 background=true：立即返回编号，命令在后台继续运行，之后用 command_output 查看输出、command_stop 停止。',
+      description: '在工作目录下执行 shell 命令（如运行测试、git status）。有超时限制。启动开发服务器、监听编译、很久才跑完的构建或测试时设 background=true：立即返回编号，命令在后台继续运行；它结束时系统会自动把退出码和最后几行输出附在你下一次工具结果里，不用反复查。中途想看进度用 command_output，要停止用 command_stop。',
       parameters: {
         type: 'object',
         properties: {
@@ -1068,6 +1068,7 @@ async function bgOutput(id, wait = 0, signal) {
   }
   const fresh = job.out.slice(job.readPos);
   job.readPos = job.out.length;
+  if (job.done) job.reported = true; // 模型自己查到结束了，就不用再通知
   const head = job.done ? T('bgCmdExited', { code: job.code }) : T('bgCmdRunning', { t: fmtAge(Date.now() - job.startedAt) });
   const body = squeeze(fresh, { similar: T('sqSimilar'), repeat: T('sqRepeat'), skipped: T('sqSkipped'), cut: T('midTruncated') }, job.done && job.code !== 0);
   return `${job.id} ${head}\n${body || T('bgCmdNoNew')}`;
@@ -1078,6 +1079,18 @@ function bgStop(id) {
   if (job.done) return T('bgCmdExited', { code: job.code });
   bgKill(job);
   return T('bgCmdStopped', { id: job.id });
+}
+/** 刚结束、模型还不知道的后台命令（每条只报一次）：[{ id, command, code, tail }]。任务进行中附在工具结果后面告诉模型，模型不用反复去查 */
+function takeFinished(root) {
+  const out = [];
+  for (const j of bgJobs.values()) {
+    if (!j.done || j.reported || (root && j.root !== root)) continue;
+    j.reported = true;
+    const lines = j.out.slice(j.readPos).replace(/\s+$/, '').split('\n');
+    out.push({ id: j.id, command: j.command, code: j.code, secs: Math.round(((j.endedAt || Date.now()) - j.startedAt) / 1000), tail: lines.slice(-8).join('\n').slice(-1200) });
+    j.readPos = j.out.length;
+  }
+  return out;
 }
 /** 还在运行的后台命令（给「到哪了」用） */
 function bgList() {
@@ -1090,6 +1103,6 @@ function bgKillAll() {
 
 module.exports = {
   setExtraRoots,
-  startBackground, bgOutput, bgStop, bgKillAll, bgList, setSecretEnv, setRgProvider,
+  startBackground, bgOutput, bgStop, bgKillAll, bgList, takeFinished, setSecretEnv, setRgProvider,
   lineDiff,
   diffStats, setLang, DEFAULT_IGNORE, OLD_DEFAULT_IGNORE, listAllFiles, definitions, safePath, listDir, readFile, readFileAt, search, findFiles, globToRegExp, applyEdit, applyEdits, replaceAll, makeEditPreview, backup, runCommand };

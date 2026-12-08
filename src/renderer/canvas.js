@@ -100,6 +100,7 @@
         <button id="cvSelNone" type="button" class="small">${esc(T('canvasSelNone'))}</button>
         <button id="cvGenImg" type="button" class="small">${esc(T('canvasGenSelImg'))}</button>
         <button id="cvGenVid" type="button" class="small">${esc(T('canvasGenSelVid'))}</button>
+        <button id="cvStyle" type="button" class="small">${esc(T('canvasStyleBtn'))}</button>
         <button id="cvVoice" type="button" class="small">${esc(T('canvasVoiceBtn'))}</button>
         <button id="cvCompose" type="button" class="small">${esc(T('canvasCompose'))}</button>
         <button id="cvPlay" type="button" class="small">${esc(T('canvasPlay'))}</button>
@@ -205,6 +206,8 @@
     $('cvProj').value = cv.p.id;
     if (document.activeElement !== $('cvName')) $('cvName').value = cv.p.name;
     $('cvSaved').textContent = T('canvasSavedAt', { t: ago(cv.p.updatedAt) });
+    const st = window.CanvasStyles?.byId(cv.p.style);
+    $('cvStyle').textContent = st ? `${T('canvasStyleBtn')}：${st[lang() === 'en' ? 'en' : 'zh']}` : T('canvasStyleBtn');
   }
   $('cvProj').onchange = (e) => loadProject(e.target.value);
   $('cvNew').onclick = async () => {
@@ -735,6 +738,19 @@
         if (r?.error) showToast(r.error);
       };
   }
+  // 两个版本并排看（当前采用的在左），点哪边就采用哪边
+  async function compareVersions(s, kind, a, b) {
+    if (!a || !b) return;
+    const media = (v) => (kind === 'image' ? `<img src="${fileUrl(v.path)}" />` : `<video src="${fileUrl(v.path)}" controls muted loop preload="metadata"></video>`);
+    const col = (v, i, adopted) => `<div class="cvc-col">
+      <div class="cvc-media">${media(v)}</div>
+      <div class="cvc-meta">${adopted ? `<b class="cvv-badge">${esc(T('canvasAdopted'))}</b> ` : ''}${esc(ago(v.createdAt))}</div>
+      <div class="cvc-prompt" title="${esc(v.prompt || '')}">${esc(v.prompt || '')}</div>
+      ${adopted ? `<button type="button" class="ghost" data-close>${esc(T('canvasKeepThis'))}</button>` : `<button type="button" class="primary" data-ok="${i}">${esc(T('canvasUseThis'))}</button>`}
+    </div>`;
+    const r = await showModal(`<h3 class="cvc-h">${esc(T('canvasCompareTitle', { title: s.title }))}</h3><div class="cvc">${col(a, 0, true)}${col(b, 1, false)}</div>`);
+    if (r) call('adopt', cv.p.id, s.id, b.id);
+  }
   function renderPanelLive(s) {
     renderVoiceRow(s);
     const kind = s.mode;
@@ -758,7 +774,9 @@
     const c = costOf(s, kind);
     $('cvpCost').textContent = c != null ? T('canvasEstimate', { n: fmtN(c) }) : kind === 'video' ? T('canvasVideoNeedsPlan') : '';
     const run = runningOf(s, kind);
-    $('cvpGen').textContent = run ? statusText(run) : T(kind === 'image' ? 'canvasQuoteGenImg' : 'canvasQuoteGenVid');
+    const hasDone = s.versions.some((v) => v.kind === kind && v.status === 'done');
+    // 已经有成品：按钮直接写「重新生成 · 约 N」，不用点进报价才知道重做要花多少
+    $('cvpGen').textContent = run ? statusText(run) : hasDone && c != null ? T(kind === 'image' ? 'canvasRedoImgPrice' : 'canvasRedoVidPrice', { n: fmtN(c) }) : T(kind === 'image' ? 'canvasQuoteGenImg' : 'canvasQuoteGenVid');
     $('cvpGen').disabled = !!run;
     const vers = s.versions.filter((v) => v.kind === kind);
     $('cvpVerCount').textContent = vers.length ? `(${vers.length})` : '';
@@ -776,6 +794,7 @@
               <div class="cvv-prompt" title="${esc(v.prompt || '')}">${esc(v.prompt || '')}</div>
               <div class="cvv-acts">
                 ${v.status === 'done' && !adopted ? `<button type="button" class="small primary" data-a="adopt">${esc(T('canvasAdopt'))}</button>` : ''}
+                ${v.status === 'done' && !adopted && verOf(s, kind)?.status === 'done' ? `<button type="button" class="small" data-a="cmp">${esc(T('canvasCompare'))}</button>` : ''}
                 ${v.status === 'done' ? `<button type="button" class="small" data-a="open">${esc(T('canvasOpen'))}</button><button type="button" class="small" data-a="reveal">${esc(T('canvasReveal'))}</button>` : ''}
                 ${v.status === 'failed' && v.canRetrySave ? `<button type="button" class="small primary" data-a="retry">${esc(T('canvasRetrySave'))}</button>` : ''}
                 ${v.status === 'done' && kind === 'image' ? `<button type="button" class="small" data-a="toVideo">${esc(T('canvasUseForVideo'))}</button><button type="button" class="small" data-a="anim">${esc(T('animMakeGif'))}</button>` : ''}
@@ -791,6 +810,7 @@
         b.onclick = () => {
           const a = b.dataset.a;
           if (a === 'adopt') call('adopt', cv.p.id, s.id, v.id);
+          else if (a === 'cmp') compareVersions(s, kind, verOf(s, kind), v);
           else if (a === 'open') window.api.canvasOpenPath(v.path);
           else if (a === 'reveal') window.api.canvasReveal(v.path);
           else if (a === 'retry') call('retrySave', cv.p.id, s.id, v.id);
@@ -1445,18 +1465,31 @@
         })
         .join('');
     const sumText = () => (q?.shots?.length ? T('canvasVoiceSum', { n: q.shots.length, cost: q.credits != null ? fmtN(q.credits) : '?' }) : T('canvasVoiceAllDone'));
+    let listenAu = null;
     const ok = await showModal(
       `<h3>${esc(T('canvasVoiceTitle'))}</h3><p class="cvq-note">${esc(T('canvasVoiceTip'))}</p>
       <label class="cvp-f"><span>${esc(T('canvasVoicePick'))}</span><select id="cvvVoice">
         <optgroup label="${esc(T('canvasVoiceMandarin'))}">${groups.mandarin.map(opt).join('')}</optgroup>
         <optgroup label="${esc(T('canvasVoiceDialect'))}">${groups.dialect.map(opt).join('')}</optgroup>
         <optgroup label="${esc(T('canvasVoiceEnglish'))}">${groups.english.map(opt).join('')}</optgroup></select></label>
+      <button type="button" class="small cvv-listen" id="cvvListen">▶ ${esc(T('canvasVoiceListen'))}</button>
       <div class="cvv-list" id="cvvList">${listHtml()}</div>
       <p class="cvq-note" id="cvvSum">${esc(sumText())}</p>
       <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button><button type="button" class="primary" data-ok id="cvvGo">${esc(T('canvasVoiceGo'))}</button></div>`,
       (box) => {
         const sel = box.querySelector('#cvvVoice');
         sel.value = (cv.p.voiceCfg && cv.p.voiceCfg.voice) || 'Cherry';
+        // 试听：随客户端带的一句样音，不花额度
+        const lb = box.querySelector('#cvvListen');
+        const au = (listenAu = new Audio());
+        const idle = () => (lb.textContent = '▶ ' + T('canvasVoiceListen'));
+        au.onended = au.onerror = idle;
+        lb.onclick = () => {
+          if (!au.paused) return au.pause(), idle();
+          au.src = `samples/voices/${encodeURIComponent(sel.value)}.mp3`;
+          au.play().then(() => (lb.textContent = '■ ' + T('canvasVoiceListenStop'))).catch(idle);
+        };
+
         const go = box.querySelector('#cvvGo');
         go.disabled = !q?.shots?.length;
         // 换音色：所有台词都要按新音色重配，价格跟着变
@@ -1470,6 +1503,7 @@
         return () => ({ voice: sel.value });
       },
     );
+    listenAu?.pause();
     if (!ok) return;
     await call('setVoiceCfg', cv.p.id, { voice: ok.voice });
     const r = await call('generateVoices', cv.p.id, null);
@@ -1477,6 +1511,31 @@
     else if (r?.started) showToast(T('canvasVoiceStarted', { n: r.started }), 'info');
   }
   $('cvVoice').onclick = openVoiceDialog;
+
+  // ---------- 画风：带样图的卡片，点一张就写进项目设置 ----------
+  async function openStyleDialog() {
+    const cur = cv.p.style || '';
+    const L = lang() === 'en' ? 'en' : 'zh';
+    const card = (st) => `<button type="button" class="cvs-card${cur === st.id ? ' on' : ''}" data-ok="${esc(st.id)}" title="${esc(st.prompt[L])}"><img src="samples/styles/${esc(st.id)}.jpg" alt="" /><span>${esc(st[L])}</span></button>`;
+    let picked = null;
+    await showModal(
+      `<h3>${esc(T('canvasStyleTitle'))}</h3><p class="cvq-note">${esc(T('canvasStyleTip'))}</p>
+      <div class="cvs-grid">${window.CanvasStyles.STYLES.map(card).join('')}
+        <button type="button" class="cvs-card cvs-none${cur ? '' : ' on'}" data-ok=""><div class="cvs-blank">${esc(T('canvasStyleNoneTip'))}</div><span>${esc(T('canvasStyleNone'))}</span></button></div>
+      <div class="row"><div class="spacer"></div><button type="button" class="ghost" data-close>${esc(T('cancel'))}</button></div>`,
+      (box) => {
+        for (const b of box.querySelectorAll('.cvs-card')) b.addEventListener('click', () => (picked = b.dataset.ok), true);
+      },
+    );
+    if (picked == null || picked === cur) return;
+    const r = await call('setStyle', cv.p.id, picked);
+    if (r == null) return;
+    cv.p.style = r;
+    const st = window.CanvasStyles.byId(r);
+    showToast(st ? T('canvasStyleSet', { name: st[L] }) : T('canvasStyleCleared'), 'info');
+    renderTop();
+  }
+  $('cvStyle').onclick = openStyleDialog;
 
   // ---------- 播放已采用作品 ----------
   let player = null;
