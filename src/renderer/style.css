@@ -1643,3 +1643,18 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 
 .out-secret { color: #c2410c; font-weight: 600; }
 .out-secret-note { margin: -6px 0 14px; font-size: 12.5px; color: #c2410c; padding: 6px 12px; border-radius: 8px; background: rgba(234, 88, 12, 0.08); }
+
+/* 从本机浏览器导入登录状态 */
+.ck-modal { width: 480px; }
+.ck-modal h3 { margin: 0 0 6px; }
+.ck-pick { display: flex; gap: 8px; margin: 12px 0 8px; }
+.ck-pick select { flex: 1; }
+.ck-search { width: 100%; box-sizing: border-box; margin-bottom: 6px; }
+.ck-list { max-height: 300px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 4px; }
+.ck-row { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+.ck-row:hover { background: var(--hover); }
+.ck-row span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ck-row em { font-style: normal; color: var(--muted); font-size: 12px; }
+.ck-empty { padding: 18px 8px; color: var(--muted); font-size: 13px; text-align: center; }
+.ck-note { font-size: 12px; margin: 8px 0 12px; }
+.ck-note:empty { display: none; }

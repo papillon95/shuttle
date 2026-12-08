@@ -3408,6 +3408,91 @@ $('spClose').onclick = () => hideSide();
 $('bpBack').onclick = () => window.api.browserBack();
 $('bpFwd').onclick = () => window.api.browserForward();
 $('bpReload').onclick = () => window.api.browserReload();
+// ---------- 从本机浏览器导入登录状态：选浏览器 → 勾网站 → 导入（只导入勾选的，不上传） ----------
+const ck = { list: [], domains: [], checked: new Set(), browserId: '', profileId: '', q: '' };
+async function openCookieImport(preset) {
+  const st = await window.api.browserState().catch(() => ({}));
+  let host = '';
+  try {
+    host = new URL(st.url || '').hostname.replace(/^www\./, '');
+  } catch {}
+  const site = (h) => {
+    const p = String(h || '').split('.');
+    return p.length <= 2 ? h : p.slice(/\.(com|net|org|gov|edu|ac|co)\.\w\w$/.test(h) ? -3 : -2).join('.');
+  };
+  ck.checked = new Set([preset || (host && site(host))].filter(Boolean));
+  ck.q = '';
+  $('ckModal').classList.remove('hidden');
+  const r = await window.api.cookieBrowsers();
+  ck.list = r.list || [];
+  if (!r.supported || !ck.list.length) {
+    $('ckBody').innerHTML = `<div class="ck-empty">${esc(T(r.supported ? 'ckNoBrowser' : 'ckWinNote'))}</div>`;
+    $('ckNote').textContent = '';
+    $('ckGo').classList.add('hidden');
+    return;
+  }
+  $('ckGo').classList.remove('hidden');
+  const b = ck.list.find((x) => x.id === ck.browserId) || ck.list[0];
+  ck.browserId = b.id;
+  ck.profileId = (b.profiles.find((p) => p.id === ck.profileId) || b.profiles[0]).id;
+  renderCookieImport(true);
+}
+async function renderCookieImport(reload) {
+  const b = ck.list.find((x) => x.id === ck.browserId);
+  const opts = ck.list.flatMap((x) => x.profiles.map((p) => ({ v: x.id + '|' + p.id, t: x.name + (x.profiles.length > 1 ? ' · ' + p.name : '') })));
+  $('ckBody').innerHTML = `<div class="ck-pick"><select id="ckFrom" aria-label="${esc(T('ckFrom'))}">${opts.map((o) => `<option value="${esc(o.v)}"${o.v === ck.browserId + '|' + ck.profileId ? ' selected' : ''}>${esc(o.t)}</option>`).join('')}</select></div>
+    <input id="ckQ" class="ck-search" placeholder="${esc(T('ckSearch'))}" value="${esc(ck.q)}" /><div class="ck-list" id="ckList"><div class="ck-empty">${esc(T('ckLoading'))}</div></div>`;
+  $('ckNote').textContent = b.id === 'firefox' ? '' : T('ckMacNote', { browser: b.name === 'Edge' ? 'Microsoft Edge' : b.name });
+  $('ckFrom').onchange = (e) => {
+    [ck.browserId, ck.profileId] = e.target.value.split('|');
+    renderCookieImport(true);
+  };
+  $('ckQ').oninput = (e) => {
+    ck.q = e.target.value.trim().toLowerCase();
+    drawCookieList();
+  };
+  if (reload) {
+    const r = await window.api.cookieDomains({ browserId: ck.browserId, profileId: ck.profileId });
+    ck.domains = r.ok ? r.list : [];
+    if (!r.ok) $('ckList').innerHTML = `<div class="ck-empty">${esc(T('ckErrOther', { err: r.error }))}</div>`;
+  }
+  drawCookieList();
+}
+function drawCookieList() {
+  const box = $('ckList');
+  if (!box) return;
+  // 勾上的排前面；搜索时只显示匹配的
+  const list = ck.domains.filter((d) => !ck.q || d.domain.includes(ck.q)).sort((a, b) => ck.checked.has(b.domain) - ck.checked.has(a.domain));
+  box.innerHTML = list.length
+    ? list.slice(0, 300).map((d) => `<label class="ck-row"><input type="checkbox" data-d="${esc(d.domain)}"${ck.checked.has(d.domain) ? ' checked' : ''} /><span>${esc(d.domain)}</span><em>${esc(T('ckCount', { n: d.count }))}</em></label>`).join('')
+    : `<div class="ck-empty">${esc(T(ck.q ? 'ckNoMatch' : 'ckEmptyList'))}</div>`;
+  box.onchange = (e) => {
+    const d = e.target.dataset.d;
+    if (!d) return;
+    e.target.checked ? ck.checked.add(d) : ck.checked.delete(d);
+    updateCookieGo();
+  };
+  updateCookieGo();
+}
+function updateCookieGo() {
+  const n = ck.checked.size;
+  $('ckGo').textContent = n ? T('ckGo', { n }) : T('ckGoNone');
+}
+$('bpCookies').onclick = () => openCookieImport();
+$('ckCancel').onclick = () => $('ckModal').classList.add('hidden');
+$('ckModal').addEventListener('click', (e) => e.target === $('ckModal') && $('ckModal').classList.add('hidden'));
+$('ckGo').onclick = async () => {
+  if (!ck.checked.size) return showToast(T('ckGoNone'), 'info');
+  $('ckGo').disabled = true;
+  try {
+    const r = await window.api.cookieImport({ browserId: ck.browserId, profileId: ck.profileId, domains: [...ck.checked] });
+    if (!r.ok) return showToast(r.error === 'keychain_denied' ? T('ckErr_keychain_denied') : T('ckErrOther', { err: r.error }));
+    $('ckModal').classList.add('hidden');
+    showToast(T('ckDone', { n: r.imported }), 'info');
+  } finally {
+    $('ckGo').disabled = false;
+  }
+};
 $('bpForm').onsubmit = (e) => {
   e.preventDefault();
   const v = $('bpUrl').value.trim();

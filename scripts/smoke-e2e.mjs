@@ -125,6 +125,18 @@ try {
     return run(`const d = document.getElementById('modelTip'); if (!d) return '没有提示条'; const t = d.textContent; d.querySelectorAll('button')[1].click();
       return (!document.getElementById('modelTip') && t.length > 5 && __smokeErrs.length === 0) || t;`);
   });
+  await check('浏览器：导入登录弹窗能选浏览器、搜索、勾选网站（用假数据，不读真实浏览器）', async () => {
+    await run(`ck.list = [{ id: 'chrome', name: 'Chrome', profiles: [{ id: 'Default', name: '工作' }, { id: 'Profile 1', name: '个人' }] }, { id: 'firefox', name: 'Firefox', profiles: [{ id: 'x', name: 'default' }] }];
+      ck.domains = [{ domain: 'zhihu.com', count: 42 }, { domain: 'xiaohongshu.com', count: 31 }, { domain: 'bilibili.com', count: 18 }, { domain: 'weibo.com', count: 12 }, { domain: 'github.com', count: 9 }];
+      ck.browserId = 'chrome'; ck.profileId = 'Default'; ck.checked = new Set(['zhihu.com']); ck.q = '';
+      $('ckModal').classList.remove('hidden'); $('ckGo').classList.remove('hidden'); await renderCookieImport(false); return true`);
+    await shot('cookie-import');
+    return run(`const rows = document.querySelectorAll('#ckList .ck-row').length; const first = document.querySelector('#ckList .ck-row span').textContent;
+      const q = $('ckQ'); q.value = 'bili'; q.dispatchEvent(new Event('input')); const filtered = document.querySelectorAll('#ckList .ck-row').length;
+      const go = $('ckGo').textContent; const opts = $('ckFrom').options.length;
+      $('ckModal').classList.add('hidden');
+      return (rows === 5 && first === 'zhihu.com' && filtered === 1 && /1/.test(go) && opts === 3 && __smokeErrs.length === 0) || JSON.stringify({ rows, first, filtered, go, opts, errs: __smokeErrs });`);
+  });
   await check('设置：每个页面都能打开、没有报错', () =>
     run(`for (const tab of ['account','models','behavior','safety','appearance','mcp','remote','experts','schedules','usage','feedback','data','about']) { openSettings(tab); await new Promise(r => setTimeout(r, 250)); }
       document.getElementById('settingsModal').classList.add('hidden');
@@ -183,6 +195,12 @@ try {
       const K = (key, o = {}) => document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...o }));
       const cards = document.querySelectorAll('.cv-card[data-id]').length; K('='); const zin = st.zoom; K('0'); const fit = st.zoom;
       return (cards === 2 && zin > 1 && fit <= 1) || { cards, zin, fit };`));
+  await check('画布：教程弹窗能打开、内容简短', async () => {
+    await run(`document.getElementById('cvHelp').click(); await new Promise(r => setTimeout(r, 200)); return true`);
+    await shot('canvas-help');
+    return run(`const box = document.querySelector('#cvModalBox .cv-help'); const n = box ? box.textContent.length : 0; document.querySelector('#cvModalBox [data-close]')?.click(); await new Promise(r => setTimeout(r, 100));
+      return (n > 100 && n < 500) || ('字数 ' + n);`);
+  });
   await check('画布：一键出片弹出样片 / 全片两个选项和价格，取消不生成', async () => {
     await run(`document.getElementById('cvProduce').click(); for (let i = 0; i < 40 && !document.querySelector('#cvModalBox .cvpd-opt'); i++) await new Promise(r => setTimeout(r, 150));`);
     await shot('produce-dialog');
