@@ -1768,6 +1768,45 @@ function addSpeedTip(tip) {
   $('log').appendChild(d);
   d.scrollIntoView({ block: 'nearest' });
 }
+// ---------- 模型推荐提示：任务和模型明显不搭时，输入框上方一行，可一键换、可关；同一类只提示一次 ----------
+function modelTipSeen() {
+  try {
+    return JSON.parse(localStorage.getItem('modelTipSeen') || '{}');
+  } catch {
+    return {};
+  }
+}
+function modelTipCheck(images) {
+  $('modelTip')?.remove();
+  if (!window.ModelTips || settings.useOwnKey || (settings.chatExpert && expertsAvail.some((x) => x.id === settings.chatExpert))) return null;
+  const models = settings.platformModels || [];
+  const tip = ModelTips.check({ model: models.find((x) => x.value === settings.platformModel), models, level: userLevel(), images, workspace: !!settings.workspace, seen: modelTipSeen() });
+  if (!tip) return null;
+  if (!tip.block) {
+    try {
+      localStorage.setItem('modelTipSeen', JSON.stringify({ ...modelTipSeen(), [tip.rule]: 1 }));
+    } catch {}
+  }
+  if (tip.to) showModelTip(tip);
+  return tip;
+}
+function showModelTip(tip) {
+  const name = ((lang() === 'en' && tip.to.labelEn) || tip.to.label).replace(/\s*[（(][^）)]*[）)]\s*$/, '').trim();
+  const d = document.createElement('div');
+  d.id = 'modelTip';
+  d.className = 'model-tip';
+  d.innerHTML = `<span>${esc(T('modelTip_' + tip.rule, { name }))}</span><button type="button" class="small">${esc(T('modelTipSwitch'))}</button><button type="button" class="small ghost" title="${esc(T('modelTipClose'))}">×</button>`;
+  const [yes, no] = d.querySelectorAll('button');
+  yes.onclick = async () => {
+    if (await pickModel('P::' + tip.to.value)) {
+      $('modelSel').value = 'P::' + tip.to.value;
+      showToast(T('modelTipDone', { name }), 'info');
+      d.remove();
+    }
+  };
+  no.onclick = () => d.remove();
+  $('input').closest('.composer-box').before(d);
+}
 /** 切换模型（顶部下拉框、「换个模型重答」共用）。返回 false：没切成（比如需要更高会员） */
 async function pickModel(v) {
   if (v.startsWith('X::')) {
@@ -2197,13 +2236,11 @@ async function submit() {
   const text0 = $('input').value.trim();
   if (!text0 && !pendingImages.length && !pendingFiles.length) return;
   setSuggestion('');
-  // 当前平台模型看不懂图片：直接提示，图片留在输入框里，换个模型再发
-  if (pendingImages.length && !settings.useOwnKey) {
-    const m = (settings.platformModels || []).find((x) => x.value === settings.platformModel);
-    if (m && !m.supportsVision) {
-      showToast(T('err_model_no_vision'));
-      return;
-    }
+  // 任务和模型明显不搭：输入框上方一行提示，可一键换（图片发给看不了图的模型：先不发，图片留在输入框里）
+  const tip = modelTipCheck(pendingImages.length);
+  if (tip?.block) {
+    if (!tip.to) showToast(T('err_model_no_vision'));
+    return;
   }
   let text = text0;
   if (text && looksSecret(text)) {
@@ -4898,6 +4935,9 @@ function renderPlatformModels(sel) {
       const tag = mul === 0 ? T('modelFreeTag') : `×${+mul.toFixed(2)}`;
       o.textContent = `${name} ${tag}` + (locked ? ' 🔒' : '');
       o.title = locked ? T('modelNeedPlan', { plan: levelName(m.minPlanLevel) }) : mul === 0 ? T('modelFreeTip') : T('modelMulTip', { mul: +mul.toFixed(2) });
+      // 推荐小标签（代码 / 文档 / 看图 / 省…），只在弹出列表里显示
+      const tags = window.ModelTips ? ModelTips.tagsFor(m.value) : [];
+      if (tags.length) o.dataset.tags = JSON.stringify(tags.map((k) => ({ t: ModelTips.tagLabel(k, lang()), k: ModelTips.tagKind(k) })));
       g.appendChild(o);
     }
     sel.appendChild(g);

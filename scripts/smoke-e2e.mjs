@@ -110,6 +110,21 @@ try {
       const ok = h.includes('<math') && h.includes('<table') && h.includes('task-item') && h.includes('苹果 $5') && h.includes('<code>$x$</code>') && h.includes('x | y');
       return ok || h.slice(0, 400);`));
 
+  await check('选模型：弹出列表里有推荐小标签，按钮上不带标签', async () => {
+    await run(`await newChatIn(''); document.querySelector('.pick-btn.pick-model').click(); await new Promise(r => setTimeout(r, 200)); return true`);
+    await shot('model-tags');
+    return run(`const tags = [...document.querySelectorAll('.pick-pop .pick-tag')].map((x) => x.textContent);
+      const btn = document.querySelector('.pick-btn.pick-model').textContent;
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await new Promise(r => setTimeout(r, 100));
+      document.querySelector('.pick-pop') && document.body.click();
+      return (tags.length >= 4 && tags.every((t) => t.length <= 6) && !/代码|文档|看图/.test(btn)) || JSON.stringify({ tags, btn });`);
+  });
+  await check('模型不搭：输入框上方一行提示，可换可关，不报错', async () => {
+    await run(`const to = settings.platformModels.find((m) => /deepseek.*economy/i.test(m.value)) || settings.platformModels[0]; showModelTip({ rule: 'pricey', to }); return true`);
+    await shot('model-tip');
+    return run(`const d = document.getElementById('modelTip'); if (!d) return '没有提示条'; const t = d.textContent; d.querySelectorAll('button')[1].click();
+      return (!document.getElementById('modelTip') && t.length > 5 && __smokeErrs.length === 0) || t;`);
+  });
   await check('设置：每个页面都能打开、没有报错', () =>
     run(`for (const tab of ['account','models','behavior','safety','appearance','mcp','remote','experts','schedules','usage','feedback','data','about']) { openSettings(tab); await new Promise(r => setTimeout(r, 250)); }
       document.getElementById('settingsModal').classList.add('hidden');

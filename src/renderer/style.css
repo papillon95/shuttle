@@ -936,6 +936,14 @@ body.resizing { cursor: col-resize; user-select: none; }
 .pick-item.kb { background: var(--hover); }
 .pick-item.on { color: var(--accent); font-weight: 550; }
 .pick-item.disabled { color: var(--muted); cursor: default; }
+.pick-tags { display: inline-flex; gap: 4px; flex: none; }
+.pick-tag { font-size: 11px; line-height: 16px; padding: 0 5px; border-radius: 4px; font-weight: 400; background: color-mix(in srgb, #378add 14%, transparent); color: #2f6fb5; }
+.pick-tag.good { background: color-mix(in srgb, #639922 16%, transparent); color: #3b6d11; }
+.pick-tag.warn { background: color-mix(in srgb, var(--muted) 16%, transparent); color: var(--muted); }
+@media (prefers-color-scheme: dark) { .pick-tag { color: #85b7eb; } .pick-tag.good { color: #97c459; } }
+.model-tip { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; padding: 5px 6px 5px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--muted); font-size: 12.5px; }
+.model-tip span { flex: 1; min-width: 0; }
+.model-tip button { flex: none; }
 @media (prefers-color-scheme: dark) { .pick-pop { box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.04); } }
 
 /* ---------- 界面上的文字不让误选中（拖选会出现大块蓝色） ---------- */

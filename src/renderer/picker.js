@@ -69,6 +69,18 @@
         it.setAttribute('role', 'option');
         it.innerHTML = `<span class="pick-label"></span><span class="pick-check">${o.selected ? CHECK : ''}</span>`;
         it.querySelector('.pick-label').textContent = o.textContent;
+        // 选项后面的小标签（模型推荐：代码 / 文档 / 省…）：只在弹出列表里显示，按钮上不显示
+        if (o.dataset.tags) {
+          const box = document.createElement('span');
+          box.className = 'pick-tags';
+          for (const t of JSON.parse(o.dataset.tags)) {
+            const s = document.createElement('span');
+            s.className = 'pick-tag ' + (t.k || 'info');
+            s.textContent = t.t;
+            box.appendChild(s);
+          }
+          it.querySelector('.pick-label').after(box);
+        }
         if (o.style.fontFamily) it.querySelector('.pick-label').style.fontFamily = o.style.fontFamily; // 字体选择：每项用自己的字体显示
         if (o.title) it.title = o.title;
         it.onclick = () => choose(o);
