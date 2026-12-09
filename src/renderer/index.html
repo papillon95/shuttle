@@ -161,6 +161,7 @@
       <button class="settings-close" id="settingsClose" data-i18n-title="close" title="关闭"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
       <nav class="tabs">
         <div class="tabs-title" data-i18n="settings"></div>
+        <input type="search" id="settingsSearch" class="settings-search" data-i18n-ph="settingsSearchPh" autocomplete="off" spellcheck="false" />
         <button data-tab="account"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg><span data-i18n="tabAccount"></span></button>
         <button data-tab="team" class="hidden"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14a6.5 6.5 0 0 1 3.5 6"/></svg><span data-i18n="tabTeam"></span></button>
         <div class="tabs-sep"></div>
@@ -179,6 +180,7 @@
         <button data-tab="about"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.6v.4"/></svg><span data-i18n="tabAbout"></span></button>
       </nav>
       <div class="tab-body">
+        <div id="settingsNoHit" class="settings-nohit hidden" data-i18n="settingsNoHit"></div>
         <section data-pane="account" class="hidden">
           <h3 data-i18n="accountTitle"></h3>
           <div class="plan-box" id="planBox"></div>
@@ -245,7 +247,7 @@
         <section data-pane="schedules" class="hidden">
           <h3 data-i18n="schedTitle"></h3>
           <p class="hint" data-i18n="schedIntro"></p>
-          <div class="row sched-top"><button id="schedAdd" class="primary" type="button" data-i18n="schedAdd"></button></div>
+          <div class="row sched-top"><button id="schedAddAi" class="primary" type="button" data-i18n="schedAddAi"></button><button id="schedAdd" type="button" data-i18n="schedAddManual"></button><input id="schedSearch" type="search" data-i18n-ph="schedSearchPh" autocomplete="off" /><label class="sched-hide"><input type="checkbox" id="schedHideDone" /><span data-i18n="schedHideDone"></span></label></div>
           <div class="sched-tpls"><span class="hint" data-i18n="schedTplTitle"></span><div id="schedTpls"></div></div>
           <div id="schedForm" class="set-group sched-form hidden">
             <label class="set-row"><span data-i18n="schedName"></span><input id="sfTitle" maxlength="60" data-i18n-ph="schedNamePh" /></label>
@@ -333,11 +335,30 @@
           </label>
           <label class="field inline"><span><span data-i18n="memoryTitle"></span><span class="hint" data-i18n="memoryHint"></span></span><input type="checkbox" id="memoryOn" /></label>
           <div id="memoryList" class="memory-list"></div>
+          <div class="field inline">
+            <span><span data-i18n="replyStyle"></span><span class="hint" data-i18n="replyStyleHint"></span></span>
+            <div class="seg" id="styleSeg">
+              <button type="button" data-style="default" data-i18n="styleDefault"></button>
+              <button type="button" data-style="concise" data-i18n="styleConcise"></button>
+              <button type="button" data-style="detailed" data-i18n="styleDetailed"></button>
+            </div>
+          </div>
           <label class="field"><span><span data-i18n="temperature"></span><b id="tempVal"></b></span>
             <span class="hint" data-i18n="temperatureHint"></span>
             <input type="range" id="temperature" min="0" max="1" step="0.1" />
           </label>
-          <div class="field inline"><span><span data-i18n="shortcutQuick"></span><span class="hint"><kbd class="kbd" id="quickKbd"></kbd></span></span><button id="quickTry" class="ghost" type="button" data-i18n="shortcutTry"></button></div>
+          <div class="field inline"><span><span data-i18n="shortcutQuick"></span><span class="hint"><kbd class="kbd" id="quickKbd"></kbd></span></span><span class="row-btns"><button id="quickKeyEdit" class="ghost" type="button" data-i18n="shortcutChange"></button><button id="quickTry" class="ghost" type="button" data-i18n="shortcutTry"></button></span></div>
+          <div class="field inline"><span><span data-i18n="shortcutShot"></span><span class="hint"><kbd class="kbd" id="shotKbd"></kbd></span></span><span class="row-btns"><button id="shotKeyEdit" class="ghost" type="button" data-i18n="shortcutChange"></button></span></div>
+          <h4 data-i18n="notifyTitle"></h4>
+          <label class="field inline"><span><span data-i18n="notifyDone"></span><span class="hint" data-i18n="notifyDoneHint"></span></span><input type="checkbox" id="notifyDone" /></label>
+          <label class="field inline"><span><span data-i18n="notifyAsk"></span><span class="hint" data-i18n="notifyAskHint"></span></span><input type="checkbox" id="notifyAsk" /></label>
+          <label class="field inline"><span><span data-i18n="notifyAttention"></span><span class="hint" data-i18n="notifyAttentionHint"></span></span><input type="checkbox" id="notifyAttention" /></label>
+          <label class="field inline"><span><span data-i18n="notifySound"></span></span><input type="checkbox" id="notifySound" /></label>
+          <label class="field inline"><span><span data-i18n="keepAwakeWhileWorking"></span><span class="hint" data-i18n="keepAwakeWhileWorkingHint"></span></span><input type="checkbox" id="keepAwakeWhileWorking" /></label>
+          <label class="field inline"><span><span data-i18n="trayIcon"></span><span class="hint" data-i18n="trayIconHint"></span></span><input type="checkbox" id="trayIcon" /></label>
+          <label class="field inline" id="openAtLoginRow"><span><span data-i18n="openAtLogin"></span><span class="hint" data-i18n="openAtLoginHint"></span></span><input type="checkbox" id="openAtLogin" /></label>
+          <h4 data-i18n="behaviorMore"></h4>
+          <label class="field inline"><span><span data-i18n="suggestConnectors"></span><span class="hint" data-i18n="suggestConnectorsHint"></span></span><input type="checkbox" id="suggestConnectors" /></label>
           <label class="field inline"><span><span data-i18n="suggestNext"></span><span class="hint" data-i18n="suggestNextHint"></span></span><input type="checkbox" id="suggestNext" /></label>
           <label class="field inline"><span><span data-i18n="imageWatermark"></span><span class="hint" data-i18n="imageWatermarkHint"></span></span><input type="checkbox" id="imageWatermark" /></label>
           <label class="field inline"><span><span data-i18n="errorReports"></span><span class="hint" data-i18n="errorReportsHint"></span></span><input type="checkbox" id="errorReports" /></label>
@@ -399,6 +420,29 @@
               <button type="button" data-font="16" data-i18n="fontXL"></button>
             </div>
           </div>
+          <div class="field inline appearance-gap">
+            <span><span data-i18n="chatWidth"></span><span class="hint" data-i18n="chatWidthHint"></span></span>
+            <div class="seg" id="widthSeg">
+              <button type="button" data-width="narrow" data-i18n="widthNarrow"></button>
+              <button type="button" data-width="normal" data-i18n="widthNormal"></button>
+              <button type="button" data-width="wide" data-i18n="widthWide"></button>
+            </div>
+          </div>
+          <div class="field inline appearance-gap">
+            <span><span data-i18n="transcriptView"></span><span class="hint" data-i18n="transcriptViewHint"></span></span>
+            <div class="seg" id="viewSeg">
+              <button type="button" data-view="normal" data-i18n="viewNormal"></button>
+              <button type="button" data-view="focus" data-i18n="viewFocus"></button>
+            </div>
+          </div>
+          <label class="field inline appearance-gap"><span><span data-i18n="scrollOnSend"></span><span class="hint" data-i18n="scrollOnSendHint"></span></span><input type="checkbox" id="scrollOnSend" /></label>
+          <label class="field inline appearance-gap"><span><span data-i18n="toastSticky"></span><span class="hint" data-i18n="toastStickyHint"></span></span><input type="checkbox" id="toastSticky" /></label>
+          <div class="field inline appearance-gap"><span><span data-i18n="speakTitle"></span><span class="hint" data-i18n="speakHint"></span></span>
+            <span class="row-btns"><select id="speakVoice"></select><select id="speakRate"><option value="0.8">0.8×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="1.75">1.75×</option></select><button id="speakTest" type="button" class="ghost" data-i18n="shortcutTry"></button></span>
+          </div>
+          <label class="field inline appearance-gap"><span><span data-i18n="uiZoom"></span><span class="hint" data-i18n="uiZoomHint"></span></span>
+            <select id="uiZoom"><option value="0.8">80%</option><option value="0.9">90%</option><option value="1">100%</option><option value="1.1">110%</option><option value="1.25">125%</option><option value="1.5">150%</option></select>
+          </label>
           <label class="field inline appearance-gap"><span><span data-i18n="fontFamily"></span><span class="hint" data-i18n="fontFamilyHint"></span></span>
             <select id="fontFamily"></select>
           </label>
@@ -518,6 +562,19 @@
           <div class="data-row">
             <div><b data-i18n="chats"></b><div class="hint" id="convInfo"></div></div>
             <button id="clearHistoryBtn" class="ghost danger" data-i18n="clearAll"></button>
+          </div>
+          <div class="data-row">
+            <div><b data-i18n="outputDir"></b><div class="hint" data-i18n="outputDirHint"></div><div class="hint" id="outputDirInfo"></div></div>
+            <button id="outputDirReset" class="ghost hidden" data-i18n="outputDirReset"></button>
+            <button id="outputDirBtn" class="ghost" data-i18n="outputDirChange"></button>
+          </div>
+          <div class="data-row">
+            <div><b data-i18n="autoArchive"></b><div class="hint" data-i18n="autoArchiveHint"></div></div>
+            <select id="autoArchiveDays"><option value="0" data-i18n="autoArchiveOff"></option><option value="7" data-i18n="autoArchive7"></option><option value="30" data-i18n="autoArchive30"></option><option value="90" data-i18n="autoArchive90"></option></select>
+          </div>
+          <div class="data-row">
+            <div><b data-i18n="cacheTitle"></b><div class="hint" id="cacheInfo"></div></div>
+            <button id="clearCacheBtn" class="ghost" data-i18n="cacheClear"></button>
           </div>
           <div class="data-row">
             <div><b data-i18n="dataDir"></b><div class="hint" id="dataDirInfo"></div></div>

@@ -49,8 +49,9 @@ function init(o) {
     if (t !== clip.text) clip = { text: t, changedAt: Date.now() };
   }, 800);
   try {
-    shortcutOk = globalShortcut.register(SHORTCUT, toggle);
-    if (!shortcutOk) console.warn('[quick] 快捷键被占用：' + SHORTCUT);
+    if (opts.shortcut) curKey = opts.shortcut;
+    shortcutOk = globalShortcut.register(curKey, toggle);
+    if (!shortcutOk) console.warn('[quick] 快捷键被占用：' + curKey);
   } catch (e) {
     console.warn('[quick] 注册快捷键失败', e.message);
   }
@@ -175,9 +176,31 @@ async function ask(question, quote) {
 
 function dispose() {
   try {
-    globalShortcut.unregister(SHORTCUT);
+    globalShortcut.unregister(curKey);
   } catch {}
 }
+/** 换快捷键（设置里改）：新的注册不上（格式不对 / 被别的软件占了）就退回原来的；返回 { ok, error } */
+function setShortcut(acc) {
+  acc = String(acc || '').trim() || SHORTCUT;
+  if (acc === curKey && shortcutOk) return { ok: true };
+  try {
+    globalShortcut.unregister(curKey);
+  } catch {}
+  let ok = false;
+  try {
+    ok = globalShortcut.register(acc, toggle);
+  } catch {}
+  if (ok) {
+    curKey = acc;
+    shortcutOk = true;
+    return { ok: true };
+  }
+  try {
+    shortcutOk = globalShortcut.register(curKey, toggle);
+  } catch {}
+  return { ok: false, error: 'taken' };
+}
 
+let curKey = SHORTCUT;
 let shortcutOk = false; // 全局快捷键注册成功没有（被别的软件占用时为 false，设置里提示用户）
-module.exports = { SHORTCUT, init, toggle, dispose, recentClip, buildMessages, shortcutOk: () => shortcutOk };
+module.exports = { SHORTCUT, init, toggle, dispose, recentClip, buildMessages, shortcutOk: () => shortcutOk, setShortcut, shortcut: () => curKey };

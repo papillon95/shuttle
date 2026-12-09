@@ -40,8 +40,9 @@ function init(opts) {
   onCaptured = opts.onCaptured || onCaptured;
   onDenied = opts.onDenied || onDenied;
   try {
-    shortcutOk = globalShortcut.register(SHORTCUT, start);
-    if (!shortcutOk) console.warn('[screenshot] 快捷键被占用：' + SHORTCUT);
+    if (opts.shortcut) current = opts.shortcut;
+    shortcutOk = globalShortcut.register(current, start);
+    if (!shortcutOk) console.warn('[screenshot] 快捷键被占用：' + current);
   } catch (e) {
     console.warn('[screenshot] 注册快捷键失败', e.message);
   }
@@ -176,9 +177,31 @@ function finish(sel) {
 
 function dispose() {
   try {
-    globalShortcut.unregister(SHORTCUT);
+    globalShortcut.unregister(current);
   } catch {}
 }
+/** 换快捷键（设置里改）：新的注册不上（格式不对 / 被别的软件占了）就退回原来的；返回 { ok, error } */
+function setShortcut(acc) {
+  acc = String(acc || '').trim() || SHORTCUT;
+  if (acc === current && shortcutOk) return { ok: true };
+  try {
+    globalShortcut.unregister(current);
+  } catch {}
+  let ok = false;
+  try {
+    ok = globalShortcut.register(acc, start);
+  } catch {}
+  if (ok) {
+    current = acc;
+    shortcutOk = true;
+    return { ok: true };
+  }
+  try {
+    shortcutOk = globalShortcut.register(current, start);
+  } catch {}
+  return { ok: false, error: 'taken' };
+}
 
+let current = SHORTCUT;
 let shortcutOk = false;
-module.exports = { SHORTCUT, init, start, dispose, cropRect, shortcutOk: () => shortcutOk };
+module.exports = { SHORTCUT, init, start, dispose, cropRect, shortcutOk: () => shortcutOk, setShortcut, shortcut: () => current };

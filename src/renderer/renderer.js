@@ -230,6 +230,7 @@ const USER_ACT_ICONS = {
   resend: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 21v-5h5"/></svg>',
   fork: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10"/><path d="M18 9c0 5-6 4-12 8"/></svg>',
   swap: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M21 3l-7 7"/><path d="M8 21H3v-5"/><path d="M3 21l7-7"/></svg>',
+  speak: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>',
   edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
 };
 /** payload：{ text, images: [dataURL], files: [{name, path, size}] } */
@@ -346,7 +347,7 @@ function addReplyActs(el, text, secs) {
   if (el.nextElementSibling?.classList.contains('reply-acts')) el.nextElementSibling.remove();
   const acts = document.createElement('div');
   acts.className = 'reply-acts';
-  acts.innerHTML = `<button type="button" class="ra-copy" title="${esc(T('copy'))}">${USER_ACT_ICONS.copy}</button><button type="button" class="ra-regen" title="${esc(T('regenTip'))}">${USER_ACT_ICONS.resend}</button><button type="button" class="ra-model" title="${esc(T('regenModelTip'))}">${USER_ACT_ICONS.swap}<span>${esc(T('regenModelBtn'))}</span></button><button type="button" class="ra-fork" title="${esc(T('forkTip'))}">${USER_ACT_ICONS.fork}</button><button type="button" class="ra-bad" title="${esc(T('fbReplyTip'))}">${BAD_ICON}<span>${esc(T('fbReplyBtn'))}</span></button>`;
+  acts.innerHTML = `<button type="button" class="ra-copy" title="${esc(T('copy'))}">${USER_ACT_ICONS.copy}</button><button type="button" class="ra-regen" title="${esc(T('regenTip'))}">${USER_ACT_ICONS.resend}</button><button type="button" class="ra-model" title="${esc(T('regenModelTip'))}">${USER_ACT_ICONS.swap}<span>${esc(T('regenModelBtn'))}</span></button><button type="button" class="ra-fork" title="${esc(T('forkTip'))}">${USER_ACT_ICONS.fork}</button>${window.speechSynthesis ? `<button type="button" class="ra-speak" title="${esc(T('speakTip'))}">${USER_ACT_ICONS.speak}</button>` : ''}<button type="button" class="ra-bad" title="${esc(T('fbReplyTip'))}">${BAD_ICON}<span>${esc(T('fbReplyBtn'))}</span></button>`;
   if (secs) acts.insertAdjacentHTML('beforeend', `<span class="ra-time" title="${esc(T('totalTimeTip'))}">${esc(T('totalTime', { t: fmtSecs(secs) }))}</span>`);
   acts.querySelector('.ra-copy').onclick = () => navigator.clipboard.writeText(text).then(() => showToast(T('copied'), 'info'));
   acts.querySelector('.ra-regen').onclick = () => {
@@ -355,12 +356,73 @@ function addReplyActs(el, text, secs) {
     if (last?._payload) rewindAndSend(last, last._payload);
   };
   acts.querySelector('.ra-fork').onclick = () => forkAt(el);
+  const sp = acts.querySelector('.ra-speak');
+  if (sp) sp.onclick = () => speakReply(text, sp);
   acts.querySelector('.ra-model').onclick = (e) => openRegenModelMenu(e.currentTarget);
   acts.querySelector('.ra-bad').onclick = () => openReplyFeedback(text);
   document.querySelectorAll('.reply-acts.latest').forEach((x) => x.classList.remove('latest'));
   acts.classList.add('latest');
   el.after(acts);
 }
+// ---------- 朗读回答：用系统自带的语音（不联网、不花钱），声音和语速在设置 → 外观里选 ----------
+let speakingBtn = null;
+function speakableText(md) {
+  return String(md || '')
+    .replace(/```[\s\S]*?```/g, ` ${T('speakCodeSkipped')} `)
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/^\s*[|:-]+\s*$/gm, '')
+    .replace(/[#*_>|~]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+function pickVoice() {
+  const voices = speechSynthesis.getVoices();
+  const want = settings.speakVoice;
+  if (want) {
+    const v = voices.find((x) => x.voiceURI === want);
+    if (v) return v;
+  }
+  const zh = (settings.language || 'zh') !== 'en';
+  return voices.find((x) => (zh ? /^zh/i : /^en/i).test(x.lang) && x.localService) || null;
+}
+function speakReply(text, btn) {
+  const was = speakingBtn;
+  speechSynthesis.cancel();
+  speakingBtn?.classList.remove('on');
+  speakingBtn = null;
+  if (was === btn) return; // 再点一次 = 停止
+  const t = speakableText(text);
+  if (!t) return;
+  // 太长的按句子分段读（有的系统一段太长会读到一半停掉）
+  const parts = t.match(/[^。！？!?.\n]{1,180}[。！？!?.]?/g) || [t];
+  const voice = pickVoice();
+  const rate = Number(settings.speakRate) || 1;
+  parts.forEach((p, i) => {
+    const u = new SpeechSynthesisUtterance(p);
+    if (voice) u.voice = voice;
+    else u.lang = (settings.language || 'zh') === 'en' ? 'en-US' : 'zh-CN';
+    u.rate = rate;
+    if (i === parts.length - 1) u.onend = u.onerror = () => {
+      if (speakingBtn === btn) (btn.classList.remove('on'), (speakingBtn = null));
+    };
+    speechSynthesis.speak(u);
+  });
+  btn.classList.add('on');
+  speakingBtn = btn;
+}
+function fillVoiceOptions() {
+  const sel = $('speakVoice');
+  if (!sel || !window.speechSynthesis) return;
+  const zh = (settings.language || 'zh') !== 'en';
+  const voices = speechSynthesis.getVoices().filter((v) => (zh ? /^(zh|yue|cmn)/i : /^en/i).test(v.lang));
+  sel.innerHTML = `<option value="">${esc(T('speakVoiceAuto'))}</option>` + voices.map((v) => `<option value="${esc(v.voiceURI)}">${esc(v.name)}${v.lang ? ' · ' + esc(v.lang) : ''}</option>`).join('');
+  sel.value = voices.some((v) => v.voiceURI === settings.speakVoice) ? settings.speakVoice : '';
+  sel.dispatchEvent(new Event('options-changed'));
+}
+if (window.speechSynthesis) speechSynthesis.onvoiceschanged = fillVoiceOptions;
 const FB_REASONS = ['wrong', 'incorrect', 'unfinished', 'slow', 'error', 'other'];
 let fbReplyText = '';
 function openReplyFeedback(text) {
@@ -1879,7 +1941,7 @@ $('effortSel').onchange = async (e) => {
   if (e.target.value === 'deep') showToast(T('effortDeepHint'), 'info');
 };
 enhanceSelect($('approvalSel'), { up: true, className: 'pick-perm' });
-for (const id of ['approvalSel2', 'fontFamily', 'language', 'sfType', 'fbType', 'expertDefault', 'remoteBrowseScope']) enhanceSelect($(id), { className: 'pick-field' });
+for (const id of ['approvalSel2', 'uiZoom', 'autoArchiveDays', 'fontFamily', 'language', 'sfType', 'fbType', 'expertDefault', 'remoteBrowseScope']) enhanceSelect($(id), { className: 'pick-field' });
 $('modelSel').onchange = (e) => pickModel(e.target.value);
 // 这次任务大部分时间在等模型出字：回答下面提示一次可以换更快的模型，一键切换（只影响之后的消息）
 function addSpeedTip(tip) {
@@ -2386,7 +2448,9 @@ async function submit() {
   pendingImages = [];
   pendingFiles = [];
   renderAttachments();
-  stickBottom = true;
+  lastAskText = text;
+  // 「发送后滚到底部」关掉时：用户正往上翻着看就停在原处
+  if (settings.scrollOnSend !== false) stickBottom = true;
   addUserMsg(userHtml(images.length ? [{ type: 'text', text }, ...images.map((url) => ({ type: 'image_url', image_url: { url } }))] : text, files), { text, images, files });
   setRunning(true);
   expectRun = !currentConvId;
@@ -2524,7 +2588,12 @@ function showToast(text, kind = 'error') {
   d.className = 'toast ' + kind;
   d.textContent = text;
   box.appendChild(d);
-  setTimeout(() => d.remove(), 4000);
+  // 「弹出提示一直显示」：点一下才关（看字慢的用户来得及读完）
+  if (settings?.toastSticky) {
+    d.classList.add('sticky');
+    d.title = T('close');
+    d.onclick = () => d.remove();
+  } else setTimeout(() => d.remove(), 4000);
 }
 $('attachBtn').onclick = () => $('fileInput').click();
 $('fileInput').onchange = async (e) => {
@@ -3156,6 +3225,10 @@ window.api.onEvent((evt) => {
         showToast(T('confirmTimedOut'), 'info');
       }
       break;
+    case 'new-chat':
+      $('settingsModal').classList.add('hidden');
+      $('newBtn').click();
+      break;
     case 'open-conv':
       $('settingsModal').classList.add('hidden');
       openConv(evt.id);
@@ -3285,6 +3358,7 @@ window.api.onEvent((evt) => {
       }
       if ((evt.outputs || evt.secretFiles) && (!evt.convId || evt.convId === currentConvId)) addOutputs(evt.outputs, evt.secretFiles);
       if (evt.speedTip && (!evt.convId || evt.convId === currentConvId)) addSpeedTip(evt.speedTip);
+      if (!evt.stopped && !evt.failed && (!evt.convId || evt.convId === currentConvId)) maybeSuggestConnector();
       // 经济模型在原地打转：输入框上方提示换个更稳的模型（每个对话只提示一次）
       if (evt.loopy && (!evt.convId || evt.convId === currentConvId) && window.ModelTips && !settings.useOwnKey && !loopTipConvs.has(currentConvId)) {
         const models = settings.platformModels || [];
@@ -4085,7 +4159,40 @@ function switchTab(name) {
   if (name === 'about') loadAbout();
   if (name === 'schedules') loadSchedules();
 }
-document.querySelectorAll('.tabs button').forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
+document.querySelectorAll('.tabs button').forEach((b) => (b.onclick = () => (switchTab(b.dataset.tab), markSettingsHits(b.dataset.tab))));
+// 设置里搜索：只留下有匹配内容的分页，跳到第一个，并把匹配的设置项标出来
+const settingsQuery = () => $('settingsSearch').value.trim().toLowerCase();
+function markSettingsHits(tab) {
+  document.querySelectorAll('#settingsModal .search-hit').forEach((x) => x.classList.remove('search-hit'));
+  const q = settingsQuery();
+  const pane = q && document.querySelector(`.tab-body section[data-pane="${tab}"]`);
+  if (!pane) return [];
+  const hits = [...pane.querySelectorAll('.field, h4, .seg, .theme-cards')].filter((f) => f.textContent.toLowerCase().includes(q));
+  hits.forEach((f) => f.classList.add('search-hit'));
+  hits[0]?.scrollIntoView({ block: 'center' });
+  return hits;
+}
+$('settingsSearch').oninput = () => {
+  const q = settingsQuery();
+  let first = null;
+  for (const b of document.querySelectorAll('.card.settings .tabs button[data-tab]')) {
+    const pane = document.querySelector(`.tab-body section[data-pane="${b.dataset.tab}"]`);
+    const ok = !q || b.textContent.toLowerCase().includes(q) || !!pane?.textContent.toLowerCase().includes(q);
+    b.classList.toggle('search-miss', !ok);
+    if (q && ok && !first && !b.classList.contains('hidden')) first = b.dataset.tab;
+  }
+  document.querySelectorAll('.card.settings .tabs .tabs-sep').forEach((x) => x.classList.toggle('hidden', !!q));
+  if (first) switchTab(first);
+  markSettingsHits(first || '');
+  $('settingsNoHit').classList.toggle('hidden', !q || !!first);
+};
+$('settingsSearch').onkeydown = (e) => {
+  if (e.key === 'Escape' && e.target.value) {
+    e.stopPropagation();
+    e.target.value = '';
+    $('settingsSearch').oninput();
+  }
+};
 
 const fmtSize = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
 // ---------- 手机远程控制 ----------
@@ -4184,6 +4291,9 @@ async function refreshDataInfo() {
   const d = await window.api.dataInfo();
   $('backupInfo').textContent = T('backupInfo', { count: d.backups.count, size: fmtSize(d.backups.size) });
   $('convInfo').textContent = T('chatInfo', { count: d.convs.count, size: fmtSize(d.convs.size) });
+  $('cacheInfo').textContent = T('cacheInfo', { size: fmtSize(d.cache?.size || 0) });
+  $('autoArchiveDays').value = String(Number(settings.autoArchiveDays) || 0);
+  paintOutputDir(await window.api.outputDirGet());
   $('dataDirInfo').textContent = d.dataDir;
   $('versionInfo').textContent = T('version', { v: d.version });
 }
@@ -4238,9 +4348,12 @@ function renderPaletteCards() {
   applyPalette(settings?.palette);
 }
 
+const CHAT_WIDTHS = { narrow: 'min(760px, 92%)', normal: 'min(1100px, max(780px, 82%))', wide: 'min(1600px, 94%)' };
 function applyAppearance() {
   applyPalette(settings.palette);
   document.body.style.setProperty('--chat-font', (settings.fontSize || 14) + 'px');
+  document.body.style.setProperty('--chat-w', CHAT_WIDTHS[settings.chatWidth] || CHAT_WIDTHS.normal);
+  document.body.classList.toggle('view-focus', settings.transcriptView === 'focus');
   applyFontFamily(settings.fontFamily);
   applyBackground();
 }
@@ -4481,6 +4594,10 @@ function parseExtraModels(value, p) {
   return [...new Set(out)];
 }
 function openSettings(tab = 'models') {
+  if ($('settingsSearch').value) {
+    $('settingsSearch').value = '';
+    $('settingsSearch').oninput();
+  }
   refreshTeamTab();
   const list = $('keyList');
   list.innerHTML = '';
@@ -4529,6 +4646,12 @@ function openSettings(tab = 'models') {
   $('tempVal').textContent = settings.temperature;
   $('maxSteps').value = Number(settings.maxSteps) === 40 ? 60 : settings.maxSteps;
   $('suggestNext').checked = settings.suggestNext !== false;
+  for (const k of ['notifyDone', 'notifyAsk', 'notifyAttention', 'notifySound']) $(k).checked = settings[k] !== false;
+  $('openAtLogin').checked = !!settings.openAtLogin;
+  $('keepAwakeWhileWorking').checked = settings.keepAwakeWhileWorking !== false;
+  $('trayIcon').checked = !!settings.trayIcon;
+  $('suggestConnectors').checked = settings.suggestConnectors !== false;
+  document.querySelectorAll('#styleSeg button').forEach((b) => b.classList.toggle('on', b.dataset.style === (settings.replyStyle || 'default')));
   $('errorReports').checked = settings.errorReports !== false;
   $('imageWatermark').checked = settings.imageWatermark !== false;
   $('approvalSel2').value = settings.approval;
@@ -4572,6 +4695,31 @@ $('clearBackupsBtn').onclick = async () => {
   if (!(await uiConfirm(T('clearBackupsConfirm')))) return;
   await window.api.dataClear('backups');
   refreshDataInfo();
+};
+function paintOutputDir(o) {
+  if (!o) return;
+  $('outputDirInfo').textContent = o.path;
+  $('outputDirReset').classList.toggle('hidden', !o.custom);
+}
+$('outputDirBtn').onclick = async () => {
+  const r = await window.api.outputDirChoose(false);
+  if (r?.error) showToast(r.error, 'error');
+  paintOutputDir(await window.api.outputDirGet());
+  settings = await window.api.getSettings?.() || settings;
+};
+$('outputDirReset').onclick = async () => {
+  await window.api.outputDirChoose(true);
+  paintOutputDir(await window.api.outputDirGet());
+};
+$('autoArchiveDays').onchange = async (e) => {
+  settings = await window.api.saveSettings({ autoArchiveDays: Number(e.target.value) || 0 });
+};
+$('clearCacheBtn').onclick = async () => {
+  if (runningConvs.size) return uiAlert(T('waitTask'));
+  const ok = await window.api.dataClear('cache');
+  if (!ok) return uiAlert(T('waitTask'));
+  await refreshDataInfo();
+  showToast(T('cacheCleared'), 'ok');
 };
 $('clearHistoryBtn').onclick = async () => {
   if (runningConvs.size) return uiAlert(T('waitTask'));
@@ -4621,6 +4769,14 @@ async function saveSettingsForm() {
     temperature: Number($('temperature').value),
     maxSteps: clampNum($('maxSteps').value, 5, 200, 60),
     suggestNext: $('suggestNext').checked,
+    notifyDone: $('notifyDone').checked,
+    notifyAsk: $('notifyAsk').checked,
+    notifyAttention: $('notifyAttention').checked,
+    notifySound: $('notifySound').checked,
+    openAtLogin: $('openAtLogin').checked,
+    keepAwakeWhileWorking: $('keepAwakeWhileWorking').checked,
+    trayIcon: $('trayIcon').checked,
+    suggestConnectors: $('suggestConnectors').checked,
     errorReports: $('errorReports').checked,
     approval: $('approvalSel2').value,
     blockedCommands: $('blockedCommands').value.split('\n').map((l) => l.trim()).filter(Boolean),
@@ -4657,7 +4813,44 @@ function syncAppearanceUI() {
   renderPaletteCards();
   document.querySelectorAll('#themeCards button').forEach((b) => b.classList.toggle('on', b.dataset.themeOpt === $('theme').value));
   document.querySelectorAll('#fontSeg button').forEach((b) => b.classList.toggle('on', b.dataset.font === $('fontSize').value));
+  document.querySelectorAll('#widthSeg button').forEach((b) => b.classList.toggle('on', b.dataset.width === (settings.chatWidth || 'normal')));
+  document.querySelectorAll('#styleSeg button').forEach(
+  (b) =>
+    (b.onclick = async () => {
+      settings = await window.api.saveSettings({ replyStyle: b.dataset.style });
+      document.querySelectorAll('#styleSeg button').forEach((x) => x.classList.toggle('on', x === b));
+    })
+);
+document.querySelectorAll('#viewSeg button').forEach((b) => b.classList.toggle('on', b.dataset.view === (settings.transcriptView || 'normal')));
+  $('scrollOnSend').checked = settings.scrollOnSend !== false;
+  fillVoiceOptions();
+  $('speakRate').value = String(Number(settings.speakRate) || 1);
+  $('toastSticky').checked = !!settings.toastSticky;
+  $('uiZoom').value = String(Number(settings.uiZoom) || 1);
 }
+document.querySelectorAll('#widthSeg button').forEach(
+  (b) =>
+    (b.onclick = async () => {
+      settings = await window.api.saveSettings({ chatWidth: b.dataset.width });
+      syncAppearanceUI();
+      applyAppearance();
+    })
+);
+document.querySelectorAll('#viewSeg button').forEach(
+  (b) =>
+    (b.onclick = async () => {
+      settings = await window.api.saveSettings({ transcriptView: b.dataset.view });
+      syncAppearanceUI();
+      applyAppearance();
+    })
+);
+$('speakVoice').onchange = async (e) => (settings = await window.api.saveSettings({ speakVoice: e.target.value }));
+$('speakRate').onchange = async (e) => (settings = await window.api.saveSettings({ speakRate: Number(e.target.value) || 1 }));
+$('speakTest').onclick = () => speakReply(T('speakSample'), $('speakTest'));
+for (const k of ['scrollOnSend', 'toastSticky']) $(k).onchange = async (e) => (settings = await window.api.saveSettings({ [k]: e.target.checked }));
+$('uiZoom').onchange = async (e) => {
+  settings = await window.api.saveSettings({ uiZoom: Number(e.target.value) });
+};
 document.querySelectorAll('#themeCards button').forEach(
   (b) =>
     (b.onclick = () => {
@@ -6064,6 +6257,56 @@ function connIcon(c) {
   const color = /^#[0-9a-fA-F]{3,8}$/.test(c.color || '') ? c.color : '#64748B';
   return `<div class="conn-ico" style="background:${color};border-color:${color}">${esc((cName(c) || '?').slice(0, 1).toUpperCase())}</div>`;
 }
+// ---------- 推荐连接器：用户提到某个服务、而对应的连接器还没接入时，在回答下面提示一下（本地匹配，不花 token） ----------
+let lastAskText = '';
+const CONN_HINTS = {
+  'tencent-docs': /腾讯文档|docs\.qq\.com/i,
+  amap: /高德/,
+  'baidu-map': /百度地图/,
+  'tencent-map': /腾讯地图/,
+  notion: /\bnotion\b/i,
+  github: /\bgithub\b/i,
+  yuque: /语雀|yuque/i,
+  linear: /\blinear\.app\b|\blinear (issue|任务)/i,
+  atlassian: /\bjira\b|\bconfluence\b/i,
+  sentry: /\bsentry\b/i,
+  figma: /\bfigma\b/i,
+  tianyancha: /天眼查|工商信息|企业信息|股东信息/,
+  didi: /打车|叫车|滴滴/,
+  gitee: /gitee|码云/i,
+  pixso: /pixso/i,
+};
+const connSuggested = new Set(); // 每个对话最多提示一次
+async function maybeSuggestConnector() {
+  const text = lastAskText;
+  lastAskText = '';
+  if (!text || settings.suggestConnectors === false || connSuggested.has(currentConvId)) return;
+  const hit = Object.keys(CONN_HINTS).filter((k) => CONN_HINTS[k].test(text) && !(settings.connSuggestDismissed || []).includes(k));
+  if (!hit.length) return;
+  const r = await window.api.connectorList(false).catch(() => null);
+  if (!r) return;
+  const used = new Set(Object.entries(r.config || {}).map(([k, v]) => v?.connector || k));
+  const c = (r.connectors || []).find((x) => hit.includes(x.code) && x.kind !== 'skill' && !used.has(x.code));
+  if (!c) return;
+  connSuggested.add(currentConvId);
+  const en = (settings.language || 'zh') === 'en';
+  const name = (en && c.nameEn) || c.name;
+  const d = document.createElement('div');
+  d.className = 'conn-suggest';
+  d.innerHTML = `<span>💡 ${esc(T('connSuggest', { name, what: (en && c.descriptionEn) || c.description || '' }))}</span><button type="button" class="small primary cs-add">${esc(T('connSuggestAdd'))}</button><button type="button" class="small ghost cs-no">${esc(T('connSuggestNo'))}</button>`;
+  d.querySelector('.cs-add').onclick = async () => {
+    d.remove();
+    const x = await window.api.connectorAdd(c.code);
+    if (x?.ok) showToast(T('connSuggestDone', { name }), 'ok');
+    else if (x && !x.cancelled && x.error) showToast(x.error, 'error');
+  };
+  d.querySelector('.cs-no').onclick = async () => {
+    d.remove();
+    settings = await window.api.saveSettings({ connSuggestDismissed: [...(settings.connSuggestDismissed || []), c.code].slice(-40) });
+  };
+  $('log').appendChild(d);
+  scrollToEnd();
+}
 async function openConnectors(tab) {
   connTab = tab || connTab;
   $('connModal').classList.remove('hidden');
@@ -6744,6 +6987,15 @@ init();
   }
   $('sfType').onchange = syncFormFields;
   $('schedAdd').onclick = () => openForm(null);
+  // 和 AI 一起建：开一个新对话，让 AI 用选项卡片问清楚做什么、多久一次、几点，再帮你建好
+  $('schedAddAi').onclick = async () => {
+    await closeSettings();
+    $('newBtn').click();
+    setTimeout(() => {
+      $('input').value = T('schedAiPrompt');
+      submit();
+    }, 300);
+  };
   $('aboutSupport').onclick = () => switchTab('feedback');
   // 一键示例：填好表单，用户看一眼点保存就行
   const tpls = () => [
@@ -6776,9 +7028,13 @@ init();
     loadSchedules();
   };
   window.loadSchedules = async function loadSchedules() {
-    const list = await window.api.schedulesList();
+    const all = await window.api.schedulesList();
     const box = $('schedList');
-    box.innerHTML = list.length ? '' : `<div class="hint sched-empty">${esc(T('schedEmpty'))}</div>`;
+    // 搜索（标题和要做的事）+ 隐藏已结束的（一次性任务跑完了、不会再执行）
+    const q = $('schedSearch').value.trim().toLowerCase();
+    const hideDone = $('schedHideDone').checked;
+    const list = all.filter((it) => (!q || `${it.title}\n${it.prompt}`.toLowerCase().includes(q)) && !(hideDone && !it.nextAt && it.lastRunAt));
+    box.innerHTML = list.length ? '' : `<div class="hint sched-empty">${esc(T(all.length ? 'schedNoMatch' : 'schedEmpty'))}</div>`;
     if (!list.length) return;
     const group = document.createElement('div');
     group.className = 'set-group';
@@ -6816,17 +7072,64 @@ init();
   };
 }
 
-// 设置 → 行为：快捷小窗的快捷键说明和「试一下」
-$('quickKbd').textContent = navigator.platform.startsWith('Mac') ? '⌘ ⇧ Space' : 'Ctrl + Shift + Space';
-// 全局快捷键被别的软件占用了：在说明和按钮提示里标出来（不然用户按了没反应也不知道为什么）
-window.api.shortcutsStatus?.().then((st) => {
+$('schedSearch').oninput = () => window.loadSchedules?.();
+$('schedHideDone').onchange = () => window.loadSchedules?.();
+// 设置 → 行为：快捷提问小窗、截图提问的快捷键（可以改）和「试一下」
+const IS_MAC = navigator.platform.startsWith('Mac');
+function prettyKey(acc) {
+  const map = IS_MAC ? { CommandOrControl: '⌘', Command: '⌘', Cmd: '⌘', Control: '⌃', Ctrl: '⌃', Shift: '⇧', Alt: '⌥', Option: '⌥' } : { CommandOrControl: 'Ctrl', Control: 'Ctrl', Ctrl: 'Ctrl', Shift: 'Shift', Alt: 'Alt', Super: 'Win' };
+  return String(acc || '').split('+').map((k) => map[k] || k).join(IS_MAC ? ' ' : ' + ');
+}
+function paintShortcuts(st) {
   if (!st) return;
-  if (!st.quick) {
-    $('quickKbd').textContent += ' · ' + T('shortcutTaken');
-    $('quickKbd').classList.add('kbd-taken');
+  for (const [w, kbd] of [['quick', 'quickKbd'], ['shot', 'shotKbd']]) {
+    $(kbd).textContent = prettyKey(st[w + 'Key']) + (st[w] ? '' : ' · ' + T('shortcutTaken'));
+    $(kbd).classList.toggle('kbd-taken', !st[w]);
   }
-  if (!st.shot) $('shotBtn').title += ' · ' + T('shortcutTaken');
-}).catch(() => {});
+  // 全局快捷键被别的软件占用了：按钮提示里也标出来（不然用户按了没反应也不知道为什么）
+  $('shotBtn').title = T('screenshotBtn') + (st.shot ? ' · ' + prettyKey(st.shotKey) : ' · ' + T('shortcutTaken'));
+}
+window.api.shortcutsStatus?.().then(paintShortcuts).catch(() => {});
+// 录新的快捷键：按下组合键就保存；Esc 取消，Backspace / Delete 恢复默认
+const KEY_NAMES = { Space: 'Space', Enter: 'Enter', Tab: 'Tab', Backquote: '`', Minus: '-', Equal: '=', Comma: ',', Period: '.', Slash: '/', Semicolon: ';', Quote: "'", BracketLeft: '[', BracketRight: ']', Backslash: '\\', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right' };
+function recordShortcut(which) {
+  const kbd = $(which === 'shot' ? 'shotKbd' : 'quickKbd');
+  kbd.textContent = T('shortcutPress');
+  kbd.classList.add('kbd-rec');
+  const done = async (acc) => {
+    window.removeEventListener('keydown', onKey, true);
+    kbd.classList.remove('kbd-rec');
+    if (acc !== null) {
+      const r = await window.api.setShortcut(which, acc);
+      if (!r.ok) showToast(T('shortcutTakenTry'), 'error');
+    }
+    paintShortcuts(await window.api.shortcutsStatus());
+  };
+  const onKey = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Escape') return done(null);
+    if ((e.key === 'Backspace' || e.key === 'Delete') && !e.metaKey && !e.ctrlKey && !e.altKey) return done('');
+    if (['Meta', 'Control', 'Shift', 'Alt'].includes(e.key)) return; // 还在按修饰键
+    const code = e.code;
+    const key = /^Key[A-Z]$/.test(code) ? code.slice(3) : /^Digit\d$/.test(code) ? code.slice(5) : /^F\d{1,2}$/.test(code) ? code : KEY_NAMES[code];
+    if (!key) return;
+    const mods = [];
+    if (e.metaKey) mods.push(IS_MAC ? 'Command' : 'Super');
+    if (e.ctrlKey) mods.push('Control');
+    if (e.altKey) mods.push('Alt');
+    if (e.shiftKey) mods.push('Shift');
+    // 至少一个 Cmd / Ctrl / Alt（单独按字母会把正常打字也拦掉）；F 键可以单独用
+    if (!/^F\d/.test(key) && !mods.some((m) => m !== 'Shift')) {
+      kbd.textContent = T('shortcutNeedMod');
+      return;
+    }
+    done([...mods, key].join('+'));
+  };
+  window.addEventListener('keydown', onKey, true);
+}
+$('quickKeyEdit').onclick = () => recordShortcut('quick');
+$('shotKeyEdit').onclick = () => recordShortcut('shot');
 $('quickTry').onclick = () => {
   $('settingsModal').classList.add('hidden');
   window.api.quickToggle();

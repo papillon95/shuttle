@@ -5,7 +5,7 @@ const remote = require('./remote');
 const errlog = require('./errlog');
 const { createGuard } = require('./guard');
 const experts = require('./experts');
-const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, session, systemPreferences, Notification, clipboard, nativeImage, Menu, powerSaveBlocker, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, session, systemPreferences, Notification, clipboard, nativeImage, Menu, powerSaveBlocker, net, Tray } = require('electron');
 const path = require('path');
 const APP_ICON = path.join(__dirname, 'assets', 'icon.png');
 const fs = require('fs');
@@ -150,6 +150,21 @@ function loadSettings() {
     theme: 'system',
     palette: 'default', // 配色主题：default / forest / ocean / lavender / sand / rose（和浅色、深色独立）
     fontSize: 14,
+    uiZoom: 1, // 界面缩放（0.8～1.5）
+    chatWidth: 'normal', // 对话宽度：narrow / normal / wide
+    openAtLogin: false, // 开机时启动（定时任务、手机远程控制需要软件开着）
+    notifyDone: true, // 后台任务完成、定时任务结果的系统通知
+    notifyAsk: true, // 需要你确认 / 回答时的系统通知
+    notifySound: true, // 通知带提示音
+    notifyAttention: true, // 需要你确认时，Dock 图标跳动（Windows：任务栏闪烁）
+    keepAwakeWhileWorking: true, // AI 干活时不让电脑自动睡眠
+    replyStyle: 'default', // 回复风格：default / concise / detailed
+    trayIcon: false, // 菜单栏（Windows：任务栏右下角）图标；打开后关窗口不退出，在后台待命
+    quickShortcut: '', // 快捷提问小窗的快捷键（空 = 默认 Cmd/Ctrl+Shift+Space）
+    shotShortcut: '', // 截图提问的快捷键（空 = 默认 Cmd/Ctrl+Shift+X）
+    transcriptView: 'normal', // 对话显示：normal（显示工具步骤）/ focus（只看对话）
+    scrollOnSend: true, // 发送后滚到最底下
+    toastSticky: false, // 弹出提示一直显示，直到手动关掉
     fontFamily: 'system',
     convSync: false,
     remoteEnabled: false, // 允许手机网页远程控制（只存本机，不同步）
@@ -190,6 +205,12 @@ function loadSettings() {
   return s;
 }
 function defaultWorkspace() {
+  // 用户在设置 → 数据里改过保存位置（比如放到网盘同步目录）：文件夹还在就用它
+  const custom = loadSettings().outputDir;
+  if (custom && path.isAbsolute(custom) && fs.existsSync(custom)) return custom;
+  return builtinOutputDir();
+}
+function builtinOutputDir() {
   // 开发 / 测试指定了独立数据目录时，默认工作文件夹也放在里面，不碰真实的「文稿」
   if (process.env.AGENT_USER_DATA) return path.join(process.env.AGENT_USER_DATA, 'Documents', 'Shuttle');
   return path.join(app.getPath('documents'), 'Shuttle');
@@ -822,21 +843,56 @@ const MEMORY_TOOL = {
   type: 'function',
   function: {
     name: 'memory',
-    description: '管理关于用户的长期记忆（跨对话保留）。action=add 需要 text；update 需要 id 和 text；delete 需要 id。',
+    description: '管理关于用户的长期记忆（跨对话保留）。action=add 需要 text；update 需要 id 和 text；delete 需要 id。action=search：在用户以前的对话里按关键词找（用户说「上次」「之前聊过」「那个方案」时用），text 放 1～3 个关键词，返回相关对话的标题、日期和原文片段。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['add', 'update', 'delete'] },
-        text: { type: 'string', description: '一句短话，最多 200 字' },
+        action: { type: 'string', enum: ['add', 'update', 'delete', 'search'] },
+        text: { type: 'string', description: '一句短话，最多 200 字；search 时是关键词，空格分开' },
         id: { type: 'string', description: '记忆编号，如 m3（update / delete 用）' },
       },
       required: ['action'],
     },
   },
 };
+/** 在以前的对话里找关键词：所有关键词都出现在同一条消息里才算，最新的对话优先，最多 6 个对话，每个给一段原文 */
+function searchPastChats(query, exceptId) {
+  const terms = String(query || '').toLowerCase().split(/[\s,，、]+/).filter((t) => t.length >= 1).slice(0, 5);
+  if (!terms.length) return T('pastChatsNoQuery');
+  const dir = CONV_DIR();
+  let files = [];
+  try {
+    files = fs.readdirSync(dir).filter((f) => /^[a-z0-9]+\.json$/.test(f) && f !== `${exceptId}.json`).map((f) => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs })).sort((a, b) => b.t - a.t).slice(0, 500);
+  } catch {}
+  const textOf = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((p) => p.type === 'text').map((p) => p.text).join('\n') : '');
+  const hits = [];
+  for (const { f, t } of files) {
+    let c;
+    try {
+      c = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+    } catch {
+      continue;
+    }
+    for (const m of c.messages || []) {
+      if (m.role !== 'user' && m.role !== 'assistant') continue;
+      if (m.role === 'user' && (m.toolImages || m.autoContinue)) continue;
+      const raw = m.role === 'user' && m.attachments ? m.userText || '' : textOf(m.content);
+      const low = raw.toLowerCase();
+      if (!raw || !terms.every((x) => low.includes(x))) continue;
+      const at = low.indexOf(terms[0]);
+      const snip = raw.slice(Math.max(0, at - 120), at + 280).replace(/\s+/g, ' ').trim();
+      const day = new Date(c.updatedAt || c.createdAt || t).toLocaleDateString(lang === 'en' ? 'en-US' : 'zh-CN');
+      hits.push(`「${String(c.title || '').slice(0, 40)}」（${day}，${m.role === 'user' ? T('pastChatsUser') : T('pastChatsAi')}）\n…${snip}…`);
+      break;
+    }
+    if (hits.length >= 6) break;
+  }
+  return hits.length ? T('pastChatsFound', { n: hits.length }) + '\n\n' + hits.join('\n\n') : T('pastChatsNone', { q: terms.join(' ') });
+}
 function memoryTool(args) {
-  if (!memoryOn()) return T('memoryOff');
   const a = args || {};
+  if (a.action === 'search') return searchPastChats(a.text, runCtx.getStore()?.conv?.id);
+  if (!memoryOn()) return T('memoryOff');
   const r = a.action === 'add' ? memory.add(a.text) : a.action === 'update' ? memory.update(a.id, a.text) : a.action === 'delete' ? memory.remove(a.id) : { ok: false, error: 'badAction' };
   if (!r.ok) return T('memoryErr_' + r.error, { n: memory.MAX_ITEMS });
   send({ type: 'memory-changed', convId: null });
@@ -945,7 +1001,12 @@ Servers: connect with the user's existing SSH setup, e.g. ssh -o BatchMode=yes -
 }
 /** 系统提示 = 基础提示 + 长期记忆（每次调用模型时重新生成，记忆改了立即生效） */
 function systemPrompt(workspace, custom) {
-  return systemPromptBase(workspace, custom) + gitSection(workspace) + memorySection();
+  return systemPromptBase(workspace, custom) + gitSection(workspace) + memorySection() + replyStyleSection();
+}
+// 回复风格（设置 → 行为）：只改说话的详略，不影响做事的认真程度
+function replyStyleSection() {
+  const st = loadSettings().replyStyle;
+  return st === 'concise' || st === 'detailed' ? '\n\n' + T('replyStyle_' + st) : '';
 }
 // ---------- Git：文件夹是 Git 仓库时告诉模型分支和改动情况，以及提交的规矩 ----------
 function gitRoot(dir) {
@@ -1111,15 +1172,16 @@ function askConfirm(payload, withValues = false) {
         win?.show();
         win?.focus();
         send({ type: 'open-conv', id: cid });
-      });
+      }, 'ask');
     }
+    if (st && !st.conv.remote && !win?.isFocused()) requestAttention();
     // 定时任务无人值守：发通知提醒用户，10 分钟没人处理就按「拒绝」继续
     if (st && st.conv.scheduleId) {
       const cid = st.conv.id;
       notify(T('schedConfirmTitle', { title: st.conv.title.replace(/^⏰\s*/, '') }), payload.title || '', () => {
         win?.show();
         send({ type: 'open-conv', id: cid });
-      });
+      }, 'ask');
       timer = setTimeout(() => {
         if (pendingConfirms.has(id)) {
           pendingConfirms.delete(id);
@@ -2563,25 +2625,61 @@ const ASK_TOOL = {
           description: '2～4 个选项，推荐的放第一个、在 label 后面加「（推荐）」',
         },
         multi: { type: 'boolean', description: '可以多选时为 true' },
+        more: {
+          type: 'array',
+          maxItems: 3,
+          description: '可选：必须同时问清的另外 1～3 个问题（比如建定时任务要问做什么、多久一次、几点），用户依次回答，你一次拿到全部答案。不要为了凑数加问题',
+          items: {
+            type: 'object',
+            properties: {
+              question: { type: 'string' },
+              options: { type: 'array', minItems: 2, maxItems: 4, items: { type: 'object', properties: { label: { type: 'string' }, detail: { type: 'string' } }, required: ['label'] } },
+              multi: { type: 'boolean' },
+            },
+            required: ['question', 'options'],
+          },
+        },
       },
       required: ['question', 'options'],
     },
   },
 };
+/** 提问：主问题加上 more 里的追加问题（最多 4 个）依次弹卡片，一次把答案都交给模型（少一来一回，也少花 token） */
 async function askUserTool(args) {
+  const list = [args, ...(Array.isArray(args.more) ? args.more.slice(0, 3) : [])].filter((q) => q && typeof q === 'object');
+  if (list.length === 1) return askOneQuestion(args);
+  if (runCtx.getStore()?.conv?.scheduleId) return T('askUnattended');
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const q = list[i];
+    const r = await askOneQuestion(q, `${i + 1}/${list.length} · `, true);
+    if (r.bad) {
+      if (i === 0) return T('askBadArgs');
+      continue; // 追加的问题格式不对：跳过这一个
+    }
+    if (r.skipped) {
+      out.push(T('askMultiSkippedRest', { q: String(q.question).slice(0, 120) }));
+      break; // 用户点了跳过：剩下的也不再问
+    }
+    out.push(`${i + 1}. ${String(q.question).trim().slice(0, 120)} → ${r.answer || T('askMultiNoAnswer')}`);
+  }
+  return T('askMultiAnswered', { a: out.join('\n') });
+}
+async function askOneQuestion(args, prefix = '', raw = false) {
   const question = String(args.question || '').trim().slice(0, 300);
   const options = (Array.isArray(args.options) ? args.options : [])
     .map((o) => (typeof o === 'string' ? { label: o } : o))
     .filter((o) => o && String(o.label || '').trim())
     .slice(0, 4)
     .map((o) => ({ label: String(o.label).trim().slice(0, 60), detail: o.detail ? String(o.detail).trim().slice(0, 160) : '' }));
-  if (!question || options.length < 2) return T('askBadArgs');
+  if (!question || options.length < 2) return raw ? { bad: true } : T('askBadArgs');
   const c = runCtx.getStore()?.conv;
   if (c?.scheduleId) return T('askUnattended');
-  const r = await askConfirm({ tool: 'ask_user', title: question, command: options.map((o, i) => `${i + 1}. ${o.label}`).join('\n'), ask: { options, multi: !!args.multi } }, true);
+  const r = await askConfirm({ tool: 'ask_user', title: prefix + question, command: options.map((o, i) => `${i + 1}. ${o.label}`).join('\n'), ask: { options, multi: !!args.multi } }, true);
+  const a = r.ok ? String(r.values?.answer || '').trim().slice(0, 1000) : '';
+  if (raw) return { skipped: !r.ok, answer: a };
   if (!r.ok) return T('askSkipped');
-  const a = String(r.values?.answer || '').trim();
-  return a ? T('askAnswered', { a: a.slice(0, 1000) }) : T('askNoAnswer');
+  return a ? T('askAnswered', { a }) : T('askNoAnswer');
 }
 const PLAN_TOOL = {
   type: 'function',
@@ -5865,6 +5963,7 @@ async function runLoop(settings, c, msgs, userText, signal) {
   } catch {}
   // 记下「这台电脑正在做这个任务」：正常结束会清掉；下次打开还在，说明做到一半软件关了（退出、崩溃、关机）
   c.runningOn = { device: deviceInfo().id, at: Date.now() };
+  setTimeout(syncWorkAwake, 0);
   delete c.interrupted;
   saveConv(c);
   let suggestFrom = null;
@@ -6374,11 +6473,40 @@ function turnOutputs(c, since, extra = [], recent = null) {
 // ---------- 定时任务运行器：每 30 秒检查一次，同一时间只跑一个 ----------
 let scheduledRun = null; // 正在运行的定时任务 { id, title }
 const schedWaiting = new Map(); // id -> 开始等待的时间（主窗口忙时排队）
-function notify(title, body, onClick) {
+function notify(title, body, onClick, kind = 'done') {
   if (!Notification.isSupported()) return;
-  const n = new Notification({ title, body: String(body || '').slice(0, 180), icon: APP_ICON });
+  const s = loadSettings();
+  if (kind === 'ask' ? s.notifyAsk === false : s.notifyDone === false) return;
+  const n = new Notification({ title, body: String(body || '').slice(0, 180), icon: APP_ICON, silent: s.notifySound === false });
   if (onClick) n.on('click', onClick);
   n.show();
+}
+/** 需要用户处理（确认 / 回答）而窗口不在前台：Mac 的 Dock 图标跳一下，Windows 任务栏按钮闪烁，回到窗口就停 */
+function requestAttention() {
+  if (loadSettings().notifyAttention === false || !win || win.isDestroyed()) return;
+  try {
+    if (process.platform === 'darwin') app.dock?.bounce('informational');
+    else {
+      win.flashFrame(true);
+      win.once('focus', () => win && !win.isDestroyed() && win.flashFrame(false));
+    }
+  } catch {}
+}
+/** 界面缩放：设置里改了、窗口重新加载时都要设一次 */
+function applyZoom() {
+  const z = Math.min(1.5, Math.max(0.8, Number(loadSettings().uiZoom) || 1));
+  try {
+    if (win && !win.isDestroyed()) win.webContents.setZoomFactor(z);
+  } catch {}
+}
+/** 开机时启动：只在打包好的软件里设置（开发时注册的会是 electron 本身） */
+function applyLoginItem() {
+  if (!app.isPackaged || !['darwin', 'win32'].includes(process.platform)) return;
+  try {
+    app.setLoginItemSettings({ openAtLogin: !!loadSettings().openAtLogin });
+  } catch (e) {
+    console.warn('[login item]', e.message);
+  }
 }
 async function runSchedule(item, { missedAt } = {}) {
   scheduledRun = { id: item.id, title: item.title };
@@ -6626,6 +6754,10 @@ ipcMain.handle('settings:save', (_e, raw) => {
   setLang(s.language);
   if (touched.some((k) => SYNC_KEYS.includes(k))) schedulePushSettings();
   if (touched.includes('convSync')) s.convSync ? convsync.start() : convsync.reset();
+  if (touched.includes('uiZoom')) applyZoom();
+  if (touched.includes('autoArchiveDays')) setTimeout(autoArchive, 500);
+  if (touched.includes('trayIcon') || touched.includes('language')) applyTray();
+  if (touched.includes('openAtLogin')) applyLoginItem();
   if (touched.includes('remoteEnabled') || touched.includes('remoteKeepAwake') || touched.includes('remoteName')) remoteApply();
   return publicSettings();
 });
@@ -6724,6 +6856,39 @@ function convRename(id, title) {
 }
 // 归档 / 取消归档：只改标记，不动更新时间
 ipcMain.handle('conv:archive', (_e, id, archived) => convArchive(id, archived));
+// 生成文件的保存位置：选一个文件夹（不能是整个用户目录或磁盘根目录，免得 AI 的文件撒得到处都是）；reset 恢复默认
+ipcMain.handle('outputDir:get', () => ({ path: defaultWorkspace(), custom: !!loadSettings().outputDir && defaultWorkspace() !== builtinOutputDir() }));
+ipcMain.handle('outputDir:choose', async (_e, reset) => {
+  const s = loadSettings();
+  if (reset) {
+    delete s.outputDir;
+    saveSettings(s);
+    return { ok: true, path: defaultWorkspace() };
+  }
+  const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'], defaultPath: defaultWorkspace() });
+  if (r.canceled || !r.filePaths[0]) return { ok: false, cancelled: true };
+  const p = path.resolve(r.filePaths[0]);
+  const home = path.resolve(require('os').homedir());
+  if (p === home || p === path.parse(p).root || p === path.resolve(app.getPath('userData'))) return { ok: false, error: T('outputDirTooBroad') };
+  s.outputDir = p;
+  saveSettings(s);
+  return { ok: true, path: p };
+});
+// 不活跃的对话自动归档（设置 → 数据，默认关）：超过 N 天没动过的移到「已归档」，随时可以找回；正在用、正在跑的不动
+function autoArchive() {
+  const days = Number(loadSettings().autoArchiveDays) || 0;
+  if (!days || !currentUser) return;
+  const cutoff = Date.now() - days * 86400000;
+  let n = 0;
+  for (const m of scanConvs()) {
+    if (m.archived || m.id === conv?.id || runs.has(m.id)) continue;
+    const t = new Date(m.updatedAt || 0).getTime() || 0;
+    if (t && t < cutoff && convArchive(m.id, true)) n++;
+  }
+  if (n) send({ type: 'convs-changed', currentId: conv?.id });
+}
+setTimeout(autoArchive, 90 * 1000);
+setInterval(autoArchive, 6 * 3600 * 1000);
 function convArchive(id, archived) {
   if (runs.has(id)) return false;
   flushConvs(id);
@@ -7221,7 +7386,20 @@ ipcMain.handle('canvas:pickMusic', async () => {
   return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
 });
 // 全局快捷键（快捷提问、截图）有没有注册成功：被别的软件占用时设置里提示
-ipcMain.handle('shortcuts:status', () => ({ quick: quickask.shortcutOk(), shot: screenshot.shortcutOk() }));
+ipcMain.handle('shortcuts:status', () => ({ quick: quickask.shortcutOk(), shot: screenshot.shortcutOk(), quickKey: quickask.shortcut(), shotKey: screenshot.shortcut(), quickDefault: quickask.SHORTCUT, shotDefault: screenshot.SHORTCUT }));
+// 改全局快捷键：注册成功才保存；空字符串 = 恢复默认
+ipcMain.handle('shortcuts:set', (_e, which, acc) => {
+  const mod = which === 'shot' ? screenshot : which === 'quick' ? quickask : null;
+  if (!mod) return { ok: false };
+  const key = String(acc || '').slice(0, 60);
+  const r = mod.setShortcut(key);
+  if (r.ok) {
+    const st = loadSettings();
+    st[which === 'shot' ? 'shotShortcut' : 'quickShortcut'] = key === mod.SHORTCUT ? '' : key;
+    saveSettings(st);
+  }
+  return { ...r, key: mod.shortcut() };
+});
 ipcMain.handle('canvas:call', async (_e, method, ...args) => {
   if (!CANVAS_METHODS.has(method)) return { error: 'unknown method' };
   try {
@@ -7361,15 +7539,33 @@ function dirStats(dir) {
   }
   return { count, size };
 }
-ipcMain.handle('data:info', () => ({
+// 可以随时清掉、用到时会自动重新生成的缓存：朗读的语音、读图时转出的图片、解压出来的压缩包、视频检查截图
+const CACHE_DIRS = () => ['tts-cache', 'read-images', 'extracted', 'video-checks'].map((n) => path.join(app.getPath('userData'), n));
+function treeSize(dir, depth = 0) {
+  let n = 0;
+  try {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory() && depth < 6) n += treeSize(p, depth + 1);
+      else if (e.isFile()) n += fs.statSync(p).size;
+    }
+  } catch {}
+  return n;
+}
+ipcMain.handle('data:info', async () => ({
   backups: dirStats(BACKUP_DIR()),
   convs: dirStats(CONV_DIR()),
+  cache: { size: CACHE_DIRS().reduce((n, d) => n + treeSize(d), 0) + (await session.defaultSession.getCacheSize().catch(() => 0)) },
   dataDir: app.getPath('userData'),
   version: updater.currentVersion(),
 }));
 ipcMain.handle('data:clear', (_e, what) => {
   if (isBusy()) return false;
   if (what === 'backups') fs.rmSync(BACKUP_DIR(), { recursive: true, force: true });
+  if (what === 'cache') {
+    for (const d of CACHE_DIRS()) fs.rmSync(d, { recursive: true, force: true });
+    session.defaultSession.clearCache().catch(() => {});
+  }
   if (what === 'history') {
     // 打开了云端同步时，云端的也一起删（否则下次同步又会下载回来）
     if (fs.existsSync(CONV_DIR())) convsync.removed(fs.readdirSync(CONV_DIR()).filter((f) => /^[a-z0-9]+\.json$/.test(f)).map((f) => f.slice(0, -5)));
@@ -7774,6 +7970,17 @@ function remoteApply() {
     keepAwakeId = null;
   }
 }
+// AI 正在干活时不让电脑自动睡眠（屏幕可以照常关）：长任务、定时任务跑到一半睡着就断了。合上笔记本盖子仍会睡眠
+let workAwakeId = null;
+function syncWorkAwake() {
+  const want = runs.size > 0 && loadSettings().keepAwakeWhileWorking !== false;
+  if (want && workAwakeId === null) workAwakeId = powerSaveBlocker.start('prevent-app-suspension');
+  if (!want && workAwakeId !== null) {
+    powerSaveBlocker.stop(workAwakeId);
+    workAwakeId = null;
+  }
+}
+setInterval(syncWorkAwake, 15000);
 const remoteErr = (code) => Object.assign(new Error(code), { code });
 function readConvFile(id) {
   const r = runs.get(id);
@@ -8541,7 +8748,7 @@ async function afterLogin() {
 // 同步到服务器的设置项（API Key、工作目录等只留在本机）。
 // 和安全有关的（审批方式、禁止的命令、命令超时、对话上传）也只留在本机：
 // 不然账号被盗后，别人在另一台设备上把审批改成「全部自动」，这台电脑同步下来就会不经确认执行命令
-const SYNC_KEYS = ['customInstructions', 'temperature', 'maxSteps', 'suggestNext', 'ignoreDirs', 'theme', 'palette', 'fontSize', 'fontFamily', 'language'];
+const SYNC_KEYS = ['replyStyle', 'transcriptView', 'customInstructions', 'temperature', 'maxSteps', 'suggestNext', 'ignoreDirs', 'theme', 'palette', 'fontSize', 'fontFamily', 'language'];
 const token = () => decryptKey(loadSettings().authToken || '');
 
 // ---------- 错误上报（设置里可以关：errorReports=false） ----------
@@ -8886,10 +9093,12 @@ app.whenReady().then(() => {
   browser.init({ window: win, onEvent: send, activeKey: () => conv?.id || '__new', runKey: () => runCtx.getStore()?.conv?.id });
   screenshot.init({
     window: win,
+    shortcut: loadSettings().shotShortcut || undefined,
     onCaptured: (dataUrl) => send({ type: 'screenshot', dataUrl }),
     onDenied: () => send({ type: 'screenshot-denied' }),
   });
   quickask.init({
+    shortcut: loadSettings().quickShortcut || undefined,
     lang: () => lang,
     loggedIn: () => !!currentUser || !!loadSettings().useOwnKey,
     modelLabel: quickModelLabel,
@@ -8919,6 +9128,10 @@ app.whenReady().then(() => {
     pages: { ok: T('mcpAuthOk'), fail: T('mcpAuthFail') },
   });
   applyMcp();
+  win.webContents.on('did-finish-load', applyZoom); // 界面崩溃自动重载后也保持缩放
+  hookCloseToTray();
+  applyTray();
+  applyLoginItem();
   win.webContents.once('did-finish-load', () => {
     updater.markBootOk(); // 补丁能正常打开窗口，清零启动失败计数
     setTimeout(() => gpuGuard.ok(), 3000); // 显示后几秒没崩才算显卡没问题
@@ -8987,6 +9200,61 @@ async function ensureUiFont() {
 }
 ipcMain.handle('font:ui', () => uiFontUrl());
 app.on('window-all-closed', () => app.quit());
+// ---------- 菜单栏 / 托盘图标：打开后点窗口的关闭只是藏起来，软件在后台待命（定时任务、手机远程照常） ----------
+let tray = null;
+let quitting = false;
+app.on('before-quit', () => (quitting = true));
+app.on('activate', () => showMainWindow());
+function showMainWindow() {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+function trayMenu() {
+  return Menu.buildFromTemplate([
+    { label: T('trayOpen'), click: showMainWindow },
+    { label: T('trayNewChat'), click: () => (showMainWindow(), send({ type: 'new-chat' })) },
+    { label: T('trayQuick'), click: () => quickask.toggle() },
+    { label: T('trayShot'), click: () => screenshot.start() },
+    { type: 'separator' },
+    { label: T('trayQuit'), click: () => app.quit() },
+  ]);
+}
+function applyTray() {
+  const on = !!loadSettings().trayIcon;
+  if (!on && tray) {
+    tray.destroy();
+    tray = null;
+  }
+  if (!on || tray) return tray?.setContextMenu(trayMenu());
+  try {
+    let img = nativeImage.createFromPath(APP_ICON).resize({ width: process.platform === 'darwin' ? 18 : 16 });
+    tray = new Tray(img);
+    tray.setToolTip('Shuttle');
+    tray.setContextMenu(trayMenu());
+    if (process.platform !== 'darwin') tray.on('click', showMainWindow); // Windows：左键点图标直接打开
+  } catch (e) {
+    console.warn('[tray]', e.message);
+    tray = null;
+  }
+}
+let trayHintShown = false;
+function hookCloseToTray() {
+  win.on('close', (e) => {
+    if (quitting || !tray) return;
+    e.preventDefault();
+    win.hide();
+    // 第一次关窗口：告诉用户软件还在后台（不然以为退出了，或者找不到在哪）
+    if (!trayHintShown && !loadSettings().trayHintShown) {
+      trayHintShown = true;
+      const st = loadSettings();
+      st.trayHintShown = true;
+      saveSettings(st);
+      notify(T('trayHintTitle'), T(process.platform === 'darwin' ? 'trayHintMac' : 'trayHintWin'));
+    }
+  });
+}
 app.on('before-quit', () => {
   flushConvs(); // 还没写盘的对话先写掉
   // 告诉服务端这台电脑下线了（尽力而为，不等结果）
