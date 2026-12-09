@@ -264,6 +264,11 @@ async function run(opts) {
   const claude = r.output === 'claude-stream';
   // 等用户在卡片上点同意 / 回答问题可能要好几分钟：MCP 工具调用别超时
   if (claude && opts.bridgeInfo) env.MCP_TOOL_TIMEOUT = String(30 * 60 * 1000);
+  // 外援自己跑的单条命令最多 10 分钟（默认 2 分钟太短，装依赖、编译常常超过；上限防止卡住的命令拖到总超时）
+  if (claude) {
+    env.BASH_DEFAULT_TIMEOUT_MS ||= String(10 * 60 * 1000);
+    env.BASH_MAX_TIMEOUT_MS ||= String(10 * 60 * 1000);
+  }
   const cwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : os.homedir();
   const lastFile = r.output === 'codex' ? path.join(os.tmpdir(), `shuttle-codex-${process.pid}-${Date.now()}.txt`) : null;
   const tpl = opts.allowEdits && r.editArgs ? r.editArgs : r.args;

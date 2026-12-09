@@ -50,6 +50,55 @@ function setLang(l) {
 // 开发/测试时可用环境变量指定独立的数据目录
 if (process.env.AGENT_USER_DATA) app.setPath('userData', process.env.AGENT_USER_DATA);
 
+// 显卡驱动有问题的电脑（多见于 Windows 旧显卡 / 远程桌面）：一开窗口就崩，界面崩溃后自动重载也救不回来。
+// 每次启动先记一笔，窗口正常显示后清掉；连续 2 次没能正常显示，就关掉硬件加速（用 CPU 画界面，慢一点但能用）。
+// 关掉 14 天后再试一次显卡，驱动更新了就恢复。Mac 不需要。
+const gpuGuard = (() => {
+  if (process.platform === 'darwin') return { ok() {}, crashed() {} };
+  const dir = app.getPath('userData');
+  const bootFile = path.join(dir, 'boot-pending.json');
+  const offFile = path.join(dir, 'gpu-off.json');
+  const read = (f) => {
+    try {
+      return JSON.parse(fs.readFileSync(f, 'utf8'));
+    } catch {
+      return null;
+    }
+  };
+  const write = (f, v) => {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(f, JSON.stringify(v));
+    } catch {}
+  };
+  const off = read(offFile);
+  let disabled = false;
+  if (off && Date.now() - (off.at || 0) < 14 * 86400000) disabled = true;
+  else {
+    const n = (read(bootFile)?.n || 0) + 1;
+    if (n >= 3) {
+      // 前 2 次启动都没能显示窗口
+      write(offFile, { at: Date.now(), why: 'boot' });
+      disabled = true;
+    } else write(bootFile, { n, at: Date.now() });
+  }
+  if (disabled) app.disableHardwareAcceleration();
+  let gpuCrashes = 0;
+  return {
+    disabled,
+    // 窗口已经正常显示
+    ok() {
+      try {
+        fs.rmSync(bootFile, { force: true });
+      } catch {}
+    },
+    // 显卡进程在使用中反复崩溃：下次启动直接用 CPU 画
+    crashed() {
+      if (!disabled && ++gpuCrashes >= 3) write(offFile, { at: Date.now(), why: 'gpu-crash' });
+    },
+  };
+})();
+
 // 应用改名（AI 本地助手 → Shuttle）后数据目录也变了：新目录还没有数据时，把旧目录的设置、对话、备份搬过来。
 // 注意：登录凭证和 API Key 是用系统钥匙串按应用名加密的，改名后解不开，用户需要重新登录、重新填自己的 Key。
 (function migrateOldUserData() {
@@ -2136,9 +2185,12 @@ const EXPERT_SESSION_TTL = 12 * 3600 * 1000;
  * 外援要做需要同意的事（Claude Code 通过 --permission-prompt-tool 来问）：和 Shuttle 自己执行命令用同一套规则
  * （审批设置、「以后不再询问」、危险命令每次都问），其余操作弹一张卡片
  */
+const LONG_RUNNING_RE = /(^|[\s;&|(])(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|watch)\b|\b(vite|nodemon|live-server|http-server)(\s|$)(?!.*\bbuild\b)|\bnext\s+(dev|start)\b|\bnuxt\s+dev\b|\bng\s+serve\b|\bwebpack\s+serve\b|\bpython3?\s+-m\s+http\.server\b|\bmanage\.py\s+runserver\b|\bflask\s+run\b|\buvicorn\b|\bcargo\s+watch\b|\bdocker(-compose|\s+compose)\s+up\b(?!.*\s-d\b)|\btail\s+-f\b|\s--watch\b|\s-w(\s|$)/i;
 async function expertApprove(c, ex, tool, input) {
   if (/^(Bash|PowerShell)$/.test(tool)) {
     const cmd = String(input.command || '');
+    // 开发服务器、监听模式不会自己结束：外援会一直等到超时。直接拒绝，让它改用构建 / 测试验证（后台运行的另当别论）
+    if (!input.run_in_background && LONG_RUNNING_RE.test(cmd)) return { allow: false, message: T('expertNoDevServer') };
     const why = await confirmCommand('run_command', cmd, 'confirmExpertCmd', cmd, c.workspace || '');
     return why ? { allow: false, message: why } : { allow: true };
   }
@@ -8531,6 +8583,7 @@ app.on('render-process-gone', (_e, wc, d) => {
 let rendererRecover = [];
 app.on('child-process-gone', (_e, d) => {
   if (d.reason === 'clean-exit' || d.reason === 'killed') return;
+  if (d.type === 'GPU') gpuGuard.crashed();
   errlog.report('crash', { message: `${d.type} gone: ${d.reason} (exit ${d.exitCode})` }, { name: d.name || d.serviceName });
 });
 ipcMain.on('errlog:report', (_e, p) => {
@@ -8868,6 +8921,8 @@ app.whenReady().then(() => {
   applyMcp();
   win.webContents.once('did-finish-load', () => {
     updater.markBootOk(); // 补丁能正常打开窗口，清零启动失败计数
+    setTimeout(() => gpuGuard.ok(), 3000); // 显示后几秒没崩才算显卡没问题
+    app.once('before-quit', () => gpuGuard.ok()); // 窗口显示过、用户自己很快退出的，也不算
     scheduleUpdateChecks();
     // 老版本装的没有自带字体：一启动就在后台下载（只下一次）
     ensureUiFont().catch((e) => console.warn('[font]', e.message));

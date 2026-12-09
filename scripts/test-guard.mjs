@@ -57,4 +57,29 @@ let st = false;
 for (let i = 0; i < 6; i++) { g.onTool('run_command', '{"cmd":"x"}', 'same'); st = g.onStep().stop || st; }
 ok(st, '同一调用一直重复 → stop');
 
+// 改过文件之后一直试命令、多数失败、不再改文件 → loopNoChange，再继续 → stop
+g = createGuard({ workspace: true, agentMode: true });
+g.onTool('edit_file', '{"path":"a.js"}', '已修改 a.js', { path: 'a.js' }); g.onStep();
+let hints = [], stopped = -1;
+for (let i = 1; i <= 16; i++) { g.onTool('run_command', `{"cmd":"try${i}"}`, `out${i}\n[退出码 1]`); const o = g.onStep(); if (o.hint) hints.push(i + ':' + o.hint); if (o.stop && stopped < 0) stopped = i; }
+ok(hints.join(',') === '8:loopNoChange', '改完文件后连续失败 8 步 → loopNoChange ' + hints.join(','));
+ok(stopped === 14, '再继续到第 14 步 → stop（' + stopped + '）');
+// 中间又改了文件：重新计数
+g = createGuard({ workspace: true, agentMode: true });
+g.onTool('write_file', '{"path":"a.js"}', '已写入', { path: 'a.js' }); g.onStep();
+hints = [];
+for (let i = 1; i <= 12; i++) { if (i === 6) g.onTool('edit_file', '{"path":"a.js"}', '已修改', { path: 'a.js' }); g.onTool('run_command', `{"cmd":"t${i}"}`, `o${i}\n[退出码 1]`); const o = g.onStep(); if (o.hint) hints.push(i + ':' + o.hint); }
+ok(!hints.length, '中间改过文件：不提示 ' + hints.join(','));
+// 没改过文件（看代码、回答问题）：读很多步、命令失败都不算
+g = createGuard({ workspace: true, agentMode: true });
+hints = [];
+for (let i = 1; i <= 20; i++) { g.onTool('run_command', `{"cmd":"grep ${i}"}`, `r${i}\n[退出码 1]`); const o = g.onStep(); if (o.hint) hints.push(i + ':' + o.hint); }
+ok(!hints.length, '没改过文件：不提示 ' + hints.join(','));
+// 改完文件后一路成功（装依赖、构建、提交）：不算卡住
+g = createGuard({ workspace: true, agentMode: true });
+g.onTool('edit_file', '{"path":"a.js"}', '已修改', { path: 'a.js' }); g.onStep();
+hints = [];
+for (let i = 1; i <= 12; i++) { g.onTool('run_command', `{"cmd":"ok${i}"}`, `fine ${i}`); const o = g.onStep(); if (o.hint) hints.push(i + ':' + o.hint); }
+ok(!hints.length, '改完后命令都成功：不提示 ' + hints.join(','));
+
 process.exit(fail ? 1 : 0);
