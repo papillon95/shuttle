@@ -34,6 +34,7 @@ const memory = require('./memory');
 const quickask = require('./quickask');
 const screenshot = require('./screenshot');
 const allowRules = require('./allow');
+const expertBridge = require('./expert-bridge');
 const { allowKey, commandAllowed } = allowRules;
 const { t } = require('./i18n');
 
@@ -719,7 +720,7 @@ function projectMapSection(ws) {
 
 /** 任务清单：多步骤任务先列计划，做一步勾一步（界面上显示成清单卡片） */
 // ---------- 方案模式：先只查看、写出方案，用户确认后再动手 ----------
-const PLAN_MODE_TOOLS = new Set(['ask_user', 'read_file', 'list_dir', 'search', 'find_files', 'explore', 'browser_open', 'browser_read', 'browser_scroll', 'browser_back', 'load_skill', 'command_output', 'read_terminal']);
+const PLAN_MODE_TOOLS = new Set(['ask_user', 'read_file', 'list_dir', 'search', 'find_files', 'explore', 'browser_open', 'browser_read', 'browser_check', 'browser_scroll', 'browser_back', 'load_skill', 'command_output', 'read_terminal']);
 function planModeSection() {
   if (lang === 'en') {
     return `
@@ -974,7 +975,7 @@ Rules:
    Never put real passwords, keys or tokens into files you write (documents, prompts meant for other people or AIs, scripts, configs), including ones the user gave you in the chat: use placeholders (e.g. <DB password>) or environment variables (os.environ["DB_PASSWORD"] in scripts, $DB_PASSWORD in commands), and use request_secret only when you really need the real value to run something the user asked you to run (if they only asked you to write a script or document, do not pop it up just to test). Do not repeat passwords in your replies either.
    When the user asks where a file is ("文件在哪", "放哪了"), answer in the reply with its full path (it becomes a clickable link the user can open or reveal); do not just open Finder/Explorer or run open/start commands instead of answering; if you are not sure where it is, look it up with find_files in the working folder and linked folders before saying it cannot be found. Never paste a whole file into the reply instead of giving the file.
 7. There is a built-in browser on the right (the browser_* tools; the user can see it). Use it on your own whenever it helps you get the job right, without waiting to be asked:
-   - After building or changing a web page or front-end code, open it and check that it displays correctly and has no errors ("Page problems" in the result lists console errors, failed resources, broken images and content wider than the screen). Fix what you find and check again before telling the user it is done. Writing an .html file opens a preview automatically and edits refresh it.
+   - After building or changing a web page or front-end code, open it and check that it displays correctly and has no errors ("Page problems" in the result lists console errors, failed resources, broken images and content wider than the screen). Fix what you find and check again before telling the user it is done. Before you say a page is done, run browser_check once (desktop, tablet and phone widths); fix what it reports and re-check, at most 2 more times; if something is still wrong, or it lists things it could not check, tell the user plainly instead of calling it done. Writing an .html file opens a preview automatically and edits refresh it.
    - If the project has a local dev server (e.g. localhost:3000), open it to verify your changes.
    - When unsure about an error, a library or API, or anything that needs current information, look up the official docs or search instead of guessing.
    - When the user's question is about a website or page, open it and read the actual content before answering.
@@ -1006,7 +1007,7 @@ ${identityLine()}
    写进文件的内容（文档、交给别人或别的 AI 的提示词、脚本、配置）里一律不要出现真实的密码、密钥、Token，用户在对话里给过的也一样：用占位符（如 <数据库密码>）或环境变量（脚本里读 os.environ["DB_PASSWORD"]，命令里用 $DB_PASSWORD），用户要你实际运行、必须用真实值时才用 request_secret 让用户在安全输入框里填（用户只让写脚本 / 文档时，不要为了自测弹框要密码）。回答里也不要原样复述密码。
    用户问文件在哪、要你之前做好的文件时，直接在回答里写出文件的完整路径（界面上会变成能点开的链接，用户可以打开或在文件夹里显示）；不要只帮他打开访达 / 资源管理器、执行 open 之类的命令来代替回答；记不清在哪就先用 find_files 按文件名在工作文件夹和关联的文件夹里找，确实找不到再说明。不要把整份文件内容贴进回答来代替文件。
 7. 右侧有内置浏览器（browser_ 开头的工具，用户看得见）。只要它能帮你把事情做对，就主动用，不用等用户提：
-   - 做完或修改了网页、前端页面后，自己打开检查：显示是否正常、有没有报错（读取结果里的「页面问题」会列出控制台报错、加载失败的资源、显示不出的图片、超出屏幕的内容）。有问题就修好再检查一遍，确认没问题再告诉用户。写 .html 文件会自动打开预览，改了会自动刷新。
+   - 做完或修改了网页、前端页面后，自己打开检查：显示是否正常、有没有报错（读取结果里的「页面问题」会列出控制台报错、加载失败的资源、显示不出的图片、超出屏幕的内容）。有问题就修好再检查一遍，确认没问题再告诉用户。说网页做好之前，用 browser_check 检查一次（电脑、平板、手机三种宽度）；有问题修好再查，最多再查 2 次；还有问题、或它列出没检查到的地方，如实告诉用户，不要说已经做好。写 .html 文件会自动打开预览，改了会自动刷新。
    - 项目有本地开发服务器（如 localhost:3000）时，直接打开它验证改动。
    - 遇到拿不准的报错、库和接口的用法、需要最新信息时，上网查官方文档或搜索确认，不要凭记忆猜。
    - 用户的问题和某个网站、网页有关时，打开看实际内容再回答。
@@ -2083,10 +2084,10 @@ function expertToolDef() {
     },
   };
 }
-/** 对话转成给外援看的文字（只取最近一段，最多 maxChars 字） */
-function convTranscript(c, maxChars = 16000) {
+/** 对话转成给外援看的文字（只取最近一段，最多 maxChars 字）；from：从第几条消息开始（接着上次的会话时只给新的部分） */
+function convTranscript(c, maxChars = 16000, from = 0) {
   const lines = [];
-  for (const m of c.messages) {
+  for (const m of c.messages.slice(from)) {
     if (m.role === 'system' || m.expertAsk) continue;
     if (m.role === 'user') {
       const text = m.attachments ? m.userText || '' : typeof m.content === 'string' ? m.content : (m.content || []).filter((p) => p.type === 'text').map((p) => p.text).join('\n');
@@ -2101,35 +2102,90 @@ function convTranscript(c, maxChars = 16000) {
   if (out.length > maxChars) out = '……（前面省略）\n' + out.slice(-maxChars);
   return out;
 }
-function expertPrompt(c, question, allowEdits) {
+function expertPrompt(c, question, allowEdits, from = -1) {
   const rule = allowEdits ? T('expertRuleEdit') : T('expertRuleReadonly');
+  // 接着上次的会话：外援记得之前的对话和读过的文件，只补上它没看到的新消息
+  if (from >= 0) return T('expertPromptResume', { rule, history: convTranscript(c, 16000, from) || '-', question });
   return T('expertPrompt', { ws: c.workspace || T('noFolderShortForExpert'), rule, history: convTranscript(c) || '-', question });
+}
+/** 套餐额度什么时候恢复：今天 15:30 / 明天 09:00 / 12月20日 09:00 */
+function resetWhen(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const hm = d.toLocaleTimeString(lang === 'en' ? 'en-US' : 'zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  const day = (x) => new Date(x).toDateString();
+  if (day(ms) === day(Date.now())) return T('whenToday', { t: hm });
+  if (day(ms) === day(Date.now() + 86400000)) return T('whenTomorrow', { t: hm });
+  return T('whenDate', { m: d.getMonth() + 1, d: d.getDate(), t: hm });
 }
 const expertCanEdit = (ex) => !!(loadSettings().expertAllowEdits && ex.canEdit);
 function expertErrorText(ex, r) {
   if (r.notLoggedIn) return T(ex.login ? 'expertNotLoggedIn' : 'expertNotLoggedInCustom', { name: ex.name, cmd: ex.login, detail: r.detail || '' });
   if (r.error === 'timeout') return T('expertTimeout', { name: ex.name });
+  if (r.error === 'usage_limit') {
+    const kind = /five|5/.test(r.limit?.type || '') ? T('limitFiveHour') : /seven|week/.test(r.limit?.type || '') ? T('limitWeekly') : '';
+    const when = resetWhen(r.limit?.resetsAt);
+    return T('expertUsageLimit', { name: ex.name, kind, when: when ? T('limitResetsAt', { when }) : T('limitResetsLater') });
+  }
   if (r.error === 'aborted') return T('stopped');
   return T('expertFailed', { name: ex.name, err: r.error });
+}
+// 外援（Claude Code）的会话接着用多久：超过就重新开（太久的会话又长又旧）
+const EXPERT_SESSION_TTL = 12 * 3600 * 1000;
+/**
+ * 外援要做需要同意的事（Claude Code 通过 --permission-prompt-tool 来问）：和 Shuttle 自己执行命令用同一套规则
+ * （审批设置、「以后不再询问」、危险命令每次都问），其余操作弹一张卡片
+ */
+async function expertApprove(c, ex, tool, input) {
+  if (/^(Bash|PowerShell)$/.test(tool)) {
+    const cmd = String(input.command || '');
+    const why = await confirmCommand('run_command', cmd, 'confirmExpertCmd', cmd, c.workspace || '');
+    return why ? { allow: false, message: why } : { allow: true };
+  }
+  // 只读、查资料、分派子任务（子任务里的操作同样会来问）：直接放行
+  if (/^(Read|Glob|Grep|LS|NotebookRead|WebFetch|WebSearch|TodoWrite|Task|Agent)$/.test(tool)) return { allow: true };
+  // 其他：改工作文件夹外的文件、用户自己给 Claude Code 配的 MCP 工具……
+  const p = input.file_path || input.notebook_path || input.path || '';
+  const ok = await askConfirm({ tool: 'ask_expert', title: T('confirmExpertAction', { name: ex.name, tool }), command: p ? String(p) : JSON.stringify(input).slice(0, 1500) });
+  return ok ? { allow: true } : { allow: false, message: T('rejectedExpertAction') };
 }
 /** 运行外援，进度用 status 事件显示；返回 { ok, text, error } */
 async function runExpert(c, ex, question, signal) {
   const recipe = recipeOf(ex);
   if (!recipe) return { ok: false, error: T('expertNone') };
   const edits = expertCanEdit(ex);
+  const isClaude = !ex.custom && ex.id === 'claude';
+  const store = runCtx.getStore() || { conv: c };
+  // 同一个对话、同一个文件夹里再问 Claude Code：接着上次的会话（它不用重新读一遍代码，快、也省用户自己的额度）
+  const prev = isClaude ? c.expertSessions?.[ex.id] : null;
+  let resume = prev && prev.ws === (c.workspace || '') && Date.now() - prev.at < EXPERT_SESSION_TTL ? prev : null;
+  // 提问、要同意的操作接回 Shuttle 的卡片（只对 Claude Code；开不起来就按原来的方式跑）
+  let br = null;
+  if (isClaude) {
+    try {
+      br = await expertBridge.open({
+        approve: (tool, input) => runCtx.run(store, () => expertApprove(c, ex, tool, input)),
+        ask: (args) => runCtx.run(store, () => askUserTool(args)),
+      });
+    } catch (e) {
+      console.warn('[expert bridge]', e.message);
+    }
+  }
   const t0 = Date.now();
   let last = T('expertWorking', { name: ex.name });
   const tick = () => send({ type: 'status', text: `${last}（${Math.round((Date.now() - t0) / 1000)}s）` });
   const timer = setInterval(tick, 1000);
   tick();
   try {
-    const r = await experts.run({
+    const call = () => experts.run({
       recipe,
       bin: ex.path,
-      prompt: expertPrompt(c, question, edits),
+      prompt: expertPrompt(c, question, edits, resume ? resume.n : -1),
       cwd: c.workspace,
       allowEdits: edits,
       signal,
+      resume: resume?.id,
+      bridgeInfo: br,
       onStatus: (st) => {
         if (st.kind === 'tool') {
           // 路径显示成相对工作文件夹的，太长的留头尾
@@ -2142,10 +2198,18 @@ async function runExpert(c, ex, question, signal) {
         tick();
       },
     });
+    let r = await call();
+    // 上次的会话用不了了（换了电脑、被清理、太长）：重新开一个，把完整的对话再给它
+    if (!r.ok && r.error === 'session_missing') {
+      resume = null;
+      r = await call();
+    }
+    if (isClaude && r.sessionId) (c.expertSessions ||= {})[ex.id] = { id: r.sessionId, ws: c.workspace || '', n: c.messages.length, at: Date.now() };
     if (r.ok) return r;
-    return { ok: false, error: expertErrorText(ex, r), aborted: r.error === 'aborted', notLoggedIn: !!r.notLoggedIn };
+    return { ok: false, error: expertErrorText(ex, r), aborted: r.error === 'aborted', notLoggedIn: !!r.notLoggedIn, usageLimit: r.error === 'usage_limit' };
   } finally {
     clearInterval(timer);
+    br?.close();
   }
 }
 const expertConfirmTitle = (ex) => T(expertCanEdit(ex) ? 'confirmExpertEdit' : ex.readOnly === true ? 'confirmExpert' : 'confirmExpertUnknown', { name: ex.name });
@@ -2318,6 +2382,15 @@ ipcMain.handle('experts:check', async (_e, id, force) => {
   await refreshExperts();
   const ex = expertsAvail.find((x) => x.id === id);
   if (!ex) return { ok: false, error: T('chatExpertGone', { name: expertName(id) }) };
+  // Claude Code 能直接查登录状态：不用真的问一个问题（快，也不花用户的额度）；老版本没有这个命令再走原来的办法
+  if (!ex.custom && ex.id === 'claude') {
+    const a = await experts.claudeAuthStatus(ex.path);
+    if (a) {
+      const h = a.loggedIn ? { ok: true } : { ok: false, error: expertErrorText(ex, { notLoggedIn: true }), notLoggedIn: true, login: ex.login || '' };
+      expertHealth.set(id, h);
+      return h;
+    }
+  }
   const r = await experts.run({ recipe: recipeOf(ex), bin: ex.path, prompt: T('expertTestPrompt'), cwd: require('os').tmpdir(), allowEdits: false, timeout: 120000 });
   const h = r.ok ? { ok: true } : { ok: false, error: expertErrorText(ex, r), notLoggedIn: !!r.notLoggedIn, login: ex.login || '' };
   // 超时、网络之类的偶发问题不记下来，下次再查
@@ -3716,6 +3789,11 @@ const BROWSER_TOOLS = [
     },
   },
   {
+    name: 'browser_check',
+    description: '在电脑（1440px）、平板（768px）、手机（390px）三种宽度下检查内置浏览器当前打开的页面：每种宽度查内容横向超出、图片显示不出、空白页，手机上再查字太小、按钮太小，并截第一屏给你看。做完或改完网页、告诉用户做好了之前用一次。只查排版，不会点按钮、填表单。先用 browser_open 打开页面。',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
     name: 'browser_open',
     description: '在 Shuttle 右侧的内置浏览器里打开网址（也可以直接给搜索关键词，或工作文件夹里的本地网页路径，如 index.html）。返回页面标题、地址、可操作元素列表（[编号]）和正文。需要上网查最新信息、操作网页时使用。'
       + '搜索时按内容选 site：一般信息用 baidu；真实用户经验、种草、探店、攻略用 xiaohongshu；观点、问答、深度分析用 zhihu；视频教程用 bilibili；热点、舆论用 weibo；英文或技术资料用 bing。'
@@ -3912,6 +3990,41 @@ async function browserTool(name, args, root, callId) {
         } catch (e) {
           return T(e.message === 'keychain_denied' ? 'ckKeychainDenied' : 'ckFailed', { site, err: e.message });
         }
+      }
+      case 'browser_check': {
+        const r = await browser.checkWidths();
+        const c = runCtx.getStore()?.conv;
+        const dir = path.join(scratchDir(c, true) || require('os').tmpdir(), 'page-check');
+        fs.mkdirSync(dir, { recursive: true });
+        const stamp = Date.now().toString(36);
+        const label = (x) => T(x.mobile ? 'checkPhone' : x.width < 1000 ? 'checkTablet' : 'checkDesktop');
+        const lines = [T('checkHead', { n: r.results.length, title: r.title || r.url })];
+        const shots = [];
+        let bad = 0;
+        for (const x of r.results) {
+          if (x.error) {
+            bad++;
+            lines.push(T('checkRowSkip', { label: label(x), w: x.width, err: x.error }));
+            continue;
+          }
+          const file = path.join(dir, `${stamp}-${x.width}.jpg`);
+          fs.writeFileSync(file, x.image);
+          shots.push({ w: x.width, file });
+          if (x.problems.length) bad++;
+          lines.push(x.problems.length ? T('checkRowBad', { label: label(x), w: x.width }) + '\n' + x.problems.map((p) => '  · ' + p).join('\n') : T('checkRowOk', { label: label(x), w: x.width }));
+        }
+        if (r.issues.length) {
+          bad++;
+          lines.push(T('checkPageIssues') + '\n' + r.issues.slice(0, 12).map((p) => '  · ' + p).join('\n'));
+        }
+        lines.push(bad ? T('checkFixHint') : T('checkAllOk'));
+        lines.push(T('checkNotCovered'));
+        lines.push(...shots.map((s) => T('checkShotLine', { w: s.w, path: s.file })));
+        if (callId) {
+          for (const s of shots) send({ type: 'image', callId, path: s.file, multi: shots.length > 1 });
+          if (shots.length && currentModelSeesImages(loadSettings())) toolImages.set(callId, shots.map((s) => s.file));
+        }
+        return lines.join('\n');
       }
       case 'browser_capture': {
         const pdf = args.format === 'pdf';
@@ -5629,9 +5742,13 @@ async function runDirectExpert(c, ex, question, signal) {
   try {
     send({ type: 'expert-start', name: ex.name, id: ex.id, direct: true });
     // 对话记录里不含刚发的这条（它单独作为「需要你回答的问题」）
-    const r = await runExpert({ ...c, messages: c.messages.slice(0, -1) }, ex, question || '-', signal);
+    const view = { ...c, messages: c.messages.slice(0, -1) };
+    const r = await runExpert(view, ex, question || '-', signal);
+    if (view.expertSessions) c.expertSessions = view.expertSessions;
     if (r.ok) {
       c.messages.push({ role: 'assistant', content: r.text, expert: ex.id, ...(r.model ? { expertModel: r.model } : {}) });
+      // 这条回答就是外援自己说的，下次接着会话时不用再告诉它
+      if (c.expertSessions?.[ex.id]) c.expertSessions[ex.id].n = c.messages.length;
       send({ type: 'assistant-start', expert: ex.name + (r.model ? `（${r.model}）` : '') });
       send({ type: 'assistant-delta', text: r.text });
       send({ type: 'assistant-end' });
@@ -5645,6 +5762,8 @@ async function runDirectExpert(c, ex, question, signal) {
     saveConv(c);
   } finally {
     runs.delete(c.id);
+    // 外援还在等用户同意 / 回答时被停止：这些卡片作废
+    for (const [id, cid] of confirmConv) if (cid === c.id) (pendingConfirms.get(id)?.(false), pendingConfirms.delete(id), confirmConv.delete(id));
     convsync.changed(c.id);
     send({ type: 'done', failed, stopped: signal.aborted });
   }
@@ -5692,6 +5811,10 @@ async function runLoop(settings, c, msgs, userText, signal) {
   try {
     scratchDir(c, true);
   } catch {}
+  // 记下「这台电脑正在做这个任务」：正常结束会清掉；下次打开还在，说明做到一半软件关了（退出、崩溃、关机）
+  c.runningOn = { device: deviceInfo().id, at: Date.now() };
+  delete c.interrupted;
+  saveConv(c);
   let suggestFrom = null;
   let failed = false;
   // 一开始就接收插话（先排队）：下面准备项目信息、Git 状态最多要几秒，这期间插的话不能被拒收
@@ -6042,6 +6165,8 @@ async function runLoop(settings, c, msgs, userText, signal) {
   } finally {
     const r = runs.get(c.id);
     runs.delete(c.id);
+    delete c.runningOn;
+    saveConv(c);
     convsync.changed(c.id);
     autoStopRecording(c.id);
     // 这个对话的待确认都作废
@@ -6650,7 +6775,27 @@ ipcMain.handle('conv:open', (_e, id) => {
       saveSettings(s);
     } else return { ...c, messages: attachments.mapMessages(c.messages, attachments.toFileUrl), cpOrdinals: cpVisList(c), workspaceMissing: true };
   }
-  return { ...c, messages: attachments.mapMessages(c.messages, attachments.toFileUrl), cpOrdinals: cpVisList(c) };
+  return { ...c, messages: attachments.mapMessages(c.messages, attachments.toFileUrl), cpOrdinals: cpVisList(c), interrupted: wasInterrupted(c) };
+});
+/** 这个对话上次在这台电脑上做到一半就断了（同步自别的电脑的不算：那边可能还在做） */
+function wasInterrupted(c) {
+  return !!c?.runningOn && !runs.has(c.id) && c.runningOn.device === deviceInfo().id && !c.scheduleId;
+}
+ipcMain.handle('conv:dismissInterrupted', (_e, id) => {
+  if (runs.has(id)) return false;
+  flushConvs(id);
+  const file = path.join(CONV_DIR(), String(id).replace(/[^a-z0-9]/gi, '') + '.json');
+  try {
+    const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!c.runningOn) return true;
+    delete c.runningOn;
+    if (conv?.id === c.id) delete conv.runningOn;
+    writeConvFile(file, c);
+    convsync.changed(c.id);
+    return true;
+  } catch {
+    return false;
+  }
 });
 // 导出为 Markdown：用户说的、AI 答的、用了哪些工具（只列名字和要点，不带大段结果）
 function convMarkdown(c) {
@@ -6768,7 +6913,7 @@ ipcMain.handle('conv:compact', async () => {
     return await compactConv(conv);
   } catch (e) {
     console.warn('[compact]', e.message);
-    return { ok: false, reason: 'failed' };
+    return { ok: false, reason: 'failed', error: String(e.message || '').slice(0, 200) };
   }
 });
 ipcMain.handle('conv:context', () => ctxView(conv));

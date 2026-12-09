@@ -256,6 +256,17 @@ input, select { background: var(--panel); border: 1px solid var(--border); borde
 .tool .tool-diff { margin: 0 10px 10px; max-height: 360px; background: var(--panel); }
 .tool.has-diff[open] { width: auto; }
 .tool .dstat { flex: none; font: 600 12px var(--mono); }
+.tool-group { border: 1px solid var(--border); border-radius: 10px; margin: 0 0 8px; background: var(--tool-bg); font-size: 12.5px; max-width: 100%; }
+.tool-group > summary { padding: 5px 12px; cursor: pointer; list-style: none; display: flex; gap: 8px; align-items: center; min-width: 0; color: var(--text-soft); }
+.tool-group > summary::-webkit-details-marker { display: none; }
+.tool-group > summary:hover { color: var(--text); }
+.tool-group > summary .st { font-size: 12px; width: 14px; text-align: center; flex: none; }
+.tool-group > summary .name { font-weight: 600; flex: none; }
+.tool-group > summary .arg { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.tool-group > summary::after { content: '›'; color: var(--muted); flex: none; transition: transform .15s; }
+.tool-group[open] > summary::after { transform: rotate(90deg); }
+.tool-group .tg-body { padding: 2px 8px 2px; }
+.tool-group .tg-body > .tool { margin: 0 0 6px; background: var(--panel); }
 .tool .dstat .a { color: var(--add-text); font-weight: 600; }
 .tool .dstat .d { color: var(--del-text); font-weight: 600; }
 .cursor { display: inline-block; width: 7px; height: 1em; background: var(--accent); vertical-align: text-bottom; margin-left: 2px; animation: blink 1s infinite; }
@@ -1447,8 +1458,10 @@ body:not(.busy) .plan-dock li.in_progress i { border-right-color: var(--accent);
 .undo-bar svg { flex: none; color: var(--accent); }
 .undo-bar .ub-text { flex: 1; min-width: 0; color: var(--text); }
 .undo-bar .ub-text small { display: block; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.interrupt-bar { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.interrupt-bar .ub-text small { white-space: normal; }
 .msg.note.undo-note { color: var(--muted); font-size: 12.5px; }
-.notice-line .continue-btn { margin-left: 10px; padding: 3px 14px; font-size: 12.5px; vertical-align: middle; }
+.notice-line .continue-btn, .msg.error .continue-btn { margin-left: 10px; padding: 3px 14px; font-size: 12.5px; vertical-align: middle; }
 .empty-notes { margin-top: 14px; font-size: 13px; display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .empty-notes a { color: var(--accent); cursor: pointer; }
 .empty-notes .hint { font-size: 12px; }

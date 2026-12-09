@@ -685,6 +685,80 @@ async function screenshot() {
   return 'data:image/jpeg;base64,' + scaled.toJPEG(70).toString('base64');
 }
 
+// 多种宽度下的页面体检：只查和宽度有关的问题（横向超出、图片坏、空白、手机上字太小、按钮太小）
+const WIDTH_CHECK_JS = (mobile) => `(() => {
+  // 手机模式下内容超宽时浏览器会自动缩小，innerWidth 跟着变大；按布局宽度（clientWidth）算才查得出来
+  const vw = document.documentElement.clientWidth || innerWidth;
+  const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+  const tag = (el) => el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (el.classList[0] ? '.' + el.classList[0] : '');
+  const shown = (el) => { const r = el.getBoundingClientRect(); if (r.width < 1 || r.height < 1) return false; const cs = getComputedStyle(el); return cs.visibility !== 'hidden' && cs.display !== 'none'; };
+  const out = [];
+  const sw = document.documentElement.scrollWidth;
+  if (sw > vw + 4) {
+    const wide = [...document.querySelectorAll('body *')].filter((el) => { const r = el.getBoundingClientRect(); return r.right > vw + 4 && r.width > 0 && getComputedStyle(el).position !== 'fixed'; }).slice(0, 3).map(tag);
+    out.push('内容横向超出屏幕（页面宽 ' + sw + 'px，屏幕 ' + vw + 'px）' + (wide.length ? '，超出的元素：' + wide.join('、') : ''));
+  }
+  const broken = [...document.images].filter((im) => im.complete && im.naturalWidth === 0 && (im.currentSrc || im.src)).map((im) => (im.currentSrc || im.src).split('/').pop().slice(0, 60));
+  if (broken.length) out.push('图片显示不出来：' + broken.slice(0, 6).join('、'));
+  if (document.body && clean(document.body.innerText).length < 5 && !document.querySelector('img, svg, canvas, video')) out.push('页面几乎是空白的');
+  if (${mobile ? 'true' : 'false'}) {
+    const tiny = new Set();
+    for (const el of document.querySelectorAll('body *')) {
+      if (tiny.size >= 4) break;
+      if (![...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length > 1) || !shown(el)) continue;
+      const fs = parseFloat(getComputedStyle(el).fontSize);
+      if (fs && fs < 12) tiny.add(tag(el) + '（' + Math.round(fs) + 'px）');
+    }
+    if (tiny.size) out.push('手机上文字太小，看不清：' + [...tiny].join('、'));
+    const small = [...document.querySelectorAll('a[href], button, input:not([type=hidden]), select, [role=button]')].filter((el) => { if (!shown(el)) return false; const r = el.getBoundingClientRect(); return r.width < 24 || r.height < 24; }).slice(0, 4).map((el) => clean(el.innerText || el.getAttribute('aria-label') || el.value || '').slice(0, 20) || tag(el));
+    if (small.length) out.push('按钮 / 链接太小，手指不好点（小于 24px）：' + small.join('、'));
+  }
+  return { problems: out, height: document.documentElement.scrollHeight };
+})()`;
+/**
+ * 在几种屏幕宽度下检查当前页面：每个宽度跑一遍体检、截第一屏。
+ * 用调试协议临时改页面宽度（右侧面板里会短暂看到页面变窄），查完恢复。
+ * 某个宽度查不了就记成「没检查」，不算通过。
+ */
+async function checkWidths(widths = [1440, 768, 390]) {
+  const s = S();
+  ensureView(s);
+  if (!hasPage(s)) throw Object.assign(new Error('no_page'), { code: 'no_page' });
+  const wc = s.view.webContents;
+  const dbg = wc.debugger;
+  let attached = false;
+  if (!dbg.isAttached()) {
+    dbg.attach('1.3');
+    attached = true;
+  }
+  const results = [];
+  try {
+    for (const width of widths) {
+      const mobile = width < 600;
+      const height = mobile ? 844 : width < 1000 ? 1024 : 900;
+      try {
+        await dbg.sendCommand('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
+        await new Promise((r) => setTimeout(r, 700)); // 等媒体查询、图片按新宽度重新排版
+        const r = await js(s, WIDTH_CHECK_JS(mobile), 15000);
+        const shot = await dbg.sendCommand('Page.captureScreenshot', { format: 'jpeg', quality: 70, clip: { x: 0, y: 0, width, height: Math.min(height, Math.max(200, r.height || height)), scale: width > 1000 ? 0.6 : 1 } });
+        results.push({ width, mobile, problems: r.problems || [], image: Buffer.from(shot.data, 'base64') });
+      } catch (e) {
+        results.push({ width, mobile, error: e.code || e.message || 'failed' });
+      }
+    }
+  } finally {
+    try {
+      await dbg.sendCommand('Emulation.clearDeviceMetricsOverride');
+    } catch {}
+    if (attached) {
+      try {
+        dbg.detach();
+      } catch {}
+    }
+  }
+  return { url: wc.getURL(), title: wc.getTitle(), issues: s.issues.slice(), results };
+}
+
 /**
  * 整页截图（PNG，超长自动分成几张）或存成 PDF。
  * 先逐屏滚到底，让懒加载的图片（公众号文章等）都加载出来，再回到顶部。
@@ -740,4 +814,4 @@ async function capture({ pdf = false } = {}) {
   }
 }
 
-module.exports = { allowFileRoot, capture, SEARCH_SITES, normalizeUrl, refresh, rekey, drop, hasPage, currentFile, init, show, hide, isOpen, setBounds, setSuspended, navigate, back, forward, reload, snapshot, elementInfo, click, type, press, scroll, screenshot, state, visibleCapture, releaseCapture, setDemo };
+module.exports = { allowFileRoot, capture, checkWidths, SEARCH_SITES, normalizeUrl, refresh, rekey, drop, hasPage, currentFile, init, show, hide, isOpen, setBounds, setSuspended, navigate, back, forward, reload, snapshot, elementInfo, click, type, press, scroll, screenshot, state, visibleCapture, releaseCapture, setDemo };

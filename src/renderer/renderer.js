@@ -523,6 +523,7 @@ function fileUrl(p) {
 // 批量生图：每生成一张就往网格里加一张缩略图
 function showToolImageGrid(callId, absPath) {
   const el = toolEls[callId];
+  revealTool(el);
   if (!el) return;
   let grid = el.querySelector('.gen-grid');
   if (!grid) {
@@ -543,6 +544,7 @@ function showToolImageGrid(callId, absPath) {
 }
 function showToolImage(callId, absPath) {
   const el = toolEls[callId];
+  revealTool(el);
   if (!el || el.querySelector('.gen-img')) return;
   const img = document.createElement('img');
   img.className = 'gen-img';
@@ -558,6 +560,7 @@ function showToolImage(callId, absPath) {
 // 配音结果：在工具卡片里放一个播放器
 function showToolAudio(callId, absPath) {
   const el = toolEls[callId];
+  revealTool(el);
   if (!el || el.querySelector('.gen-audio')) return;
   const au = document.createElement('audio');
   au.className = 'gen-audio';
@@ -574,6 +577,7 @@ function showToolAudio(callId, absPath) {
 // AI 生成的视频：对话里直接播放，左上角标「AI 生成」
 function showToolVideo(callId, absPath, plain) {
   const el = toolEls[callId];
+  revealTool(el);
   if (!el || el.querySelector('.gen-video')) return;
   const box = document.createElement('div');
   box.className = 'gen-video';
@@ -754,6 +758,27 @@ function renderUndoBar(cp) {
   };
   append(bar);
 }
+// 上次任务做到一半软件就关了（退出、崩溃、关机）：告诉用户已做的都在，可以接着做
+function renderInterruptedBar(convId) {
+  document.getElementById('interruptBar')?.remove();
+  const bar = document.createElement('div');
+  bar.id = 'interruptBar';
+  bar.className = 'undo-bar interrupt-bar';
+  bar.innerHTML = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/></svg>
+    <span class="ub-text">${esc(T('interruptedText'))}<small>${esc(T('interruptedSub'))}</small></span>
+    <button type="button" class="ghost small ib-done">${esc(T('interruptedDone'))}</button><button type="button" class="primary small ib-go">${esc(T('interruptedGo'))}</button>`;
+  bar.querySelector('.ib-done').onclick = () => {
+    bar.remove();
+    window.api.dismissInterrupted(convId);
+  };
+  bar.querySelector('.ib-go').onclick = () => {
+    if (running || currentConvId !== convId) return;
+    bar.remove();
+    $('input').value = T('interruptedMsg');
+    submit();
+  };
+  append(bar);
+}
 // ---------- 任务清单：AI 调用 update_plan 时显示，钉在输入框上方，跟着进度原地更新 ----------
 // 对话再长、AI 输出再多也一直看得见；可以收成一行；全部完成后可关掉，下一条消息时自动清掉
 let planItems = null;
@@ -824,6 +849,7 @@ function renderTool(evt) {
   if (!el) {
     el = document.createElement('details');
     el.className = 'tool';
+    el.dataset.name = evt.name;
     el.innerHTML = `<summary><span class="st">⏳</span><span class="name">${esc(toolLabel(evt.name))}</span><span class="arg">${esc(
       toolSummary(evt.name, evt.args || {})
     )}</span></summary><pre></pre>`;
@@ -852,7 +878,75 @@ function renderTool(evt) {
       el.classList.add('has-diff');
       if (evt.diff.rows.length <= 60) el.open = true;
     }
+    scheduleFold();
   }
+}
+// ---------- 连着的普通工具步骤收成一行「已完成 N 步」：正在做的那步、改了文件的、带图片 / 音视频的、用户自己展开的照常显示 ----------
+const FOLD_MIN = 3;
+const TOOL_MEDIA = '.gen-img, .gen-grid, .gen-audio, .gen-video, .tool-diff';
+function revealTool(el) {
+  const g = el?.closest?.('.tool-group');
+  if (g) g.open = true;
+}
+function foldable(el) {
+  return el.tagName === 'DETAILS' && el.classList.contains('tool') && !el.open && !el.classList.contains('has-diff') && !el.querySelector(TOOL_MEDIA) && el.querySelector('.st')?.textContent !== '⏳';
+}
+let foldTimer = 0;
+function scheduleFold() {
+  if (bulkRender || foldTimer) return;
+  // 用定时器而不是 requestAnimationFrame：窗口在后台时不重绘，rAF 会一直不触发
+  foldTimer = setTimeout(() => {
+    foldTimer = 0;
+    foldTools();
+  }, 30);
+}
+function foldTools() {
+  const log = $('log');
+  if (!log) return;
+  let run = [];
+  const flush = () => {
+    const tools = run.filter((x) => !x.classList.contains('tool-group'));
+    let g = run.find((x) => x.classList.contains('tool-group'));
+    const total = tools.length + (g ? g.querySelectorAll('.tg-body > .tool').length : 0);
+    if (total >= FOLD_MIN) {
+      if (!g) {
+        g = document.createElement('details');
+        g.className = 'tool-group';
+        g.innerHTML = '<summary><span class="st">✓</span><span class="name"></span><span class="arg"></span></summary><div class="tg-body"></div>';
+        log.insertBefore(g, run[0]);
+      }
+      const body = g.querySelector('.tg-body');
+      // 按原来的先后顺序放进去（合并相邻的两组时也一样）
+      for (const x of run) {
+        if (x === g) continue;
+        if (x.classList.contains('tool-group')) {
+          body.append(...x.querySelector('.tg-body').children);
+          x.remove();
+        } else body.appendChild(x);
+      }
+      paintGroup(g);
+    }
+    run = [];
+  };
+  for (const el of [...log.children]) {
+    if (el.classList.contains('tool-group') || foldable(el)) run.push(el);
+    else flush();
+  }
+  flush();
+}
+function paintGroup(g) {
+  const tools = [...g.querySelectorAll('.tg-body > .tool')];
+  const failed = tools.filter((x) => x.querySelector('.st')?.textContent === '⚠️').length;
+  const counts = new Map();
+  for (const x of tools) {
+    const k = toolLabel(x.dataset.name || '') || x.querySelector('.name')?.textContent || '';
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  const top = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, n]) => (n > 1 ? `${k} ×${n}` : k));
+  g.querySelector('.st').textContent = failed ? '⚠️' : '✓';
+  g.querySelector('.name').textContent = T('tgDone', { n: tools.length }) + (failed ? T('tgFailed', { n: failed }) : '');
+  g.querySelector('.arg').textContent = top.join('、') + (counts.size > 4 ? '…' : '');
+  g.title = failed ? T('tgFailedTip') : '';
 }
 
 // ---------- 外援（Claude Code / Codex） ----------
@@ -1199,6 +1293,7 @@ function renderMessages(messages, compact, toolDiffs) {
     addLoadEarlier();
   }
   renderRange(messages, start, messages.length, compact, calls, false);
+  foldTools();
   if (planAllDone()) clearPlanDock();
   renderExpertBar();
 }
@@ -1234,6 +1329,7 @@ function showEarlier() {
   const btn = $('loadEarlier');
   const anchor = btn ? btn.nextSibling : log.firstChild;
   for (const el of added) log.insertBefore(el, anchor);
+  foldTools();
   for (let i = from; i < rc.start; i++) if (visibleUser(rc.messages[i])) hiddenUsers--;
   rc.start = from;
   if (from <= 0) btn?.remove();
@@ -1302,6 +1398,9 @@ function renderRangeInner(messages, from, to, compact, calls, noPlan) {
       // 录屏、剪辑出来的视频（结果里是完整路径）
       const cut = (call.name === 'screen_record' || call.name === 'video_edit') && /(?:录屏已保存：|成片已生成：|Recording saved: |Video created: )(.+?\.mp4)/.exec(m.content || '');
       if (cut) showToolVideo(m.tool_call_id, cut[1], true);
+      if (call.name === 'browser_check') {
+        for (const x of String(m.content || '').matchAll(/^(?:截图（\d+px）：|Screenshot \(\d+px\): )(.+\.jpg)$/gm)) showToolImageGrid(m.tool_call_id, x[1]);
+      }
       if (call.name === 'browser_capture') {
         const shots = [...String(m.content || '').matchAll(/^(?:已保存截图|Saved screenshot) (.+\.png)$/gm)].map((x) => x[1]);
         for (const f of shots) shots.length > 1 ? showToolImageGrid(m.tool_call_id, f) : showToolImage(m.tool_call_id, f);
@@ -1625,6 +1724,7 @@ async function openConv(id) {
   renderMessages(c.messages, c.compact, c.toolDiffs);
   currentCpOrdinals = c.cpOrdinals || [];
   if (c.lastCheckpoint && !c.running) renderUndoBar(c.lastCheckpoint);
+  if (c.interrupted && !c.running) renderInterruptedBar(c.id);
   window.api.convContext().then((ctx) => currentConvId === c.id && renderCtx(ctx));
   streamEl = null;
   thinkingEl = null;
@@ -2003,7 +2103,7 @@ function fillCtxPop() {
       showToast(T('ctxCompactOk'), 'info');
       pop.classList.add('hidden');
     } else {
-      showToast(T(r?.reason === 'short' ? 'ctxShort' : r?.reason === 'busy' ? 'ctxBusy' : 'ctxCompactFail'));
+      showToast(compactFailText(r));
       b.disabled = false;
       b.textContent = T('ctxCompactNow');
     }
@@ -2235,6 +2335,7 @@ function flushQueue(cid, send) {
 async function submit() {
   document.querySelectorAll('.plan-go').forEach((x) => x.remove());
   document.getElementById('undoBar')?.remove();
+  document.getElementById('interruptBar')?.remove();
   if (running) {
     const t = $('input').value.trim();
     const withFiles = pendingImages.length + pendingFiles.length > 0;
@@ -2526,11 +2627,17 @@ function insertSlashCmd(name) {
   updateSendBtn();
   ta.focus();
 }
+function compactFailText(r) {
+  if (r?.reason === 'short') return T('ctxShort');
+  if (r?.reason === 'busy') return T('ctxBusy');
+  if (r?.reason === 'nokey') return T('ctxCompactNoKey');
+  return r?.error ? T('ctxCompactFailWhy', { err: r.error }) : T('ctxCompactFail');
+}
 async function compactNowCmd() {
   if (running) return showToast(T('ctxBusy'));
   showToast(T('ctxCompacting'), 'info');
   const r = await window.api.compactConv();
-  showToast(r?.ok ? T('ctxCompactOk') : T(r?.reason === 'short' ? 'ctxShort' : r?.reason === 'busy' ? 'ctxBusy' : 'ctxCompactFail'), r?.ok ? 'info' : undefined);
+  showToast(r?.ok ? T('ctxCompactOk') : compactFailText(r), r?.ok ? 'info' : undefined);
 }
 async function exportConvCmd(id) {
   const r = await window.api.exportConv(id);
@@ -3156,26 +3263,7 @@ window.api.onEvent((evt) => {
       endThink();
       const el = addMsg('error', esc(evt.text));
       // 出错了给一个「重试」按钮：接着刚才的任务做，不用用户把问题再打一遍
-      if (el && evt.text !== T('stopped')) {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'primary small continue-btn';
-        b.textContent = T('retryBtn');
-        b.onclick = async () => {
-          b.remove();
-          // 在当前对话上接着跑，不发新消息（模型接着回答原来的问题）
-          stickBottom = true;
-          setRunning(true);
-          if (currentConvId) runningConvs.add(currentConvId);
-          const started = await window.api.resume();
-          if (started === false || (started && started.ok === false)) {
-            if (currentConvId) runningConvs.delete(currentConvId);
-            setRunning(false);
-            if (started && started.message) showToast(started.message);
-          }
-        };
-        el.appendChild(b);
-      }
+      if (el && evt.text !== T('stopped')) addRetryBtn(el);
       break;
     }
     case 'done':
@@ -5288,6 +5376,28 @@ function quotaDetailHtml(q) {
 }
 $('upgradeBtn').onclick = () => openPlans();
 
+/** 「重试」按钮：在当前对话上接着跑，不发新消息（模型接着回答原来的问题） */
+function addRetryBtn(el) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'primary small continue-btn';
+  b.textContent = T('retryBtn');
+  b.onclick = async () => {
+    b.remove();
+    stickBottom = true;
+    setRunning(true);
+    if (currentConvId) runningConvs.add(currentConvId);
+    const started = await window.api.resume();
+    if (started === false || (started && started.ok === false)) {
+      if (currentConvId) runningConvs.delete(currentConvId);
+      setRunning(false);
+      if (started && started.message) showToast(started.message);
+    }
+  };
+  el.appendChild(b);
+}
+// 服务暂时出错这一类：提示里说了「稍后再试」，就给一个能点的「重试」
+const RETRYABLE_PLATFORM = new Set(['upstream_error', 'upstream_unreachable', 'upstream_empty', 'server_error', 'too_many_requests', 'no_platform_key']);
 function showPlatformError(evt) {
   const d = document.createElement('div');
   d.className = 'msg error';
@@ -5310,6 +5420,7 @@ function showPlatformError(evt) {
     more.onclick = () => openPlans(evt.code, evt.data?.requiredLevel);
     d.appendChild(more);
   }
+  if (RETRYABLE_PLATFORM.has(evt.code)) addRetryBtn(d);
   append(d);
   refreshQuota();
 }

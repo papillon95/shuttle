@@ -16,6 +16,9 @@ const path = require('path');
 
 const isWin = process.platform === 'win32';
 const TIMEOUT_MS = 15 * 60 * 1000;
+// 拿到最终结果后进程还没退（收尾的钩子卡住）：最多再等这么久就结束它，结果照常用
+const RESULT_GRACE_MS = 5000;
+const bridge = require('./expert-bridge');
 
 const PRESETS = [
   {
@@ -228,19 +231,45 @@ function pickJson(out, field) {
 const LOGIN_RE = /not logged in|please run \/login|codex login|not authenticated|unauthori[sz]ed|login required|please (log|sign) ?in|no api key|api[_ ]key.*(missing|not set|required)|authentication (failed|required)/i;
 
 /**
+ * Claude Code 专用的参数：接着上次的会话（--resume），把提问、审批接回 Shuttle（MCP 端点 + --permission-prompt-tool）
+ * bridgeInfo = { url, token }（expert-bridge.open 的结果）；只读模式不接审批：没放行的工具照旧直接拒绝
+ */
+function claudeArgs(args, { resume, bridgeInfo, allowEdits } = {}) {
+  const out = [...args];
+  if (resume) out.push('--resume', String(resume));
+  if (bridgeInfo) {
+    const i = out.indexOf('--allowedTools');
+    if (i >= 0) out[i + 1] = out[i + 1] + ',mcp__shuttle__ask_user';
+    out.push('--mcp-config', bridge.mcpConfig(bridgeInfo), '--disallowedTools', 'AskUserQuestion');
+    if (allowEdits) out.push('--permission-prompt-tool', 'mcp__shuttle__approve');
+  }
+  return out;
+}
+// 会话在这台电脑上找不到了（换了电脑、被清理）或者太长了：不带 --resume 重新开一个
+const SESSION_GONE_RE = /No conversation found|session .*not found|Prompt is too long|conversation is too long/i;
+// 套餐额度用完（不是一会儿就好的限流）：不重试，告诉用户什么时候恢复
+const USAGE_LIMIT_RE = /usage limit|hit your (usage )?limit|limit reached|out of (extra )?usage|weekly limit|5-hour limit/i;
+
+/**
  * 让外援回答。
- * opts: { recipe, bin, prompt, cwd, allowEdits, signal, onStatus({kind:'tool'|'text'|'start', name, arg, text}) }
+ * opts: { recipe, bin, prompt, cwd, allowEdits, signal, resume, bridgeInfo, onStatus({kind:'tool'|'text'|'start', name, arg, text}) }
  * recipe：内置配方或用户添加的配方（{args, output, jsonField}）
- * 返回 { ok, text, error, notLoggedIn, detail }
+ * 返回 { ok, text, error, notLoggedIn, detail, sessionId, limit }
+ *   error 'session_missing'：--resume 的会话不能用了（调用方不带 resume 重来）
+ *   error 'usage_limit'：套餐额度用完，limit = { type, resetsAt(毫秒) }
  */
 async function run(opts) {
   const r = opts.recipe;
   const env = await childEnv();
+  const claude = r.output === 'claude-stream';
+  // 等用户在卡片上点同意 / 回答问题可能要好几分钟：MCP 工具调用别超时
+  if (claude && opts.bridgeInfo) env.MCP_TOOL_TIMEOUT = String(30 * 60 * 1000);
   const cwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : os.homedir();
   const lastFile = r.output === 'codex' ? path.join(os.tmpdir(), `shuttle-codex-${process.pid}-${Date.now()}.txt`) : null;
   const tpl = opts.allowEdits && r.editArgs ? r.editArgs : r.args;
   const viaArg = tpl.some((a) => String(a).includes('{prompt}'));
-  const args = tpl.map((a) => String(a).replace('{lastfile}', lastFile || '').replace('{prompt}', opts.prompt));
+  let args = tpl.map((a) => String(a).replace('{lastfile}', lastFile || '').replace('{prompt}', opts.prompt));
+  if (claude) args = claudeArgs(args, { resume: opts.resume, bridgeInfo: opts.bridgeInfo, allowEdits: opts.allowEdits && !!r.editArgs });
   const ls = launchSpec(opts.bin);
   opts.onStatus?.({ kind: 'start' });
   return new Promise((resolve) => {
@@ -256,11 +285,15 @@ async function run(opts) {
     let result = null; // claude 的最终结果
     let model = ''; // 外援背后实际用的模型（Claude Code 开头会告诉我们）
     let lastText = '';
+    let sessionId = '';
+    let limit = null; // 套餐额度用完时 Claude Code 发的 rate_limit_event
+    let graceTimer = null;
     let finished = false;
     const finish = (x) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      clearTimeout(graceTimer);
       opts.signal?.removeEventListener('abort', onAbort);
       if (lastFile) fs.rm(lastFile, { force: true }, () => {});
       resolve(x);
@@ -284,6 +317,11 @@ async function run(opts) {
         return;
       }
       if (r.output === 'claude-stream') {
+        if (j.session_id) sessionId = String(j.session_id);
+        if (j.type === 'rate_limit_event' && j.rate_limit_info?.status === 'rejected') {
+          const at = Number(j.rate_limit_info.resetsAt) || 0;
+          limit = { type: String(j.rate_limit_info.rateLimitType || ''), resetsAt: at ? (at < 1e12 ? at * 1000 : at) : 0 };
+        }
         if (j.type === 'system' && j.subtype === 'init' && j.model) model = String(j.model);
         if (j.type === 'assistant') {
           for (const c of j.message?.content || []) {
@@ -293,7 +331,11 @@ async function run(opts) {
               opts.onStatus?.({ kind: 'text', text: c.text });
             }
           }
-        } else if (j.type === 'result') result = j;
+        } else if (j.type === 'result') {
+          result = j;
+          // 结果已经拿到：进程几秒内还不退就结束它（收尾卡住不该让用户一直等）
+          graceTimer = setTimeout(() => killTree(child), RESULT_GRACE_MS);
+        }
       } else {
         // codex exec --json：事件格式各版本略有不同，只挑认得出的
         const item = j.item || j.msg || j;
@@ -332,10 +374,15 @@ async function run(opts) {
       text = String(text || '').trim();
       const errTail = stripAnsi(stderr).trim().split('\n').filter(Boolean).slice(-4).join(' ').slice(0, 500);
       if ((code !== 0 || !text || /not logged in|please run \/login/i.test(text)) && LOGIN_RE.test(`${text}\n${stderr}`)) return finish({ ok: false, notLoggedIn: true, error: 'not_logged_in', detail: errTail || text.slice(0, 300) });
-      if (r.output === 'claude-stream' && result?.is_error) return finish({ ok: false, error: String(result.result || result.subtype || 'error').slice(0, 500) });
+      if (claude && (!result || result.is_error)) {
+        const msg = `${result?.result || ''}\n${(result?.errors || []).join('\n')}\n${errTail}`;
+        if (opts.resume && SESSION_GONE_RE.test(msg)) return finish({ ok: false, error: 'session_missing', detail: msg.trim().slice(0, 300) });
+        if (limit || USAGE_LIMIT_RE.test(msg)) return finish({ ok: false, error: 'usage_limit', limit: limit || { type: '', resetsAt: 0 }, detail: msg.trim().slice(0, 300) });
+      }
+      if (r.output === 'claude-stream' && result?.is_error) return finish({ ok: false, error: String(result.result || result.subtype || 'error').slice(0, 500), sessionId });
       if (!text) return finish({ ok: false, error: errTail || `exit ${code}` });
       if (code !== 0 && r.output === 'text' && errTail) return finish({ ok: false, error: errTail, text });
-      finish({ ok: true, text, model: prettyModel(model) });
+      finish({ ok: true, text, model: prettyModel(model), sessionId });
     });
     child.stdin.on('error', () => {});
     child.stdin.end(viaArg ? '' : opts.prompt);
@@ -348,6 +395,32 @@ function prettyModel(id) {
   const m = /^claude-([a-z]+)-(\d+)-(\d+)/i.exec(s);
   if (m) return `Claude ${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}.${m[3]}`;
   return s;
+}
+
+/**
+ * Claude Code 的登录状态（claude auth status --json，不花额度、一两秒出结果）。
+ * 返回 { loggedIn, method, plan } ；老版本没有这个命令或输出看不懂时返回 null（调用方退回原来的检查办法）
+ */
+async function claudeAuthStatus(bin) {
+  const out = await runQuick(bin, ['auth', 'status', '--json'], await childEnv(), 15000);
+  if (!out) return null;
+  // 前面可能混着证书警告之类的提示：取第一个完整的 JSON 对象
+  const i = out.indexOf('{');
+  if (i < 0) return null;
+  let depth = 0;
+  for (let k = i; k < out.length; k++) {
+    if (out[k] === '{') depth++;
+    else if (out[k] === '}' && --depth === 0) {
+      try {
+        const j = JSON.parse(out.slice(i, k + 1));
+        if (typeof j.loggedIn !== 'boolean') return null;
+        return { loggedIn: j.loggedIn, method: String(j.authMethod || ''), plan: String(j.subscriptionType || '') };
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
 }
 
 // ---------- 添加其他工具：读 --help ----------
@@ -388,4 +461,4 @@ function joinArgs(args) {
   return (args || []).map((a) => (/[\s"']/.test(a) || a === '' ? `"${String(a).replace(/"/g, '\\"')}"` : a)).join(' ');
 }
 
-module.exports = { PRESETS, presetOf, detect, probe, run, helpText, splitArgs, joinArgs };
+module.exports = { PRESETS, presetOf, detect, probe, run, helpText, splitArgs, joinArgs, claudeArgs, claudeAuthStatus };

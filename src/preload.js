@@ -55,6 +55,7 @@ contextBridge.exposeInMainWorld('api', {
   onTermEvent: (cb) => ipcRenderer.on('term:event', (_e, evt) => cb(evt)),
   newConv: () => ipcRenderer.invoke('conv:new'),
   openConv: (id) => ipcRenderer.invoke('conv:open', id),
+  dismissInterrupted: (id) => ipcRenderer.invoke('conv:dismissInterrupted', id),
   forkConv: (id, ordinal) => ipcRenderer.invoke('conv:fork', id, ordinal),
   exportConv: (id) => ipcRenderer.invoke('conv:export', id),
   wsFiles: (ws) => ipcRenderer.invoke('ws:files', ws),
